@@ -8,7 +8,8 @@
 //   focusLost() the keyboard focus is somewhere after every action and every Esc
 //   asked()     a question that opens in place is at most 200px high and starts on Cancel
 //   feedback()  what was pressed says it is busy, and no other button changes its words
-//   refused()   a box or switch whose write failed shows what the server holds, and why, once
+//   restored()  a box or switch whose write failed shows what the server holds, and why, once
+//   refused()   what could not be done says so in words, and its control is as the server has it
 //
 // Nothing here compares milliseconds: only what is where, and in which order.
 // `PAGES` comes from the router, so a new route is checked by existing; a new
@@ -452,7 +453,7 @@ export async function feedback(page, control, url, { press = () => control.click
  * own. `kept`: the write went through and only its answer is a 500, so the box
  * keeps what was asked for and nothing is said to have failed.
  */
-export async function refused(page, control, url, truth, { kept = false, retry } = {}) {
+export async function restored(page, control, url, truth, { kept = false, retry } = {}) {
   const wrong = [], reason = 'disk is full (e2e)';
   const answer = async route => {
     if (route.request().method() === 'GET') return route.fallback();
@@ -473,10 +474,55 @@ export async function refused(page, control, url, truth, { kept = false, retry }
     for (let turn = 0; turn < 20 && (shows = await control.isChecked()) !== holds; turn++) await page.waitForTimeout(50);
     if (shows !== holds) wrong.push(`it shows ${shows} after the 500, and the server holds ${holds}`);
     if (!await control.isEnabled()) wrong.push('it cannot be pressed again');
-    const said = await page.evaluate(reason => window.interaction.said(reason), reason);
+    // Said by InlineError, the server's own words are folded in it.
+    const said = [...await page.evaluate(reason => window.interaction.said(reason), reason), ...await page.locator('.explained-error .explained-text').allInnerTexts()];
     if (said.length !== (kept ? 0 : 1)) wrong.push(`the failure is said ${said.length} times: ${said.join(' | ')}`);
     if (said.some(text => text.replace(reason, '').replace(/[\s:：.。]/g, '').length < 4)) wrong.push(`only the server's own words are shown: ${said.join(' | ')}`);
     if (retry && !kept && !await retry.count()) wrong.push('there is no way to try again beside it');
   } finally { await page.unroute(url, answer); }
+  return wrong;
+}
+
+/**
+ * 失败要退回: `act` on `control` while the server refuses the write (`url`) it
+ * makes, or cannot be reached (`status` 0). One message near the control says
+ * what was not done, with the original words folded in it and nowhere else;
+ * the control then shows what the server has (`truth`), and the focus is kept.
+ */
+export async function refused(page, control, url, { act, read = element => element.value, truth, status = 500, error = 'e2e: refused for no known reason', reads = false, near } = {}) {
+  let asked = 0;
+  const refuse = route => {
+    if (!reads && route.request().method() === 'GET') return route.fallback();
+    asked++;
+    return status ? route.fulfill({ status, json: { error } }) : route.abort('connectionrefused');
+  };
+  await page.route(url, refuse);
+  const wrong = [], said = page.locator('.explained-error');
+  try {
+    await control.scrollIntoViewIfNeeded();
+    await act(control);
+    const came = await said.first().waitFor({ timeout: 10000 }).then(() => true, () => false);
+    if (!asked) wrong.push(`it asked nothing of the server (${url})`);
+    if (!came) return [...wrong, 'nothing says that it did not work'];
+    await quiet(page);
+    if (await said.count() !== 1) wrong.push(`it is said ${await said.count()} times`);
+    const text = (await said.locator('.explained-text').first().innerText()).trim();
+    if (!/^没能.+。/.test(text)) wrong.push(`it does not say what was not done: ${text}`);
+    const original = said.locator('.explained-original').first();
+    if (await original.evaluate(element => element.open)) wrong.push('the original words are not folded');
+    // Folded text is not in innerText: whatever is found is another place that says it.
+    if (status && await page.evaluate(error => document.body.innerText.includes(error), error)) wrong.push('the original words are shown as well');
+    await original.locator('summary').click();
+    if (status && (await original.locator('pre').innerText()).trim() !== error) wrong.push('the original words are not kept as they came');
+    if (!(await original.locator('.copy-icon-button').isVisible())) wrong.push('the original words cannot be copied');
+    const height = (await said.first().boundingBox()).height;
+    if (height > 200) wrong.push(`it takes ${Math.round(height)}px, unfolded`);
+    if (near && !(await page.locator(near).locator('.explained-error').count())) wrong.push(`it is not said in ${near}`);
+    if (truth !== undefined) {
+      const shown = await control.evaluate(read);
+      if (shown !== truth) wrong.push(`the control shows ${shown}, the server has ${truth}`);
+    }
+    await original.locator('summary').click();
+  } finally { await page.unroute(url, refuse); }
   return wrong;
 }

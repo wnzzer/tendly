@@ -1,6 +1,6 @@
 // How the app feels to use, checked on every page and in every dialog: rows
-// can be clicked all along, nothing jumps, the focus is never lost and what is
-// pressed is what answers. The rules are in interaction.mjs, and in words in
+// can be clicked all along, nothing jumps, the focus is never lost, what is
+// pressed is what answers, and what fails says so and goes back. The rules are in interaction.mjs, and in words in
 // docs/ui-design.md, 5.0.1 交互规则.
 //
 // Pages come from router.ts and dialogs from DIALOGS, so a new one is checked
@@ -16,7 +16,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { createSession, endpointFor, openBrowser, paneFor, setLayout, startGateway, until } from './harness.mjs';
-import { DIALOGS, PAGES, asked, feedback, focusLost, follow, instrument, jumps, missed, pagesOf, quiet, refused, shifted } from './interaction.mjs';
+import { DIALOGS, PAGES, asked, feedback, focusLost, follow, instrument, jumps, missed, pagesOf, quiet, refused, restored, shifted } from './interaction.mjs';
 
 const VIEWPORT = { width: 1440, height: 900 };
 const { TENDLY_E2E_SHOTS: SHOTS } = process.env;
@@ -292,7 +292,7 @@ describe('interaction', { concurrency: true }, () => {
       await prepare?.(page);
       await control(page).waitFor();
       await quiet(page);
-      const wrong = await refused(page, control(page), url, truth, { retry: retry?.(page) });
+      const wrong = await restored(page, control(page), url, truth, { retry: retry?.(page) });
       if (await focusLost(page)) wrong.push('the focus is nowhere after it');
       right(wrong);
       // The same with the answer alone lost: it is on the server, so it is on the page. What was said before is gone first.
@@ -300,7 +300,7 @@ describe('interaction', { concurrency: true }, () => {
       await quiet(page);
       await prepare?.(page);
       await control(page).waitFor();
-      right(await refused(page, control(page), url, truth, { kept: true }));
+      right(await restored(page, control(page), url, truth, { kept: true }));
     }));
 
     // ------------------------------------------------ a question is small
@@ -327,6 +327,59 @@ describe('interaction', { concurrency: true }, () => {
       await page.locator('.ws-blocking').waitFor({ state: 'detached' });
       await until(() => open.evaluate(element => element === document.activeElement), 5000, 'the focus back on the row');
     }, { spent: true });
+  });
+
+  // ------------------------------------------------ what fails goes back
+  describe('failures', { concurrency: 1 }, () => {
+    let app;
+    const view = views();
+    const peer = { id: 'one', name: 'box-one', url: 'http://one.invalid/', grant: 'view', granted: 'view', paired_at: '2026-01-01T00:00:00Z', online: false };
+    // One paired machine, and a tailnet that answers: what this machine's own Tailscale says is not checked here.
+    const peers = async page => {
+      await page.route(/\/api\/peers$/, route => route.fulfill({ json: { name: 'here', peers: [peer] } }));
+      await page.route(/\/api\/peers\/discover$/, route => route.fulfill({ json: [] }));
+    };
+    before(async () => { app = await stand(); });
+    after(() => app?.close());
+    const REFUSALS = [[500, 'e2e: refused for no known reason'], [403, 'Permission denied (os error 13)'], [0]];
+    const pick = value => control => control.selectOption(value);
+    const press = control => control.click();
+    const checked = element => element.checked;
+    /**
+     * Where a failure is said by InlineError: `act` on `control` writes to
+     * `url`, and `truth` is what the server still has. A place that takes it
+     * over from a bare `.inline-error` is added here.
+     */
+    const FAILURES = [
+      { name: 'a switch in Preferences', at: '/settings/preferences', control: page => page.getByRole('switch', { name: '给 agent 的 Tendly 工具' }), url: /\/api\/preferences$/, act: press, read: checked, truth: true },
+      { name: "a client's default in Preferences", at: '/settings/preferences', control: page => page.locator('.preference-card:has(.preference-mark.claude_code) select').first(), url: /\/api\/preferences$/, act: pick('high'), truth: '' },
+      { name: "a machine's grant", at: '/settings/machines', prepare: peers, control: page => page.locator('.machine-row .machine-grants select'), url: /\/api\/peers\/one$/, act: pick('control'), truth: 'view', near: '.machine-row' },
+      { name: 'looking for machines', at: '/settings/machines', prepare: peers, control: page => page.locator('.machine-tailnet .small-button').first(), url: /\/api\/peers\/discover$/, act: press, reads: true, near: '.machine-tailnet' },
+      { name: 'saving a file', what: 'tabs', control: page => page.locator('.file-pane .code-editor'), url: /\/file(\?|$)/, act: async control => { await control.fill('# Draft\n'); await control.press('ControlOrMeta+s'); }, truth: '# Draft\n', near: '.file-pane' },
+      { name: 'fetching', what: 'git', control: page => page.locator('.git-sync').getByRole('button', { name: '从所有远程获取' }), url: /\/git\/fetch/, act: press, near: '.git-pane' },
+    ];
+    for (const { name, what, at, control, url, prepare, ...rest } of FAILURES)
+      for (const [status, error] of REFUSALS)
+        test(`${name}: ${status || 'no connection'}`, () => view.use(app, { what, at, spent: true }, `${name} ${status}`, async page => {
+          if (prepare) { await prepare(page); await page.reload(); await quiet(page); }
+          const wrong = await refused(page, control(page), url, { status, error, ...rest });
+          if (await focusLost(page)) wrong.push('the focus is nowhere');
+          right(wrong);
+        }));
+    test('with Tendly gone, a fetch leaves the repository on show', () => view.use(app, { what: 'git', spent: true }, 'fetch offline', async page => {
+      const files = await page.locator('.git-file').count(), buttons = await page.locator('.git-sync button').count();
+      assert.ok(files);
+      const gone = route => route.abort('connectionrefused');
+      await page.route(/\/api\//, gone);
+      await page.locator('.git-sync').getByRole('button', { name: '从所有远程获取' }).click();
+      await page.locator('.git-pane .explained-error').waitFor();
+      await page.waitForTimeout(500);
+      assert.equal(await page.locator('.git-pane :is(.explained-error, .inline-error)').count(), 1);
+      assert.equal(await page.locator('.git-unavailable').count(), 0);
+      assert.equal(await page.locator('.git-file').count(), files);
+      assert.equal(await page.locator('.git-sync button').count(), buttons);
+      await page.unroute(/\/api\//, gone);
+    }));
   });
 
   // The rules themselves, on a page made for it: each lets the good one through and stops the bad one.
@@ -386,13 +439,26 @@ describe('interaction', { concurrency: true }, () => {
     });
     test('rule: a box that stays ticked after a 500, and a failure said twice or barely, are found', async () => {
       const html = (after, says) => `<label><input type="checkbox" id="a">Read</label><p id="p"></p><p id="q"></p><script>a.onchange = async () => { const { error } = await (await fetch('/api/tick', { method: 'POST' })).json(); ${after}; ${says} }</script>`;
-      const check = async (after, says) => { await show(html(after, says)); return (await refused(page, page.locator('#a'), /\/api\/tick/, () => false)).join('; '); };
+      const check = async (after, says) => { await show(html(after, says)); return (await restored(page, page.locator('#a'), /\/api\/tick/, () => false)).join('; '); };
       const back = 'a.checked = false', told = "p.textContent = 'Not saved: ' + error";
       assert.equal(await check(back, told), '');
       assert.match(await check('', told), /it shows true after the 500, and the server holds false/);
       assert.match(await check(back, `${told}; q.textContent = p.textContent`), /said 2 times/);
       assert.match(await check(back, 'p.textContent = error'), /only the server's own words/);
       assert.match(await check(back, ''), /said 0 times/);
+    });
+    test('rule: a failure that is only raw words, or a control left as it was not saved, is found', async () => {
+      const html = (after, said) => `<input type="checkbox" id="a" checked><p id="p"></p><script>a.onchange = async () => { const answer = await fetch('/api/save', { method: 'PUT' }), { error } = await answer.json(); ${after}; p.innerHTML = ${said}; }</script>`;
+      const good = "'<div class=\"explained-error\"><span class=\"explained-text\">没能保存。</span><details class=\"explained-original\"><summary>原文</summary><pre>' + error + '</pre><button class=\"copy-icon-button\">c</button></details></div>'";
+      const check = () => refused(page, page.locator('#a'), /\/api\/save/, { act: control => control.click(), read: element => element.checked, truth: true });
+      await show(html('a.checked = true', good));
+      assert.deepEqual(await check(), []);
+      await show(html('', good));
+      assert.deepEqual(await check(), ['the control shows false, the server has true']);
+      await show(html('a.checked = true', `${good} + error`));
+      assert.deepEqual(await check(), ['the original words are shown as well']);
+      await show(html('a.checked = true', 'error'));
+      assert.deepEqual(await check(), ['nothing says that it did not work']);
     });
     test('rule: every route is a page, and an unknown parameter is refused', () => {
       const source = extra => `SETTINGS_SECTIONS = ["one", "two"] as const; routes: [{ path: "/" }, { path: "/old", redirect: "/" }, { path: "/settings/:section?" }, ${extra}]`;

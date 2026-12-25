@@ -1519,6 +1519,45 @@ export const zhCN: Readonly<Record<string, string>> = {
     "当前页面无法连接 Tendly。请确认该页面对应的服务仍在运行、地址正确，然后重试。",
   "Connection was lost while sending the request. It may have reached the server; refresh its state before retrying.":
     "发送请求时连接中断，请求可能已经生效；请先刷新状态确认，再决定是否重试。",
+  "Could not {action}.": "没能{action}。",
+  "Could not {action}. {next}": "没能{action}。{next}",
+  "Could not confirm whether this worked: {action}. {next}": "没能确认是否成功：{action}。{next}",
+  "Tendly cannot be reached. Check the network and that Tendly is running, then try again.":
+    "连不上 Tendly，请检查网络，确认 Tendly 还在运行，然后重试。",
+  "The connection to Tendly was lost. Once it is back, check how things stand before trying again.":
+    "和 Tendly 的连接断了。恢复后先看看现在的状态，再决定要不要重试。",
+  "You are signed out. Sign in to Tendly in another tab, then try again here.":
+    "登录已失效，请在另一个标签页里重新登录 Tendly，再回到这里重试。",
+  "It took too long to answer. Try again in a moment.": "等了很久没有回应，请稍后再试。",
+  "It took too long to answer. Check how things stand before trying again.":
+    "等了很久没有结果。先看看现在的状态，再决定要不要重试。",
+  "The disk is full on the machine Tendly runs on. Free some space there, then try again.":
+    "运行 Tendly 的机器磁盘满了，请腾出一些空间再重试。",
+  "The machine Tendly runs on does not permit it. Check the permissions of the file or folder, then try again.":
+    "运行 Tendly 的机器上没有相应权限，请检查文件或文件夹的权限，然后重试。",
+  "Tendly does not allow this. The original message says what was refused.": "Tendly 不允许这样做，具体原因见原文。",
+  "The remote refused access. Check the SSH key or token Git uses on the machine Tendly runs on, and what that account may do there.":
+    "远程仓库拒绝了访问，请检查运行 Tendly 的机器上 Git 用的 SSH 密钥或令牌，以及这个账号在远程仓库的权限。",
+  "The machine Tendly runs on could not reach the remote. Check its network and the remote's address, then try again.":
+    "运行 Tendly 的机器连不上远程仓库，请检查它的网络和远程仓库地址，然后重试。",
+  "Tailscale is not connected on this machine. Connect it, then look again.":
+    "本机的 Tailscale 还没连上，连上后再查找一次。",
+  "Tailscale is not running on this machine. Start it, then look again.":
+    "本机的 Tailscale 没有运行，启动后再查找一次。",
+  "Tailscale was not found on this machine. Install it, then look again.": "本机没有找到 Tailscale，装好后再查找一次。",
+  "save “{name}”": "保存「{name}」",
+  "save {name}": "保存 {name}",
+  "change what {name} may do here": "修改 {name} 在本机的权限",
+  "look for machines on your tailnet": "查找 tailnet 上的机器",
+  "read the Git status": "读取 Git 状态",
+  "fetch from the remotes": "从远程获取",
+  "pull {upstream}": "拉取 {upstream}",
+  "push to {upstream}": "推送到 {upstream}",
+  "publish {branch} to {remote}": "把 {branch} 发布到 {remote}",
+  "force-push {branch}": "强制推送 {branch}",
+  "Copy original message": "复制原文",
+  "Not started: {running} client processes are running on this machine, {idle} of them idle, and the limit is {limit}. Stop a session you no longer need, or raise the native process limit in Settings → Preferences.":
+    "没能启动：本机已有 {running} 个客户端进程在运行（其中 {idle} 个空闲），上限是 {limit} 个。请先停止不用的会话，或在「设置 → 首选项」里调高「原生进程上限」。",
   "The backend returned an unreadable response. Check that the page and backend belong to the same Tendly instance.":
     "后端返回了无法读取的响应，请确认页面与后端连接的是同一个 Tendly 实例。",
   "Refreshing workspace data…": "正在刷新工作区数据…",
@@ -3442,8 +3481,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Use an invite": "用邀请链接",
   "Remote access did not turn on here.": "本机的远程访问没能开启。",
   "Invite from here": "从本机邀请",
-  "Tailscale is not connected on this machine, so the machines on your tailnet cannot be listed.":
-    "本机的 Tailscale 还没连上，所以列不出 tailnet 上的机器。",
   "Set it up in Remote access": "去「远程访问」里设置",
   "Connect Tailscale on this machine first": "请先在这台电脑上连接 Tailscale",
   "This link is a tailnet address, {host}. This machine can open it only while Tailscale runs here, signed in to the same tailnet as that machine.":

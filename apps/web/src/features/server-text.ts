@@ -1,4 +1,6 @@
-type Translate = (key: string) => string;
+import { processLimitText } from "./process-limit";
+
+type Translate = (key: string, values?: Record<string, string>) => string;
 
 /** The server's refusal of an endpoint, which names it and why. */
 const ENDPOINT_REFUSED =
@@ -10,6 +12,8 @@ const REFUSED =
 function line(text: string, t: Translate): string {
   const known = t(text.trim());
   if (known !== text.trim()) return known;
+  const limit = processLimitText(text, t);
+  if (limit) return limit;
   const refused = REFUSED.exec(text.trim());
   if (refused && t(ENDPOINT_REFUSED) !== ENDPOINT_REFUSED)
     return t(ENDPOINT_REFUSED)

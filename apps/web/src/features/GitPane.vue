@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, provide, ref, watch } from "vue";
 import type { GitBranches, GitOutcome, GitRemote, GitStash, GitStatus } from "@tendly/protocol";
-import { errorMessage } from "./api";
+import { ApiConnectionError, errorMessage } from "./api";
+import { explainError, type Explained } from "./explain-error";
+import InlineError from "./InlineError.vue";
+import { gitFailureMatters } from "./workspace-git";
 import { placeKey } from "./checkout-place";
 import { copyText } from "./clipboard";
 import {
@@ -57,6 +60,9 @@ const loading = ref(false),
   running = ref<GitRunning>(),
   error = ref(""),
   warning = ref("");
+/** What did not work with a remote, or reading the status of a repository already shown. */
+const problem = ref<Explained>(),
+  readProblem = ref<Explained>();
 /** Why the status itself could not be read: not a repository, or no Git. The pane then has nothing to act on. */
 const unavailable = ref("");
 const revision = ref(0),
@@ -67,6 +73,8 @@ const mobile = useMobile(),
   detailOpen = ref(false);
 const conflicts = computed(() => status.value.files.filter(isConflictedFile).length);
 let statusRevision = 0,
+  /** The status shown was read from this checkout. */
+  known = false,
   runs = 0,
   alive = true;
 
@@ -91,9 +99,16 @@ async function readStatus() {
     const next = await gitGet<GitStatus>(place.value, "status");
     if (!alive || requestId !== statusRevision) return;
     status.value = next;
+    known = true;
+    readProblem.value = undefined;
     emit("changed", next);
   } catch (cause) {
-    if (alive && requestId === statusRevision) {
+    if (!alive || requestId !== statusRevision) return;
+    // Not being answered says nothing about the repository: what is shown stays.
+    if (known && gitFailureMatters(cause))
+      readProblem.value = explainError(t("read the Git status"), cause, { reads: true });
+    else {
+      known = false;
       status.value = { branch: null, files: [] };
       unavailable.value = errorMessage(cause);
     }
@@ -105,7 +120,8 @@ async function loadRepo() {
   let repository = true;
   try {
     remotes.value = await gitGet<GitRemote[]>(place.value, "remotes");
-  } catch {
+  } catch (cause) {
+    if (known && gitFailureMatters(cause)) return;
     remotes.value = [];
     repository = false;
   }
@@ -131,21 +147,29 @@ async function loadRepo() {
 /** Read everything again: after a branch moved elsewhere, or on request. */
 function reload() {
   error.value = "";
+  problem.value = undefined;
   revision.value++;
   void refresh();
   void loadRepo();
 }
-/** `as` names the control that shows it is working; the others only wait, and keep their words. */
+/**
+ * `as` names the control that shows it is working; the others only wait, and
+ * keep their words. `doing` says what it is ("push to origin/main"), for when
+ * it does not work; without it the error is shown as it came.
+ */
 async function run<T>(
   work: () => Promise<T>,
   success?: string | ((result: T) => string | undefined),
   as: GitRunning = { name: "" },
+  doing?: string,
 ): Promise<T | undefined> {
   if (busy.value) return undefined;
   const id = ++runs;
+  let answered = true;
   busy.value = true;
   running.value = as;
   error.value = "";
+  problem.value = undefined;
   warning.value = "";
   try {
     const result = await work();
@@ -159,17 +183,21 @@ async function run<T>(
     }
     return result;
   } catch (cause) {
-    if (alive) error.value = errorMessage(cause);
+    answered = !(cause instanceof ApiConnectionError);
+    // The pane may show another checkout by now, which this is not about.
+    if (alive && doing && id === runs) problem.value = explainError(doing, cause);
+    else if (alive && !doing) error.value = errorMessage(cause);
     return undefined;
   } finally {
     if (alive) {
       // The pane may show another checkout by now, with an action of its own.
       if (id === runs) busy.value = false;
-      revision.value++;
+      // With nobody answering, every view would only say so again.
+      if (answered) revision.value++;
       await refreshed();
       // Until here the list still shows what was: its control goes on saying so.
       if (id === runs) running.value = undefined;
-      void loadRepo();
+      if (answered) void loadRepo();
     }
   }
 }
@@ -224,15 +252,18 @@ const remoteName = computed(
 );
 const isRunning = (...names: string[]) => !!running.value && names.includes(running.value.name);
 const fetchAll = () =>
-  run(() => gitPost(place.value, "fetch", {}), t("Fetched from every remote"), {
-    name: "fetch",
-    label: t("Fetching…"),
-  });
+  run(
+    () => gitPost(place.value, "fetch", {}),
+    t("Fetched from every remote"),
+    { name: "fetch", label: t("Fetching…") },
+    t("fetch from the remotes"),
+  );
 const pull = (mode?: string) =>
   run(
     () => gitPost<GitOutcome>(place.value, "pull", mode ? { mode } : {}),
     outcome => (outcome.conflicts ? undefined : t("Pulled {upstream}", { upstream: status.value.upstream ?? "" })),
     { name: "pull", label: t("Pulling…") },
+    t("pull {upstream}", { upstream: status.value.upstream ?? "" }),
   );
 const pushing = (): GitRunning => ({ name: "push", label: t("Pushing…") });
 const push = () =>
@@ -240,6 +271,7 @@ const push = () =>
     () => gitPost<GitOutcome>(place.value, "push", {}),
     t("Pushed to {upstream}", { upstream: status.value.upstream ?? "" }),
     pushing(),
+    t("push to {upstream}", { upstream: status.value.upstream ?? "" }),
   );
 async function publish() {
   if (!status.value.branch) return;
@@ -264,6 +296,7 @@ async function publish() {
     () => gitPost(place.value, "push", { remote, set_upstream: true }),
     t("Published {branch} to {remote}", { branch: status.value.branch!, remote: remote! }),
     { name: "push", label: t("Publishing…") },
+    t("publish {branch} to {remote}", { branch: status.value.branch!, remote: remote! }),
   );
 }
 async function forcePush() {
@@ -281,6 +314,7 @@ async function forcePush() {
       () => gitPost(place.value, "push", { force: true }),
       t("Force-pushed {branch}", { branch: status.value.branch ?? "" }),
       pushing(),
+      t("force-push {branch}", { branch: status.value.branch ?? "" }),
     );
 }
 /** Merge another branch into this one, or rebase this one onto it. */
@@ -480,6 +514,8 @@ watch(
     busy.value = false;
     running.value = undefined;
     status.value = { branch: null, files: [] };
+    known = false;
+    problem.value = readProblem.value = undefined;
     error.value = "";
     warning.value = "";
     void refresh();
@@ -653,12 +689,28 @@ const tabs = computed(() => [
         {{ t("Abort") }}
       </ActionButton>
     </div>
+    <!-- One at a time: a lost connection fails the action and the reading after it alike. -->
+    <InlineError
+      v-if="problem || (readProblem && !error)"
+      class="git-problem"
+      :error="(problem ?? readProblem)!"
+      dismissible
+      @dismiss="problem = readProblem = undefined"
+    />
     <div v-if="error" class="inline-error git-message" role="alert">
-      <span>{{ error }}</span><button type="button" class="icon-button" :aria-label="t('Dismiss')" @click="error = ''">
+      <span>{{ error }}</span><button
+        type="button"
+        class="icon-button"
+        :aria-label="t('Dismiss')"
+        @click="
+          error = '';
+          readProblem = undefined;
+        "
+      >
         <Icon name="close" :size="14" />
       </button>
     </div>
-    <div v-else-if="warning && !status.operation" class="inline-notice git-message" role="alert">
+    <div v-else-if="warning && !problem && !status.operation" class="inline-notice git-message" role="alert">
       <span>{{ warning }}</span><button
         type="button"
         class="icon-button"

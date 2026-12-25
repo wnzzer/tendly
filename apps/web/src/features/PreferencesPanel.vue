@@ -111,8 +111,9 @@ import type { EndpointProfile } from "@tendly/protocol";
 import ProviderIcon from "./ProviderIcon.vue";
 import Icon from "./Icon.vue";
 import Skeleton from "./Skeleton.vue";
+import InlineError from "./InlineError.vue";
+import { explainError, type Explained } from "./explain-error";
 import { errorMessage, json, providerLabel, request } from "./api";
-import { returnFocusToOpener } from "./dialog-focus";
 import { showToast } from "./toasts";
 import { REASONING_EFFORTS, effortLabel } from "./reasoning-effort";
 import {
@@ -182,46 +183,71 @@ onMounted(async () => {
   loaded.value = true;
 });
 
-async function update(provider: PreferenceProvider, field: "effort" | "permission", value: string) {
-  const next: Preferences = JSON.parse(JSON.stringify(preferences.value));
-  if (value) next[provider][field] = value;
-  else delete next[provider][field];
-  saving.value = true;
-  try {
-    await savePreferences(next);
-    showToast(t("Saved"));
-  } catch (cause) {
-    error.value = errorMessage(cause);
-  } finally {
-    saving.value = false;
-  }
-}
-/** Off is stored as `false`; on is the default, so it is stored as nothing. */
-async function setSwitch(
-  key: "agent_tools" | "resource_monitoring" | "cross_review" | "auto_deliver_low_risk",
-  input: HTMLInputElement,
+/** Why the last choice was not saved, said under the row it was made in. */
+const failed = ref<{ at: string; error: Explained }>();
+/**
+ * Saves one choice made at `control`, whose row is `at` and called `name`;
+ * `held` reads that choice. Not saved, the control goes back to what the server
+ * has: asked again, as an answer that was lost may have been a yes.
+ */
+async function save(
+  at: string,
+  name: string,
+  control: HTMLElement,
+  held: (from: Preferences) => unknown,
+  change: (next: Preferences) => void,
 ) {
-  const on = input.checked;
   const next: Preferences = JSON.parse(JSON.stringify(preferences.value));
-  if (on) delete next[key];
-  else next[key] = false;
+  change(next);
   saving.value = true;
+  failed.value = undefined;
   try {
     await savePreferences(next);
     showToast(t("Saved"));
   } catch (cause) {
-    // It may have been saved with only the answer lost: the server says which it is.
     await loadPreferences(true);
-    if ((preferences.value[key] !== false) === on) showToast(t("Saved"));
-    else error.value = t("Not saved, so it is back as it was: {reason}", { reason: errorMessage(cause) });
+    if (held(preferences.value) === held(next)) showToast(t("Saved"));
+    else failed.value = { at, error: explainError(t("save “{name}”", { name: t(name) }), cause) };
   } finally {
     saving.value = false;
-    // The box has flipped itself, and is drawn again only when what it stands for changes.
-    input.checked = preferences.value[key] !== false;
-    // Being disabled meanwhile took the focus from it.
-    await nextTick();
-    returnFocusToOpener(input);
   }
+  await nextTick();
+  // It was disabled meanwhile, which takes the focus off it.
+  if (document.activeElement === document.body) control.focus();
+}
+const update = (provider: PreferenceProvider, field: "effort" | "permission", control: HTMLSelectElement) =>
+  save(
+    `${provider}.${field}`,
+    field === "effort" ? "Default thinking depth" : "Default permission",
+    control,
+    from => from[provider][field] || "",
+    next => {
+      if (control.value) next[provider][field] = control.value;
+      else delete next[provider][field];
+    },
+  );
+const SWITCHES = {
+  agent_tools: "Tendly tools for agents",
+  cross_review: "Cross-review code tickets",
+  auto_deliver_low_risk: "Deliver low-risk tickets automatically",
+  resource_monitoring: "Resource monitoring",
+} as const;
+type Switch = keyof typeof SWITCHES;
+/** Off is stored as `false`; on is the default, so it is stored as nothing. */
+async function setSwitch(key: Switch, box: HTMLInputElement) {
+  const on = box.checked;
+  await save(
+    key,
+    SWITCHES[key],
+    box,
+    from => from[key] !== false,
+    next => {
+      if (on) delete next[key];
+      else next[key] = false;
+    },
+  );
+  // The box flipped itself; Vue sees no change to put back.
+  box.checked = preferences.value[key] !== false;
 }
 /** Clearing asks twice: the first press arms it for a few seconds. */
 const clearArmed = ref(false),
@@ -251,7 +277,7 @@ async function clearHistory() {
   }
 }
 const pick = (provider: PreferenceProvider, field: "effort" | "permission") => (event: Event) =>
-  update(provider, field, (event.target as HTMLSelectElement).value);
+  update(provider, field, event.target as HTMLSelectElement);
 /** Desktop notifications need a secure page and the browser's permission; the row says which is missing. */
 const support = ref(notificationSupport());
 const notificationsPossible = computed(
@@ -763,6 +789,12 @@ const offered = (key: keyof SchedulerSettings) => !schedulerReady.value || sched
             <option v-for="level in REASONING_EFFORTS" :key="level" :value="level">{{ effortLabel(level) }}</option>
           </select>
         </label>
+        <InlineError
+          v-if="failed?.at === `${provider}.effort`"
+          :error="failed.error"
+          dismissible
+          @dismiss="failed = undefined"
+        />
         <label v-if="clientInfo(provider).permissionModes.length" class="preference-row">
           <span
             ><strong>{{ t("Default permission") }}</strong
@@ -784,6 +816,12 @@ const offered = (key: keyof SchedulerSettings) => !schedulerReady.value || sched
             </option>
           </select>
         </label>
+        <InlineError
+          v-if="failed?.at === `${provider}.permission`"
+          :error="failed.error"
+          dismissible
+          @dismiss="failed = undefined"
+        />
         <p v-if="preferences[provider].permission === 'danger'" class="preference-note danger">
           {{ t("New sessions will run tools without asking. Only choose this for directories you trust completely.") }}
         </p>
@@ -813,6 +851,12 @@ const offered = (key: keyof SchedulerSettings) => !schedulerReady.value || sched
             @change="setSwitch('agent_tools', $event.target as HTMLInputElement)"
           />
         </label>
+        <InlineError
+          v-if="failed?.at === 'agent_tools'"
+          :error="failed.error"
+          dismissible
+          @dismiss="failed = undefined"
+        />
         <label class="preference-row">
           <span>
             <strong>{{ t("Cross-review code tickets") }}</strong>
@@ -829,6 +873,12 @@ const offered = (key: keyof SchedulerSettings) => !schedulerReady.value || sched
             @change="setSwitch('cross_review', $event.target as HTMLInputElement)"
           />
         </label>
+        <InlineError
+          v-if="failed?.at === 'cross_review'"
+          :error="failed.error"
+          dismissible
+          @dismiss="failed = undefined"
+        />
         <label class="preference-row">
           <span>
             <strong>{{ t("Deliver low-risk tickets automatically") }}</strong>
@@ -849,6 +899,12 @@ const offered = (key: keyof SchedulerSettings) => !schedulerReady.value || sched
             @change="setSwitch('auto_deliver_low_risk', $event.target as HTMLInputElement)"
           />
         </label>
+        <InlineError
+          v-if="failed?.at === 'auto_deliver_low_risk'"
+          :error="failed.error"
+          dismissible
+          @dismiss="failed = undefined"
+        />
         <template v-if="backendCapabilities.resourceMonitoring">
           <label class="preference-row">
             <span
@@ -870,6 +926,12 @@ const offered = (key: keyof SchedulerSettings) => !schedulerReady.value || sched
               @change="setSwitch('resource_monitoring', $event.target as HTMLInputElement)"
             />
           </label>
+          <InlineError
+            v-if="failed?.at === 'resource_monitoring'"
+            :error="failed.error"
+            dismissible
+            @dismiss="failed = undefined"
+          />
           <div class="preference-row">
             <span
               ><strong>{{ t("Recorded history") }}</strong
@@ -1137,5 +1199,8 @@ const offered = (key: keyof SchedulerSettings) => !schedulerReady.value || sched
   .palette-choices {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
+}
+.preference-card > .explained-error {
+  margin: 0 0 10px;
 }
 </style>
