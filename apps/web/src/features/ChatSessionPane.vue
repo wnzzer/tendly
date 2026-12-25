@@ -2380,16 +2380,15 @@ async function steer(item: QueuedMessage, justWritten = false) {
     content = queuedContent(item, !!orchestrator),
     mentions = composerMentions(item.references);
   const requeue = (message: QueuedMessage, held?: HeldMessage) =>
-    justWritten && !held ? messageQueue.push(id, message) : messageQueue.putBack(id, message, held);
+    justWritten ? messageQueue.push(id, { ...message, held }) : messageQueue.putBack(id, message, held);
   if (steering.value) return requeue(item);
   steering.value = true;
   error.value = "";
   const { endpoint_profile_id: profileId, configuration_revision: configurationRevision } = props.session;
   const message: SentMessage = { id: item.id, content, state: "sending", ...(mentions.length ? { mentions } : {}) };
-  keepSent(target, {
-    ...message,
-    steer: { item, profileId, configurationRevision, after: lastChatSeq(events.value) ?? 0 },
-  });
+  // Tried before, it may be in the conversation since then.
+  const after = target.sent?.find(sent => sent.id === item.id)?.steer?.after ?? lastChatSeq(events.value) ?? 0;
+  keepSent(target, { ...message, steer: { item, profileId, configurationRevision, after } });
   showSent();
   try {
     const receipt = await request<RoutingReceipt>(
@@ -2418,13 +2417,15 @@ async function steer(item: QueuedMessage, justWritten = false) {
     forgetSent(target, item.id);
     // It waits for the turn it could not join. With none running it would only be refused again.
     const running = props.session.id !== id || view.value.turn === "running";
-    requeue(item, running ? undefined : refusedFor(errorMessage(cause)));
+    requeue(item, running ? undefined : heldFor(cause));
     if (running && props.session.id === id) error.value = errorMessage(cause);
   } finally {
     steering.value = false;
   }
 }
 const refusedFor = (reason: string): HeldMessage => ({ why: "refused", reason });
+const heldFor = (cause: unknown): HeldMessage =>
+  turnStillGoing(cause) ? { why: "busy" } : refusedFor(errorMessage(cause));
 /**
  * A message the server closed is over there: asked again under the same id it
  * only repeats that. It was not delivered, so trying again is a new message.
@@ -2823,7 +2824,7 @@ async function deliver(id: string, target: ChatDraft) {
       if (target.pending?.id !== messageId) return;
       target.pending = undefined;
       target.notice = undefined;
-      messageQueue.putBack(id, item, turnStillGoing(cause) ? { why: "busy" } : refusedFor(errorMessage(cause)));
+      messageQueue.putBack(id, item, heldFor(cause));
       return;
     } else {
       await compositionOver(id);
