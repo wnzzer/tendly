@@ -195,3 +195,23 @@ test('a conversation still being read is not greeted as a new one, nor when it c
   await pane.getByRole('button', { name: '刷新对话' }).first().click();
   await pane.locator('.chat-message.user', { hasText: 'hello' }).waitFor();
 });
+
+test('words typed as the line drops stay, and the session is not taken for one to turn on', async () => {
+  const session = await createSession(api, workspace.id, { provider: 'claude_code', title: 'dropped', interaction_mode: 'structured' });
+  await setLayout(api, paneFor('dropped', session));
+  const page = await browser.newPage(), pane = page.locator('[data-pane-id="dropped"]'), input = pane.locator('.chat-composer textarea');
+  // Read once; then nothing answers. Using the input starts the client, and reads the conversation again.
+  let read = 0;
+  await page.route(`**/api/sessions/${session.id}/conversation`, route => read++ ? route.abort() : route.continue());
+  await page.route(`**/api/sessions/${session.id}/start**`, route => route.abort());
+  await page.goto(gateway.base);
+  await until(() => read === 1, 10000, 'the first read');
+  await page.locator('.dock-pane').first().waitFor();
+  await page.waitForTimeout(500);
+  await input.blur();
+  await input.focus();
+  await input.fill('typed offline');
+  await pane.getByRole('button', { name: '刷新对话' }).first().waitFor();
+  assert.equal(await pane.getByText('启用对话界面').count(), 0, 'no offer to turn the conversation on');
+  assert.equal(await input.inputValue(), 'typed offline');
+});

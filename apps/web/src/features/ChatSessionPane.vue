@@ -2201,6 +2201,7 @@ watch(
     switchTarget.value = undefined;
     brainHandoff.value = undefined;
     void refreshBrainHandoff();
+    readOf.value = "";
     mode.value = undefined;
     events.value = [];
     older.value = undefined;
