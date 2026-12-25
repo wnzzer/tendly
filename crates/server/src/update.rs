@@ -123,6 +123,7 @@ impl Install {
         }
     }
     /// The directories whose entries an update replaces.
+    #[cfg(unix)]
     fn directories(&self) -> Vec<PathBuf> {
         match self {
             Self::File(program) => program
