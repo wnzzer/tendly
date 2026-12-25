@@ -186,6 +186,12 @@ test('a slow answer holds only what it is about, and is not waited for in silenc
     await button('验收').click();
     await until(async () => await stage(c) === 'delivered', 5000, `${name}: C delivered`);
     await button('正在验收…').waitFor({ state: 'hidden', timeout: 5000 });
+
+    // 6. It was the last one: its row leaves the list, and the focus goes to what is still there.
+    answer.list = pass;
+    await row(c).waitFor({ state: 'detached', timeout: ASKED });
+    await close();
+    assert.notEqual(await page.evaluate(() => document.activeElement.tagName), 'BODY', `${name}: the focus is nowhere after closing`);
   };
   await Promise.all([
     run('desktop', wide, { viewport: { width: 1440, height: 900 } }),
