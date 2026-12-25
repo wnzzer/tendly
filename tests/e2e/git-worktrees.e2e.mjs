@@ -362,7 +362,9 @@ for (const [name, viewport, options, split] of [
   try {
     const editor = { type: 'pane', id: 'readme', kind: 'editor', title: 'README.md', metadata: { workspace_id: preview.workspace.id, path: 'README.md' } };
     const page = await openTrees(small, split ? { type: 'split', id: 's', direction: 'horizontal', ratio: 0.6, first: editor, second: changes() } : changes());
-    const check = async what => { await page.waitForTimeout(350); assert.deepEqual(await overflowing(page), [], what); };
+    // Measured once nothing slides any more: on a busy machine a dialog is still on its way in after the pause.
+    const still = () => page.waitForFunction(() => !document.getAnimations().some(({ playState, effect }) => playState === 'running' && effect?.getComputedTiming().iterations !== Infinity));
+    const check = async what => { await page.waitForTimeout(350); await still(); assert.deepEqual(await overflowing(page), [], what); };
     await check('the list');
     const last = page.locator('.git-tree-row').last();
     await last.scrollIntoViewIfNeeded();
