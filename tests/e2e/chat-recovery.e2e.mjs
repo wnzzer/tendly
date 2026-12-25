@@ -27,7 +27,11 @@ const wait = ms => new Promise(done => setTimeout(done, ms));
 const mine = (pane, text) => pane.locator('.chat-message.user').filter({ hasText: text });
 const events = async session => (await browser.api(`/sessions/${session.id}/conversation`)).events;
 const said = async (session, text) => (await events(session)).filter(event => event.type === 'message' && event.role === 'user' && event.text.includes(text));
-const answered = (pane, nth = 0) => pane.locator('.chat-message.assistant').nth(nth).waitFor();
+/** Answered, and the turn over: what is written before that would be steered into it. */
+const answered = async (pane, nth = 0) => {
+  await pane.locator('.chat-message.assistant').nth(nth).waitFor();
+  await pane.locator('.chat-stop').waitFor({ state: 'detached' });
+};
 const refuse = (route, status = 400) => route.fulfill({ status, json: { error: 'Refused by the test' } });
 const kept = page => page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('tendly.chat')).map(key => sessionStorage[key]).join('\n'));
 const unknown = (pane, text) => mine(pane, text).locator('.chat-outgoing.is-unknown');
@@ -400,19 +404,22 @@ test('a deleted session leaves nothing kept, and a browser that keeps nothing st
   assert.deepEqual(browser.errors.filter(error => /Quota|full/.test(error)), []);
 });
 
-/** The super agent on the canvas, with a requirement of one ticket. One brain does for the file. */
+/** The super agent on the canvas, with two tickets planned. One brain, and one plan, do for the file. */
 let brain;
-async function planned(title, ticket) {
-  brain ??= await browser.api('/orchestrator/brains', { provider: 'claude_code', endpoint_profile_id: profile.id });
-  const plan = { action: 'plan', title, tickets: [{ ...ticket, task: 'Do it', provider: 'claude_code', endpoint_id: profile.id, deliverable: 'conclusion', workspace: 'E2E' }] };
-  await browser.api(`/sessions/${brain.id}/conversation/message`, { id: randomUUID(), target_ref: { kind: 'session', id: brain.id }, content: `tendly-call ${JSON.stringify({ name: 'tendly_ticket', arguments: plan })}` });
-  await until(async () => (await browser.api(`/orchestrator/requirements?brain_session_id=${brain.id}`)).requirements?.some(item => item.requirement.title === title), 20000, 'the plan');
+async function planned() {
+  if (!brain) {
+    brain = await browser.api('/orchestrator/brains', { provider: 'claude_code', endpoint_profile_id: profile.id });
+    const ticket = { task: 'Do it', provider: 'claude_code', endpoint_id: profile.id, deliverable: 'conclusion', workspace: 'E2E' };
+    const plan = { action: 'plan', title: 'Recovery', tickets: [{ ...ticket, key: 'REC', title: 'Keep the words' }, { ...ticket, key: 'LED', title: 'Ask the ledger' }] };
+    await browser.api(`/sessions/${brain.id}/conversation/message`, { id: randomUUID(), target_ref: { kind: 'session', id: brain.id }, content: `tendly-call ${JSON.stringify({ name: 'tendly_ticket', arguments: plan })}` });
+    await until(async () => (await browser.api(`/orchestrator/requirements?brain_session_id=${brain.id}`)).requirements?.length === 1, 20000, 'the plan');
+  }
   await setLayout(browser.api, { type: 'pane', id: 'brain', kind: 'orchestrator', title: 'Super agent', metadata: { brain_session_id: brain.id } });
   return brain;
 }
 
 test('the super agent\'s box keeps words and references, and a lost answer is settled by the ledger', async () => {
-  const brain = await planned('Recovery', { key: 'REC', title: 'Keep the words' });
+  const brain = await planned();
   const page = await browser.newPage();
   await page.goto(gateway.base);
   const pane = page.locator('.orch-chat'), input = pane.locator('[data-pane-input]');
@@ -457,7 +464,7 @@ test('the super agent\'s box keeps words and references, and a lost answer is se
 });
 
 test('a message to a ticket whose answer was lost is settled by the ledger after a reload', async () => {
-  await planned('Ledger', { key: 'LED', title: 'Ask the ledger' });
+  await planned();
   const page = await browser.newPage();
   await page.goto(gateway.base);
   const pane = page.locator('.orch-chat'), input = pane.locator('[data-pane-input]');
