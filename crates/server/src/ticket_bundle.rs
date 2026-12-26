@@ -451,7 +451,6 @@ impl BundleFile {
 
 /// What to send so that the other machine has a commit.
 #[derive(Debug)]
-#[allow(dead_code)] // For the dispatch ticket.
 pub(crate) enum Outbound {
     /// It has the commit already.
     NotNeeded,
@@ -723,7 +722,6 @@ async fn create_bundle(
 /// On the machine that owns the ticket: pack what the other one lacks of
 /// `commit`, given the commits it `have`s. Ids it has that are unknown here are
 /// ignored.
-#[allow(dead_code)] // For the dispatch ticket.
 pub(crate) async fn pack_for_peer(
     repo: &Path,
     commit: &str,
@@ -1205,7 +1203,6 @@ pub(crate) async fn import_for_run(
 /// A run that went on after its result was taken hands in the next one the same
 /// way, under the same id and `base`. That must build on the one before;
 /// otherwise it is refused as [`BundleError::RefTaken`] and nothing changes.
-#[allow(dead_code)] // For the dispatch ticket.
 pub(crate) async fn import_result(
     repo: &Path,
     run: Uuid,
@@ -1502,7 +1499,6 @@ pub(crate) async fn common_commits(repo: &Path, reported: &[String]) -> Result<V
 /// The commits to report for [`common_commits`]: where the history began,
 /// points ever further back from HEAD, and the branch tips. A side that is
 /// ahead or behind still names one the other knows.
-#[allow(dead_code)] // For the dispatch ticket.
 pub(crate) async fn reported_commits(repo: &Path) -> Result<Vec<String>> {
     let shared = Repo::of(repo).await?;
     let mut commits = Vec::new();

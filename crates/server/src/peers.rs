@@ -47,6 +47,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     routing::{get, post, put},
 };
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -517,6 +518,12 @@ impl Peers {
         self.get(id).map(|peer| peer.name)
     }
 
+    /// Whether that machine lets this one use its sessions from here.
+    pub(crate) fn controls(&self, id: Uuid) -> bool {
+        self.get(id)
+            .is_some_and(|peer| peer.granted == Some(Grant::Control))
+    }
+
     /// Who a call from a paired machine is, for the activity a person sees.
     pub fn who(&self, id: Uuid) -> Value {
         json!({ "kind": "machine", "peer_id": id, "title": self.name_of(id) })
@@ -800,37 +807,13 @@ async fn send(
 async fn answered(
     base: &str,
     channel: Option<peer_route::Channel>,
-    request: reqwest::RequestBuilder,
+    mut request: reqwest::RequestBuilder,
     body: Option<&Value>,
 ) -> std::result::Result<Value, Failure> {
-    let mut request = request
-        .header("X-Tendly-Client", "peer")
-        .header(peer_route::CHANNEL_HEADER, "1");
     if let Some(body) = body {
         request = request.json(body);
     }
-    let sent = match channel {
-        None => request.send().await,
-        Some(channel) => {
-            let lost = |why: String| Failure::Unreachable { why, sent: true };
-            let request = request.build().map_err(|error| lost(error.to_string()))?;
-            Ok(channel.send(request).await.map_err(lost)?)
-        }
-    };
-    let response = match sent {
-        Ok(response) => response,
-        Err(error) => {
-            let sent = !error.is_connect();
-            let why = if error.is_timeout() {
-                "it did not answer in time".into()
-            } else if sent {
-                error.to_string()
-            } else {
-                not_connected(base).await
-            };
-            return Err(Failure::Unreachable { why, sent });
-        }
-    };
+    let response = responded(base, channel, request).await?;
     let status = response.status();
     let text = response
         .text()
@@ -851,6 +834,39 @@ async fn answered(
         return Err(Failure::Refused(status, message));
     }
     Ok(value)
+}
+
+/// Send a request and wait for the head of its answer.
+async fn responded(
+    base: &str,
+    channel: Option<peer_route::Channel>,
+    request: reqwest::RequestBuilder,
+) -> std::result::Result<reqwest::Response, Failure> {
+    let request = request
+        .header("X-Tendly-Client", "peer")
+        .header(peer_route::CHANNEL_HEADER, "1");
+    let sent = match channel {
+        None => request.send().await,
+        Some(channel) => {
+            let lost = |why: String| Failure::Unreachable { why, sent: true };
+            let request = request.build().map_err(|error| lost(error.to_string()))?;
+            Ok(channel.send(request).await.map_err(lost)?)
+        }
+    };
+    match sent {
+        Ok(response) => Ok(response),
+        Err(error) => {
+            let sent = !error.is_connect();
+            let why = if error.is_timeout() {
+                "it did not answer in time".into()
+            } else if sent {
+                error.to_string()
+            } else {
+                not_connected(base).await
+            };
+            Err(Failure::Unreachable { why, sent })
+        }
+    }
 }
 
 /// Why a connection to `base` failed, in terms of what to do about it.
@@ -926,11 +942,48 @@ async fn try_call(
     body: Option<&Value>,
     limit: Duration,
 ) -> std::result::Result<(Value, Route), Failure> {
+    let again = method == reqwest::Method::GET;
+    let (answer, route) = walked(
+        state,
+        peer,
+        method,
+        path,
+        limit,
+        again,
+        |base, channel, request| {
+            Box::pin(async move { answered(&base, channel, request, body).await })
+        },
+    )
+    .await?;
+    if let Some(peer) = state.peers.get(peer.id) {
+        peer_route::consider_answer(state, &peer, &route, &answer);
+    }
+    Ok((answer, route))
+}
+
+/// Make a call at the first address of `peer` that takes it, with `make`
+/// sending the request and reading what comes back, all within `limit`.
+/// `again` says that a call which may have arrived can be made once more.
+async fn walked<'a, T>(
+    state: &AppState,
+    peer: &Peer,
+    method: reqwest::Method,
+    path: &str,
+    limit: Duration,
+    again: bool,
+    make: impl Fn(
+        String,
+        Option<peer_route::Channel>,
+        reqwest::RequestBuilder,
+    ) -> BoxFuture<'a, std::result::Result<T, Failure>>,
+) -> std::result::Result<(T, Route), Failure> {
     if peer.addresses().is_empty() || peer.token.is_none() {
         return Err(Failure::NoAddress);
     }
     let mut walk = Walk::new(state, peer);
-    while let Some(mut route) = walk.next().await {
+    let mut may_have_arrived = false;
+    // On the heap: the handshakes in it are more than a deep caller's stack holds.
+    while let Some(mut route) = Box::pin(walk.next()).await {
         let url = format!("{}{path}", route.base.trim_end_matches('/'));
         let mut request = client()
             .request(method.clone(), url)
@@ -947,8 +1000,7 @@ async fn try_call(
             Some(Told::Unknown) | None => {}
         }
         let channel = route.channel.take();
-        let outcome =
-            tokio::time::timeout(limit, answered(&route.base, channel, request, body)).await;
+        let outcome = tokio::time::timeout(limit, make(route.base.clone(), channel, request)).await;
         let outcome = outcome.unwrap_or_else(|_| {
             Err(Failure::Unreachable {
                 why: "it did not answer in time".into(),
@@ -956,28 +1008,123 @@ async fn try_call(
             })
         });
         match outcome {
-            Ok(answer) => {
-                if let Some(peer) = state.peers.get(peer.id) {
-                    peer_route::consider_answer(state, &peer, &route, &answer);
-                }
-                return Ok((answer, route));
-            }
+            Ok(answer) => return Ok((answer, route)),
             Err(Failure::Unreachable { why, sent }) => {
                 walk.failed(&route.base, why);
-                if sent && method != reqwest::Method::GET {
+                may_have_arrived |= sent;
+                if sent && !again {
                     break;
                 }
             }
             Err(failure) => return Err(failure),
         }
     }
-    if walk.refused() {
+    if walk.refused() && !may_have_arrived {
         return Err(Failure::Unproven(walk.why));
     }
     Err(Failure::Unreachable {
         why: walk.why,
-        sent: false,
+        sent: may_have_arrived,
     })
+}
+
+/// What goes along with a call about a run.
+pub(crate) enum Sent<'a> {
+    Nothing,
+    Json(&'a Value),
+    File(&'a std::path::Path),
+}
+
+/// How a call about a run went wrong before the other machine said anything
+/// about it.
+#[derive(Debug)]
+pub(crate) enum Unanswered {
+    /// It is not paired with this machine any more, or says so.
+    Unpaired(String),
+    /// It cannot be reached for now. `sent` when the call may have arrived.
+    Away { why: String, sent: bool },
+}
+
+/// Make a call about a run of this machine's on `id`, which may be made any
+/// number of times. `read` takes the answer in, whatever its status.
+pub(crate) async fn on_run<T: Send>(
+    state: &AppState,
+    id: Uuid,
+    method: reqwest::Method,
+    path: &str,
+    sent: Sent<'_>,
+    limit: Duration,
+    read: fn(reqwest::Response) -> BoxFuture<'static, std::result::Result<T, String>>,
+) -> std::result::Result<T, Unanswered> {
+    let Some(peer) = state.peers.get(id) else {
+        return Err(if state.peers.unread() {
+            Unanswered::Away {
+                why: "the list of paired machines could not be read".into(),
+                sent: false,
+            }
+        } else {
+            Unanswered::Unpaired("it is not paired with this machine any more".into())
+        });
+    };
+    let sent = &sent;
+    let made = walked(
+        state,
+        &peer,
+        method,
+        path,
+        limit,
+        true,
+        |base, channel, mut request| {
+            Box::pin(async move {
+                match sent {
+                    Sent::Nothing => {}
+                    Sent::Json(body) => request = request.json(body),
+                    Sent::File(path) => {
+                        let lost = |error: std::io::Error| Failure::Unreachable {
+                            why: format!("the code to send could not be read: {error}"),
+                            sent: false,
+                        };
+                        let file = tokio::fs::File::open(path).await.map_err(lost)?;
+                        let size = file.metadata().await.map_err(lost)?.len();
+                        request = request
+                            .header(header::CONTENT_LENGTH, size)
+                            .body(reqwest::Body::from(file));
+                    }
+                }
+                let response = responded(&base, channel, request).await?;
+                if response.status() == StatusCode::UNAUTHORIZED {
+                    return Err(Failure::Unknown);
+                }
+                if response.status().is_server_error() {
+                    let status = response.status();
+                    return Err(Failure::Unreachable {
+                        why: format!("it answered {status}"),
+                        sent: true,
+                    });
+                }
+                read(response)
+                    .await
+                    .map_err(|why| Failure::Unreachable { why, sent: true })
+            })
+        },
+    )
+    .await;
+    match made {
+        Ok((answer, _)) => Ok(answer),
+        Err(Failure::Unknown) => Err(Unanswered::Unpaired(
+            "it no longer recognises this machine".into(),
+        )),
+        Err(Failure::NoAddress) => Err(Unanswered::Away {
+            why: "it has no address this machine can reach".into(),
+            sent: false,
+        }),
+        Err(Failure::Unproven(why)) => Err(Unanswered::Away { why, sent: false }),
+        Err(Failure::Unreachable { why, sent }) => Err(Unanswered::Away { why, sent }),
+        Err(Failure::Refused(status, message)) => Err(Unanswered::Away {
+            why: format!("it answered {status}: {message}"),
+            sent: true,
+        }),
+    }
 }
 
 // ---- What the person sees and does, from this machine's own window.

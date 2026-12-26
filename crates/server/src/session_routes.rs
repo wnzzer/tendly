@@ -197,6 +197,7 @@ pub(super) async fn open_session_in_terminal(
 ) -> Result<(StatusCode, Json<Session>)> {
     let _guard = state.operations.lock().await;
     let source = session_record(&state, id).await?;
+    crate::remote_dispatch::refuse_stand_in(&state, id).await?;
     let record = launch::terminal_reopen(&state, &source).await?;
     Ok((StatusCode::CREATED, Json(record)))
 }
@@ -228,6 +229,7 @@ pub(super) async fn session_launch_plan(
         });
     }
     let session = session_record(&state, id).await?;
+    crate::remote_dispatch::refuse_stand_in(&state, id).await?;
     if !query.force
         && matches!(
             session.status,
@@ -478,6 +480,9 @@ pub(super) async fn discard_session(
         return Err(ApiError::conflict(
             "Archive this session before deleting it.",
         ));
+    }
+    if crate::remote_dispatch::unfinished(&state, id).await? {
+        return Err(ApiError::conflict(crate::remote_dispatch::NOT_CLEANED));
     }
     if db(&state, move |store| store.ticket_of_session(id))
         .await?

@@ -420,6 +420,10 @@ async fn move_checkout(
 ) -> Result<Json<Session>> {
     let _guard = state.operations.lock().await;
     let session = session_record(state, id).await?;
+    // Its result comes into the worktree it was given.
+    if ticket.is_none() {
+        crate::remote_dispatch::refuse_stand_in(state, id).await?;
+    }
     // A terminal cannot change its directory while it runs, and ending it is
     // the user's decision, not a side effect of choosing a branch.
     if state

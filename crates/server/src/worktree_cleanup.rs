@@ -716,8 +716,11 @@ async fn standing(
             reasons.push("needed_by_ticket");
         }
     }
-    if crate::remote_runs::keeps(state, &tree.path).await? {
-        // The ticket is another machine's, which has not confirmed it.
+    // The ticket is another machine's, which has not confirmed it, or its
+    // worker is on another machine, which still has code for this worktree.
+    if crate::remote_runs::keeps(state, &tree.path).await?
+        || crate::remote_dispatch::keeps(state, &tree.path).await?
+    {
         reasons.push("ticket_active");
     }
     if workspace_in(ledger, place).is_some() {

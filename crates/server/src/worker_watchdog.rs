@@ -145,7 +145,10 @@ pub(crate) async fn sweep_at(
         now,
     };
     for ticket in db(state, |store| store.tickets_in_stage(TicketStage::Running)).await? {
-        if let Some(session) = ticket.session_id.filter(|_| ticket.stall.is_none())
+        // The worker of a ticket on another machine leaves no trace here.
+        if let Some(session) = ticket
+            .session_id
+            .filter(|_| ticket.stall.is_none() && ticket.machine.is_none())
             && let Err(error) = inspect(state, &ticket, session, &scan).await
         {
             tracing::warn!(%session, "worker watchdog: {}", error.message);

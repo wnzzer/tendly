@@ -915,7 +915,8 @@ async fn check_machine(
         return Ok(None);
     };
     if let std::collections::hash_map::Entry::Vacant(entry) = hosts.entry(id) {
-        entry.insert(crate::peers::ticket_host(state, id).await?);
+        // On the heap: asked from deep within a call of the super agent's.
+        entry.insert(Box::pin(crate::peers::ticket_host(state, id)).await?);
     }
     hosts[&id].check(ticket)
 }
@@ -1490,6 +1491,8 @@ async fn person_view_with(
                 .await?
                 .as_ref()
                 .map_or(Value::Null, crate::progress_notes::view);
+        let remote = crate::remote_dispatch::view(state, ticket).await?;
+        view["tickets"][index]["remote"] = json!(remote);
         let Some(session) = ticket.session_id else {
             continue;
         };
@@ -1540,7 +1543,10 @@ async fn person_view_with(
             entry["effort_ignored"] =
                 json!(ticket.effort.is_some() && ticket.effort != profile.effort);
         }
-        entry["activity"] = json!(crate::agent_sessions::activity(state, session));
+        entry["activity"] = match &remote {
+            Some(remote) => remote["activity"].clone(),
+            None => json!(crate::agent_sessions::activity(state, session)),
+        };
         // Put to sleep by Tendly once idle (crate::idle_stop): the row says so.
         entry["worker_stop_reason"] = json!(worker.as_ref().and_then(|s| s.stop_reason.as_deref()));
         entry["run"] = crate::ticket_run::run_view(state, session).await;
@@ -1915,12 +1921,11 @@ async fn brain_list(
         for ticket in tickets.iter().filter(|ticket| live(ticket)) {
             let report = latest_ticket_report(state, ticket).await?;
             let next = json!({ "action": "get", "requirement_id": id, "offset": row["tickets"].as_array().unwrap().len() });
-            row["tickets"].as_array_mut().unwrap().push(ticket_summary(
-                state,
-                ticket,
-                report.as_ref(),
-                &targets,
-            ));
+            let mut summary = ticket_summary(state, ticket, report.as_ref(), &targets);
+            if let Some(remote) = crate::remote_dispatch::brief(state, ticket).await? {
+                summary["remote"] = remote;
+            }
+            row["tickets"].as_array_mut().unwrap().push(summary);
             if serialized_size(&row) > 7_500 {
                 row["tickets"].as_array_mut().unwrap().pop();
                 row["truncated"] = json!(true);
@@ -1981,6 +1986,9 @@ async fn brain_ticket_summary(
         row["watchdog_warning"] = json!(observation.warning.as_deref().map(preview));
         row["truncated"] = json!(true);
         row["details"] = json!({ "action": "get", "ticket_id": ticket.id, "fields": ["details"] });
+    }
+    if let Some(remote) = crate::remote_dispatch::brief(state, ticket).await? {
+        row["remote"] = remote;
     }
     Ok(row)
 }
@@ -3797,9 +3805,10 @@ async fn restart(
         None
     };
     let ticket = ticket_record(state, id).await?;
-    // Everything below starts a worker on this machine.
+    // Everything below starts a worker on this machine, and a second one
+    // beside the one that may be at work there.
     if ticket.machine.is_some() {
-        return Err(ApiError::conflict(crate::scheduler::OTHER_MACHINE));
+        return Err(ApiError::conflict(crate::remote_dispatch::NO_RESTART));
     }
     // The person sends handed-over work back to a worker that has stopped;
     // one that still runs takes their message as it is.

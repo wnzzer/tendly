@@ -154,6 +154,7 @@ pub(crate) async fn notify_running(state: &AppState) -> Result<(), ApiError> {
             continue;
         };
         if ticket.stall.is_some()
+            || ticket.machine.is_some()
             || matches!(
                 ticket.routing.work_phase,
                 Some(tendly_domain::WorkPhase::Verification | tendly_domain::WorkPhase::WrapUp)

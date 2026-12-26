@@ -70,6 +70,7 @@ mod progress_notes;
 mod providers;
 mod pty_routes;
 mod quota_reserve;
+mod remote_dispatch;
 mod remote_runs;
 mod report_asks;
 mod resources;
@@ -450,7 +451,11 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     remote_runs::reconcile_after_restart(&state)
         .await
         .map_err(|e| e.message)?;
+    remote_dispatch::reconcile_after_restart(&state)
+        .await
+        .map_err(|e| e.message)?;
     scheduler::spawn(state.clone());
+    remote_dispatch::spawn(state.clone());
     worker_watchdog::spawn(state.clone());
     report_asks::spawn(state.clone());
     worktree_cleanup::spawn(state.clone());

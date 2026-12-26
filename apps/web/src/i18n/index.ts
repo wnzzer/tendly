@@ -3608,8 +3608,12 @@ export const zhCN: Readonly<Record<string, string>> = {
   "The worker session is no longer running; your reply was parked and has not been delivered yet.":
     "当前 worker 会话已不在，你的回复已暂存但尚未送达。",
   "The worker was not restarted; your message is kept. {reason}": "worker 没有重启，消息已保留。{reason}",
-  "This version cannot send tickets to other machines yet. Set the ticket's machine to this one to run it here.":
-    "这个版本还不能派到其他机器。要在本机执行，请把工单的机器改回本机。",
+  "This ticket's worker is on another machine, and this version cannot restart it from here. Look at it on that machine, or cancel the ticket.":
+    "工单的 worker 在另一台机器上，这个版本还不能从本机重启它。请到那台机器上查看，或取消工单。",
+  "This ticket's worker runs on another machine. This session only stands in for it here and cannot be started; open the worker on that machine.":
+    "工单的 worker 在另一台机器上运行。这个会话只是它在本机的替身，不能启动；请到那台机器上打开 worker。",
+  "This session stands in for a worker on another machine, which has not finished and cleaned up yet.":
+    "这个会话是工单在另一台机器上的 worker 的替身，那边还没有结束并清理。",
   "The machine this ticket names is no longer paired with this one. Change the ticket's machine.":
     "工单指定的机器已不再与本机配对，请给工单换一台机器。",
   "The ticket is waiting for acceptance; only the person sends it back to a stopped worker.":

@@ -104,6 +104,8 @@ pub(crate) struct Pool {
     pub(crate) profiles: Vec<EndpointProfile>,
     /// The slots taken, reviewers and repairs included (crate::slots).
     pub(crate) running: Vec<Holder>,
+    /// Workers on other machines (crate::remote_dispatch). They take no slot.
+    pub(crate) elsewhere: Vec<Holder>,
     /// The endpoints of the runs of other machines' tickets, which take slots
     /// too (crate::remote_runs).
     pub(crate) remote: Vec<Option<Uuid>>,
@@ -114,7 +116,10 @@ pub(crate) struct Pool {
 
 impl Pool {
     pub(crate) async fn load(state: &AppState) -> Result<Self, ApiError> {
-        let running = crate::slots::holders(state).await?;
+        let (elsewhere, running): (Vec<_>, Vec<_>) = crate::slots::holders(state)
+            .await?
+            .into_iter()
+            .partition(|holder| holder.machine.is_some());
         let remote = crate::remote_runs::working(state).await?;
         let due = crate::slots::due(state, &running).await?;
         let (profiles, outcomes) = db(state, |store| {
@@ -130,6 +135,7 @@ impl Pool {
         Ok(Self {
             profiles,
             running,
+            elsewhere,
             remote,
             due,
             health: health(outcomes),
@@ -177,6 +183,38 @@ impl Pool {
         )
     }
 
+    /// What a requirement runs at once. A ticket on another machine is part of
+    /// that when the requirement has a limit of its own; without one the limit
+    /// is this machine's slots, of which it takes none.
+    fn used_by(&self, limits: &Settings, requirement: Uuid) -> usize {
+        let elsewhere = limits.per_requirement.map(|_| &self.elsewhere);
+        self.running
+            .iter()
+            .chain(elsewhere.into_iter().flatten())
+            .filter(|holder| holder.requirement_id == requirement)
+            .count()
+    }
+
+    /// Whether a requirement may have one more ticket run on another machine.
+    /// The slots and endpoints here have no say in that.
+    pub(crate) fn room_elsewhere(
+        &self,
+        limits: &Settings,
+        requirement: Uuid,
+    ) -> Result<(), Box<Waiting>> {
+        let used = self.used_by(limits, requirement);
+        match limits.per_requirement {
+            Some(limit) if used >= limit => Err(Waiting::slots(
+                "requirement_slots",
+                format!("the requirement's worker slots are busy ({used}/{limit})"),
+                used,
+                limit,
+            )
+            .into()),
+            _ => Ok(()),
+        }
+    }
+
     /// Whether the total and the requirement have a slot free. What is new
     /// also leaves one to each review and repair that is due.
     pub(crate) fn room(
@@ -195,11 +233,7 @@ impl Pool {
             )
             .into());
         }
-        let used = self
-            .running
-            .iter()
-            .filter(|holder| holder.requirement_id == requirement)
-            .count();
+        let used = self.used_by(limits, requirement);
         let limit = limits.per_requirement.unwrap_or(limits.slots);
         if used >= limit {
             return Err(Waiting::slots(

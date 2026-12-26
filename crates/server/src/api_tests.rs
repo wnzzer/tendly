@@ -20,6 +20,7 @@ mod orchestrator_tests;
 mod peer_tests;
 mod profile_tests;
 mod pty_tests;
+mod remote_dispatch_tests;
 mod remote_runs_tests;
 mod restart_tests;
 mod rework_tests;

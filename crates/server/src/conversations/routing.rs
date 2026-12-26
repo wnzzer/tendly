@@ -469,6 +469,12 @@ async fn route(
         }
     }
     let to = recipient(state, &message).await?;
+    // A worker on another machine has no client here to start: the message is
+    // sent there.
+    let start_recipient = match to.id {
+        Some(id) if crate::remote_dispatch::stands_in(state, id).await? => StartRecipient::Never,
+        _ => start_recipient,
+    };
     if to.closed && message.refs.source_ref.kind == RefKind::System {
         return Ok(receipt(
             &message,
@@ -579,10 +585,18 @@ async fn dispatch(
     to: Recipient,
     first: bool,
 ) -> Result<Value> {
-    let mut reason = None;
+    let mut reason: Option<String> = None;
+    let elsewhere = match to.id.filter(|_| !to.closed) {
+        Some(_) if first && has_earlier(state, message).await? => None,
+        Some(id) => crate::remote_dispatch::hand_over(state, id, message.id, &message.text).await?,
+        None => None,
+    };
     let delivery = if to.closed {
-        reason = Some("The target is closed");
+        reason = Some("The target is closed".into());
         "closed"
+    } else if let Some((delivery, why)) = elsewhere {
+        reason = why;
+        delivery
     } else if let Some(id) = to.id
         && let Some(runtime) = state.chats.get(id).filter(|runtime| runtime.running())
     {
@@ -605,17 +619,17 @@ async fn dispatch(
                 .revision
                 .is_some_and(|revision| revision != session.configuration_revision)
         {
-            reason = Some("The session configuration changed");
+            reason = Some("The session configuration changed".into());
             "closed"
         } else if !steer && !runtime.idle() {
             if message.steer && !supports_steer {
-                reason = Some("This client does not support steering");
+                reason = Some("This client does not support steering".into());
             }
             "queued"
         } else if first && !steer && has_earlier(state, message).await? {
             "queued"
         } else if conflicts_with_submission(state, id, message).await? {
-            reason = Some("This message ID was already used for a different message");
+            reason = Some("This message ID was already used for a different message".into());
             "closed"
         } else {
             let result = if steer {
@@ -636,7 +650,7 @@ async fn dispatch(
                     let reference = message.reference();
                     let status = db(state, move |store| store.message_status(&reference)).await?;
                     if status.is_some_and(|status| status["delivery"] == "dispatching") {
-                        reason = Some("The native dispatch outcome is unknown");
+                        reason = Some("The native dispatch outcome is unknown".into());
                         "uncertain"
                     } else if error.status == StatusCode::CONFLICT {
                         "queued"
@@ -648,14 +662,14 @@ async fn dispatch(
             }
         }
     } else {
-        reason = Some("Waiting for an active session");
+        reason = Some("Waiting for an active session".into());
         "parked"
     };
-    let ack = receipt(message, &to, delivery, reason);
+    let ack = receipt(message, &to, delivery, reason.as_deref());
     let stored = first.then(|| ack.clone());
     let reference = message.reference();
     db(state, move |store| {
-        store.finish_message(&reference, delivery, reason, stored.as_ref())
+        store.finish_message(&reference, delivery, reason.as_deref(), stored.as_ref())
     })
     .await?;
     // Only mark a waiting question answered once a live worker accepts or queues the reply.

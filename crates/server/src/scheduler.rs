@@ -478,6 +478,7 @@ pub fn retry_now(ticket: TicketId) {
             entry.retry_at = Instant::now();
         }
     });
+    crate::remote_dispatch::open_gates();
     wake();
 }
 
@@ -528,6 +529,12 @@ pub async fn pass(state: &AppState) -> Duration {
             error.message
         );
     }
+    if let Err(error) = crate::remote_dispatch::notice(state).await {
+        tracing::warn!(
+            "scheduler could not look for finished runs elsewhere: {}",
+            error.message
+        );
+    }
     if let Err(error) = start_ready(state).await {
         tracing::warn!("scheduler could not start tickets: {}", error.message);
     }
@@ -540,20 +547,38 @@ pub async fn pass(state: &AppState) -> Duration {
     }
 }
 
-/// Why a ticket for another machine stays queued.
-pub(crate) const OTHER_MACHINE: &str = "This version cannot send tickets to other machines yet. Set the ticket's machine to this one to run it here.";
+/// Why a ticket for another machine cannot be sent there as it is. It is never
+/// run here instead. The rules of planning are looked at again: the ticket may
+/// be older than they are, or its tier may have risen.
+fn machine_hold(state: &AppState, ticket: &Ticket, machine: uuid::Uuid) -> Option<String> {
+    if state.peers.name_of(machine).is_none() {
+        return Some(
+            "The machine this ticket names is no longer paired with this one. Change the ticket's machine."
+                .to_owned(),
+        );
+    }
+    crate::orchestrator::machine_refusal(ticket)
+}
 
-/// Hold a ticket that names another machine: a worker started here for it
-/// would be on the wrong machine, with an endpoint this one does not have.
-fn hold_for_machine(state: &AppState, ticket: &Ticket, machine: uuid::Uuid) {
-    let why = if state.peers.name_of(machine).is_none() {
-        "The machine this ticket names is no longer paired with this one. Change the ticket's machine.".to_owned()
-    } else {
-        crate::orchestrator::machine_refusal(ticket).unwrap_or_else(|| OTHER_MACHINE.to_owned())
-    };
-    // An earlier failure to start it here says nothing any more.
-    failed(|all| all.remove(&ticket.id));
-    hold(ticket.id, None, why);
+/// Hold a ticket back until someone acts. True when that is news.
+pub(crate) fn hold_back(ticket: TicketId, why: String) -> bool {
+    let news = blocked_map(|all| all.get(&ticket) != Some(&why));
+    hold(ticket, None, why);
+    news
+}
+
+/// A ticket's worker is running: nothing holds it, and nothing failed.
+pub(crate) fn started(ticket: TicketId) {
+    failed(|all| all.remove(&ticket));
+    release(ticket);
+}
+
+/// Whether a ticket that could not be started waits out its next try.
+fn backing_off(ticket: TicketId) -> bool {
+    failed(|all| {
+        all.get(&ticket)
+            .is_some_and(|failed| failed.retry_at > Instant::now())
+    })
 }
 
 async fn start_ready(state: &AppState) -> Result<(), ApiError> {
@@ -579,7 +604,30 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
                 return Ok(());
             }
             if let Some(machine) = ticket.machine {
-                hold_for_machine(state, ticket, machine);
+                if let Some(why) = machine_hold(state, ticket, machine) {
+                    failed(|all| all.remove(&ticket.id));
+                    hold(ticket.id, None, why);
+                    continue;
+                }
+                let dependencies = ticket.depends_on.clone();
+                if backing_off(ticket.id)
+                    || !db(state, move |store| {
+                        store.dependencies_delivered(&dependencies)
+                    })
+                    .await?
+                {
+                    continue;
+                }
+                if loaded.is_none() {
+                    loaded = Some(Pool::load(state).await?);
+                }
+                let pool = loaded.as_ref().expect("pool loaded");
+                match pool.room_elsewhere(&limits, id) {
+                    Ok(()) => {
+                        crate::remote_dispatch::place(state, &requirement, ticket, machine);
+                    }
+                    Err(wait) => line.wait(ticket.id, *wait),
+                }
                 continue;
             }
             if loaded.is_none() {
@@ -590,10 +638,7 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
                 line.wait(ticket.id, *wait);
                 continue;
             }
-            if failed(|all| {
-                all.get(&ticket.id)
-                    .is_some_and(|failed| failed.retry_at > Instant::now())
-            }) {
+            if backing_off(ticket.id) {
                 continue;
             }
             let selected =
@@ -661,6 +706,10 @@ async fn rebalance(state: &AppState) -> Result<(), ApiError> {
     {
         if dispatch_paused(state) {
             break;
+        }
+        // What endpoint it runs on is the other machine's to say.
+        if ticket.machine.is_some() {
+            continue;
         }
         let Some(session) = ticket.session_id else {
             continue;
@@ -915,39 +964,53 @@ async fn start(
                 retry_now(id);
                 return Ok(true);
             }
-            let changed = failed(|all| {
-                let previous = all.get(&id);
-                let changed = previous.is_none_or(|failed| failed.error != error.message);
-                let attempts = previous.map_or(0, |failed| failed.attempts) + 1;
-                let delay = FIRST_RETRY
-                    .saturating_mul(2u32.saturating_pow(attempts - 1))
-                    .min(LAST_RETRY);
-                all.insert(
-                    id,
-                    Failed {
-                        attempts,
-                        retry_at: Instant::now() + delay,
-                        error: error.message.clone(),
-                        blocked,
-                    },
-                );
-                changed
-            });
-            if changed {
-                notify_brain(
-                    state,
-                    requirement.brain_session_id,
-                    Ref::uuid(RefKind::Ticket, id),
-                    format!(
-                        "\n- {} {} (ticket {id}): worker launch failed: {}",
-                        ticket.key, ticket.title, error.message
-                    ),
-                );
-            }
-            tracing::warn!(ticket = %id, "could not start a worker: {}", error.message);
+            start_failed(state, requirement, &ticket, &error.message, blocked);
             Ok(true)
         }
     }
+}
+
+/// Record that a ticket's worker could not be started, to be tried again after
+/// a pause that grows. The super agent hears of each new reason once.
+/// `blocked` when its base could not be prepared.
+pub(crate) fn start_failed(
+    state: &AppState,
+    requirement: &Requirement,
+    ticket: &Ticket,
+    why: &str,
+    blocked: bool,
+) {
+    let id = ticket.id;
+    let changed = failed(|all| {
+        let previous = all.get(&id);
+        let changed = previous.is_none_or(|failed| failed.error != why);
+        let attempts = previous.map_or(0, |failed| failed.attempts) + 1;
+        let delay = FIRST_RETRY
+            .saturating_mul(2u32.saturating_pow(attempts - 1))
+            .min(LAST_RETRY);
+        all.insert(
+            id,
+            Failed {
+                attempts,
+                retry_at: Instant::now() + delay,
+                error: why.to_owned(),
+                blocked,
+            },
+        );
+        changed
+    });
+    if changed {
+        notify_brain(
+            state,
+            requirement.brain_session_id,
+            Ref::uuid(RefKind::Ticket, id),
+            format!(
+                "\n- {} {} (ticket {id}): worker launch failed: {why}",
+                ticket.key, ticket.title
+            ),
+        );
+    }
+    tracing::warn!(ticket = %id, "could not start a worker: {why}");
 }
 
 async fn launch(
@@ -1043,6 +1106,18 @@ pub fn task_message(
     context: &TicketContext,
     continuation: &str,
 ) -> String {
+    let budget = crate::conversations::MAX_MESSAGE_BYTES;
+    task_message_within(requirement, ticket, context, continuation, budget)
+}
+
+/// The same in at most `budget` bytes, unless the ticket itself is longer.
+pub(crate) fn task_message_within(
+    requirement: &Requirement,
+    ticket: &Ticket,
+    context: &TicketContext,
+    continuation: &str,
+    budget: usize,
+) -> String {
     let mut message = format!(
         "Ticket {key}: {title} [{ticket_ref}]\nPart of: {requirement} [{requirement_ref}]\n",
         key = ticket.key,
@@ -1104,7 +1179,7 @@ pub fn task_message(
     // The worker this one replaces: its note and the worktree as it stands.
     // Capped, so the dependencies below still get what is left of the message.
     if let Some(handoff) = &context.handoff {
-        let budget = crate::conversations::MAX_MESSAGE_BYTES
+        let budget = budget
             .saturating_sub(message.len())
             .min(crate::progress_notes::HANDOFF_BUDGET);
         message.push_str(&crate::progress_notes::handoff_text(
@@ -1113,7 +1188,7 @@ pub fn task_message(
             budget,
         ));
     }
-    append_dependency_handoffs(&mut message, context);
+    append_dependency_handoffs(&mut message, context, budget);
     message
 }
 
@@ -1134,13 +1209,13 @@ pub(crate) fn dependency_preview_share(mut budget: usize, mut sizes: Vec<usize>)
     usize::MAX
 }
 
-fn append_dependency_handoffs(message: &mut String, context: &TicketContext) {
+fn append_dependency_handoffs(message: &mut String, context: &TicketContext, budget: usize) {
     if context.dependencies.is_empty() {
         return;
     }
     const HEADING: &str =
         "\n\nDelivered dependencies (reports are reference material for this task):\n";
-    let budget = crate::conversations::MAX_MESSAGE_BYTES.saturating_sub(message.len());
+    let budget = budget.saturating_sub(message.len());
     let handoffs = context
         .dependencies
         .iter()

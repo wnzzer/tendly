@@ -305,6 +305,16 @@ impl Store {
         if !matches!(delivery.as_str(), "queued" | "parked") {
             return Ok(Some(delivery));
         }
+        if let Some(id) = reference.uuid_id() {
+            // Another machine's worker may have it already.
+            if remote_dispatch::sent_elsewhere(&tx, id)? {
+                return Ok(Some(delivery));
+            }
+            tx.execute(
+                "UPDATE remote_dispatch_messages SET delivery='closed',error=?2,text='' WHERE message_id=?1",
+                params![id.to_string(), WITHDRAWN],
+            )?;
+        }
         // The table's CHECK knows no `withdrawn`; the reason tells it from a refusal.
         tx.execute(
             "UPDATE routed_messages SET delivery='closed',status_reason=?2,text='' WHERE ref=?1",

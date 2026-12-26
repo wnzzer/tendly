@@ -573,9 +573,14 @@ async fn prepare(
     let wanted = endpoint["id"].as_str().and_then(|id| id.parse().ok());
     let places = places(&state, peer.id, wanted).await?;
     Ok(Json(json!({
-        "workspace": { "id": best.workspace.id, "name": best.workspace.name },
+        "workspace": {
+            "id": best.workspace.id, "name": best.workspace.name, "path": best.workspace.root_path,
+        },
         "other_workspaces": found.iter().map(|other| {
-            json!({ "id": other.workspace.id, "name": other.workspace.name })
+            json!({
+                "id": other.workspace.id, "name": other.workspace.name,
+                "path": other.workspace.root_path,
+            })
         }).collect::<Vec<_>>(),
         "have": best.have,
         "has_commit": best.has_commit,
@@ -588,15 +593,15 @@ async fn prepare(
     })))
 }
 
-/// A request's body as it arrives. A sender that stops sending is given up on.
-struct Arriving {
+/// A body as it arrives: a request's, or an answer's (`remote_dispatch`). A sender that stops sending is given up on.
+pub(crate) struct Arriving {
     stream: Pin<Box<dyn Stream<Item = std::io::Result<Bytes>> + Send>>,
     rest: Bytes,
     idle: Pin<Box<tokio::time::Sleep>>,
 }
 
 impl Arriving {
-    fn new(body: Body) -> Self {
+    pub(crate) fn new(body: Body) -> Self {
         Self {
             stream: Box::pin(
                 body.into_data_stream()

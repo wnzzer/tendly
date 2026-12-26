@@ -424,15 +424,27 @@ async fn ticket_machine_never_starts_here_and_says_why() {
 
     let tickets = json!([remote(&f, &other, "A"), ticket(&f, "B", &[], "conclusion")]);
     let (requirement, ids) = approved(&f, &token, tickets).await;
-    crate::scheduler::pass(&f.state).await;
-    let view = view_of(&f, &requirement).await;
+    // Whether it can go there is asked beside the pass.
+    let view = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            crate::scheduler::pass(&f.state).await;
+            let view = view_of(&f, &requirement).await;
+            if !view["tickets"][0]["blocked"].is_null() {
+                return view;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the ticket says why it is not sent");
     let (a, b) = (&view["tickets"][0], &view["tickets"][1]);
     assert_eq!(
         (&a["stage"], &a["session_id"]),
         (&json!("queued"), &Value::Null),
         "{a}"
     );
-    assert_eq!(a["blocked"], crate::scheduler::OTHER_MACHINE);
+    let blocked = a["blocked"].as_str().unwrap();
+    assert!(blocked.contains("no workspace with this repository"), "{a}");
     assert_eq!(a["waiting_for"], Value::Null, "it is in no line for a slot");
     assert_eq!(a["quota_reserve"], Value::Null);
     // It took no slot: the only one went to the ticket after it.
@@ -445,7 +457,7 @@ async fn ticket_machine_never_starts_here_and_says_why() {
     let restart = format!("/api/orchestrator/tickets/{}/restart", ids["A"]);
     let (code, said) = call(f.app(), "POST", &restart, Value::Null).await;
     assert_eq!(code, StatusCode::CONFLICT, "{said}");
-    assert_eq!(said["error"], crate::scheduler::OTHER_MACHINE);
+    assert_eq!(said["error"], crate::remote_dispatch::NO_RESTART);
     assert_eq!(record(&f, &json!(ids["A"])).session_id, None);
     moved.stage = TicketStage::Queued;
     f.state.store.update_ticket(&moved).unwrap();

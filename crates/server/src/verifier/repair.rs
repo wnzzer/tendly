@@ -74,11 +74,18 @@ async fn no_slot(state: &AppState, ticket: &Ticket) -> Result<Option<Waiting>, A
     if pool
         .running
         .iter()
+        .chain(&pool.elsewhere)
         .any(|holder| holder.id == ticket.id && holder.work == Work::Repair)
     {
         return Ok(None);
     }
     let limits = crate::scheduler::settings(state);
+    if ticket.machine.is_some() {
+        return Ok(pool
+            .room_elsewhere(&limits, ticket.requirement_id)
+            .err()
+            .map(|wait| *wait));
+    }
     if let Err(wait) = pool.room(&limits, ticket.requirement_id, Start::Review) {
         return Ok(Some(*wait));
     }
@@ -237,10 +244,13 @@ pub(super) async fn reconcile(state: &AppState, id: TicketId) -> Result<(), ApiE
     {
         return Ok(());
     }
-    let Some(worker) = ticket
-        .session_id
-        .filter(|id| state.chats.get(*id).is_some_and(|chat| chat.running()))
-    else {
+    let worker = match ticket.session_id {
+        Some(id) if ticket.machine.is_some() => crate::remote_dispatch::reachable(state, id)
+            .await?
+            .then_some(id),
+        bound => bound.filter(|id| state.chats.get(*id).is_some_and(|chat| chat.running())),
+    };
+    let Some(worker) = worker else {
         return escalate(state, ticket, "The worker session is gone.".into()).await;
     };
     if let Some(message) = control(&ticket).and_then(|retry| retry.repair_message) {

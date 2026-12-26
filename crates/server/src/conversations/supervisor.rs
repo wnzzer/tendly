@@ -5,6 +5,7 @@ use super::*;
 /// Caller holds operations. Initialization has no prompt/model request.
 pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<ChatRuntime>> {
     let id = session.id;
+    crate::remote_dispatch::refuse_stand_in(state, id).await?;
     if session.provider == ProviderKind::Terminal
         || session.interaction_mode != InteractionMode::Structured
     {

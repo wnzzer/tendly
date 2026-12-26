@@ -53,9 +53,9 @@ const ROLE_TOOLS: [&str; 6] = [
     "tendly_review_diff",
 ];
 
-const SUMMARY_LIMIT: usize = 500;
-const DETAIL_LIMIT: usize = 20_000;
-const QUESTION_LIMIT: usize = 2_000;
+pub(crate) const SUMMARY_LIMIT: usize = 500;
+pub(crate) const DETAIL_LIMIT: usize = 20_000;
+pub(crate) const QUESTION_LIMIT: usize = 2_000;
 /// The most reports one read returns.
 const REPORTS_LIMIT: usize = 200;
 

@@ -8,6 +8,10 @@
 //! or answers. One that waits for a person, or is idle, holds none. Super
 //! agents and the person's own sessions never do.
 //!
+//! A worker on another machine takes no slot here, nor a place on an endpoint
+//! of this one. It counts only towards what its requirement may run at once,
+//! if that has a limit of its own. Its review runs here and takes a slot.
+//!
 //! A worker that hands its ticket over lets go of its slot with the report,
 //! not at the end of that turn. So the review can take the slot at once, and
 //! with a single slot the work, its review and its repair take turns.
@@ -43,6 +47,9 @@ pub(crate) struct Holder {
     /// worker's.
     pub(crate) endpoint_id: Option<Uuid>,
     pub(crate) work: Work,
+    /// The machine it works on, when that is not this one: no slot is taken.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) machine: Option<Uuid>,
 }
 
 impl Holder {
@@ -54,6 +61,7 @@ impl Holder {
             requirement_id: ticket.requirement_id,
             endpoint_id,
             work,
+            machine: ticket.machine.filter(|_| work != Work::Review),
         }
     }
 }
@@ -220,7 +228,8 @@ async fn in_review(state: &AppState) -> Result<Vec<Ticket>, ApiError> {
     .await
 }
 
-/// Every slot taken now, across every super agent.
+/// Every slot taken now, across every super agent, and the tickets that are
+/// worked on elsewhere ([`Holder::machine`]).
 pub(crate) async fn holders(state: &AppState) -> Result<Vec<Holder>, ApiError> {
     // Read before the ledger: one whose session starts meanwhile is then seen
     // twice, which is sorted out here, and never missed.
@@ -234,7 +243,11 @@ pub(crate) async fn holders(state: &AppState) -> Result<Vec<Holder>, ApiError> {
         }
     };
     for ticket in db(state, |store| store.tickets_in_stage(TicketStage::Running)).await? {
-        if ticket.stall.is_none() && !waits_for_person(state, &ticket).await? {
+        let works = match ticket.machine {
+            Some(_) => crate::remote_dispatch::working(state, &ticket).await?,
+            None => ticket.stall.is_none() && !waits_for_person(state, &ticket).await?,
+        };
+        if works {
             add(Holder::new(&ticket, Work::Worker, ticket.endpoint_id));
         }
     }
@@ -247,7 +260,12 @@ pub(crate) async fn holders(state: &AppState) -> Result<Vec<Holder>, ApiError> {
                 .and_then(|session| session.endpoint_profile_id);
             add(Holder::new(&ticket, Work::Review, endpoint));
         }
-        if ticket.stage == TicketStage::Review && reworking(state, &ticket).await? {
+        let repairs = ticket.stage == TicketStage::Review
+            && match ticket.machine {
+                Some(_) => crate::remote_dispatch::working(state, &ticket).await?,
+                None => reworking(state, &ticket).await?,
+            };
+        if repairs {
             add(Holder::new(&ticket, Work::Repair, ticket.endpoint_id));
         }
     }
@@ -261,7 +279,8 @@ pub(crate) async fn due(state: &AppState, holders: &[Holder]) -> Result<Vec<Due>
         let review = crate::verifier::review_due(&ticket)
             || (state.slots.is_handing_over(ticket.id)
                 && crate::verifier::review_undecided(&ticket));
-        let repair = crate::verifier::repair_due(&ticket);
+        // One on another machine needs no slot of this one.
+        let repair = ticket.machine.is_none() && crate::verifier::repair_due(&ticket);
         let work = if review { Work::Review } else { Work::Repair };
         if !(review || repair)
             || holders
@@ -340,7 +359,8 @@ fn is_zero(count: &usize) -> bool {
 }
 
 impl InUse {
-    pub(crate) fn new(holders: Vec<Holder>, remote: &[Option<Uuid>], named: bool) -> Self {
+    pub(crate) fn new(mut holders: Vec<Holder>, remote: &[Option<Uuid>], named: bool) -> Self {
+        holders.retain(|holder| holder.machine.is_none());
         let count = |work| holders.iter().filter(|holder| holder.work == work).count();
         let mut by_endpoint = HashMap::new();
         let local = holders.iter().map(|holder| holder.endpoint_id);

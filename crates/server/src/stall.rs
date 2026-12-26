@@ -363,7 +363,9 @@ pub async fn sweep(state: &AppState) -> Result<(), ApiError> {
         let Some(session) = ticket.session_id else {
             continue;
         };
-        if ticket.stall.is_some()
+        // A ticket on another machine has no client here that could have ended.
+        if ticket.machine.is_some()
+            || ticket.stall.is_some()
             || crate::agent::live(state, session)
             || crate::agent_sessions::starting(session)
             || crate::orchestrator::restarting(ticket.id)

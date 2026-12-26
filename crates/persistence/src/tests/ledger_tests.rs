@@ -1213,7 +1213,7 @@ fn upgrades_from_40_and_41_through_0046_idempotently() {
             schema = Some(now);
         }
     }
-    assert_eq!(crate::migrations::SCHEMA_VERSION, 52);
+    assert_eq!(crate::migrations::SCHEMA_VERSION, 53);
 }
 
 /// A 0.1.152 (version 45) database upgrades cleanly through 0046, 0047
