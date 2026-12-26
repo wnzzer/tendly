@@ -50,13 +50,17 @@ async function machinesPage(browser, gateway) {
   await page.locator('.machine-card .machine-hint, .machine-row').first().waitFor();
   return page;
 }
-async function shoot(page, name) {
+/** `at` is what the picture is of, when it is further down the page. */
+async function shoot(page, name, at) {
   if (!shots) return;
+  await at?.evaluate(element => element.scrollIntoView({ block: 'end' }));
   await page.waitForTimeout(600);
   await page.screenshot({ path: join(shots, `${name}-desktop.png`) });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(300);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${name}: fits 390`);
+  await at?.evaluate(element => element.scrollIntoView({ block: 'end' }));
+  await page.waitForTimeout(200);
   await page.screenshot({ path: join(shots, `${name}-390.png`) });
   await page.setViewportSize({ width: 1600, height: 1000 });
 }
@@ -267,8 +271,7 @@ test('an invite made at localhost has a LAN and a Tailscale link with one code, 
   for (const row of await side.locator('.machine-links > li').all()) await row.getByRole('button').click();
   assert.deepEqual(await page.evaluate(() => window.taken), links.map(([, link]) => link));
   await fitsPhones(page);
-  await side.scrollIntoViewIfNeeded();
-  await shoot(page, 'invite-links');
+  await shoot(page, 'invite-links', side);
 
   // The LAN one works from the other machine.
   for (const known of (await theirs.api('/peers')).peers) if (known.name === 'mac-here') await theirs.api(`/peers/${known.id}`, undefined, 'DELETE');
@@ -287,8 +290,7 @@ test('on Tailscale alone, the invite says why it has no LAN link, and the list t
     assert.deepEqual(links.map(([kind]) => kind), ['经 Tailscale']);
     assert.match(await side.locator('.machine-no-lan').innerText(), /只监听本机[\s\S]*lan = true[\s\S]*tendly --lan[\s\S]*会话/);
     await fitsPhones(page);
-    await side.scrollIntoViewIfNeeded();
-    await shoot(page, 'invite-tailscale-only');
+    await shoot(page, 'invite-tailscale-only', side);
 
     const { link } = await theirs.api('/peers/invite', { grant: 'view', origin: there.base });
     await page.locator('.pair-address input').fill(link);
