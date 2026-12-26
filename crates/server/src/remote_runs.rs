@@ -179,6 +179,11 @@ fn body<T>(input: std::result::Result<Json<T>, JsonRejection>) -> Result<T> {
         .map_err(|error| Refusal::new(error.status(), "invalid", error.body_text()))
 }
 
+/// Commit ids that are none: the request is wrong, not a bundle.
+fn not_ids(error: BundleError) -> Refusal {
+    Refusal::invalid(error.to_string())
+}
+
 fn run_id(id: std::result::Result<Path<Uuid>, PathRejection>) -> Result<Uuid> {
     id.map(|Path(id)| id)
         .ok()
@@ -507,8 +512,8 @@ async fn prepare(
     let provider = provider_of(&input.provider)?;
     let named = short_text(input.workspace, "workspace")?;
     let model = short_text(input.model, "model")?;
-    ticket_bundle::checked_commits(&input.commits)?;
-    let commit = ticket_bundle::checked_oid(&input.commit)?;
+    ticket_bundle::checked_commits(&input.commits).map_err(not_ids)?;
+    let commit = ticket_bundle::checked_oid(&input.commit).map_err(not_ids)?;
     let mut found = matching(&state, commit, &input.commits, named.as_deref()).await?;
     if found.is_empty() {
         return Err(Refusal::conflict(
@@ -613,7 +618,9 @@ async fn upload(
     let peer = asking(&state, &headers)?;
     let id = run_id(id)?;
     let Query(query) = query.map_err(|error| Refusal::invalid(error.body_text()))?;
-    let commit = ticket_bundle::checked_oid(&query.commit)?.to_owned();
+    let commit = ticket_bundle::checked_oid(&query.commit)
+        .map_err(not_ids)?
+        .to_owned();
     // Said to be too large: not a byte of it is worth taking.
     if let Some(size) = headers
         .get(header::CONTENT_LENGTH)
@@ -707,7 +714,7 @@ async fn start(
 ) -> Result<Json<Value>> {
     let peer = asking(&state, &headers)?;
     let (id, mut input) = (run_id(id)?, body(input)?);
-    ticket_bundle::checked_oid(&input.commit)?;
+    ticket_bundle::checked_oid(&input.commit).map_err(not_ids)?;
     input.title = input.title.trim().to_owned();
     if input.title.is_empty()
         || input.title.chars().count() > MAX_TITLE_CHARS
@@ -813,6 +820,7 @@ async fn begin(
         phase: None,
         notes: json!({}),
         notes_revision: 0,
+        cut_off_at: None,
         report_cursor: 0,
         created_at: Utc::now(),
         updated_at: Utc::now(),
@@ -993,6 +1001,23 @@ async fn stop(state: &AppState, session: SessionId) -> std::result::Result<(), A
     Ok(())
 }
 
+/// Tendly is about to end its clients and itself. A worker in the middle of a
+/// turn is cut off by that, which nothing else records.
+pub(crate) async fn shutting_down(state: &AppState) {
+    let outcome: std::result::Result<(), ApiError> = async {
+        for run in db(state, |store| store.uncleaned_remote_runs()).await? {
+            if standing(state, &run).await?.active() {
+                db(state, move |store| store.cut_off_remote_run(run.id)).await?;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = outcome {
+        tracing::warn!("could not note which runs are cut off: {}", error.message);
+    }
+}
+
 /// After a restart: a start this process never finished either got as far as
 /// giving the worker its task, and was then interrupted, or failed.
 pub(crate) async fn reconcile_after_restart(state: &AppState) -> std::result::Result<(), ApiError> {
@@ -1122,7 +1147,7 @@ async fn standing(state: &AppState, run: &RemoteRun) -> std::result::Result<Stan
         }
         last => {
             let turn = matches!(last, Last::Ended(_)).then(|| "interrupted".to_owned());
-            return Ok(interrupted(stopped_by(&session), turn));
+            return Ok(interrupted(stopped_by(run, &session), turn));
         }
     };
     let queued = messages
@@ -1154,11 +1179,17 @@ async fn standing(state: &AppState, run: &RemoteRun) -> std::result::Result<Stan
     })
 }
 
-/// Why a session with an unfinished turn has no client.
-fn stopped_by(session: &Session) -> &'static str {
-    match (&session.error, &session.status) {
-        (Some(error), _) if error.starts_with("Server restarted") => "restarted",
-        _ => "client_exited",
+/// Why a session with an unfinished turn has no client: Tendly ended here, in
+/// good order or not, or only the client did.
+fn stopped_by(run: &RemoteRun, session: &Session) -> &'static str {
+    let killed = session
+        .error
+        .as_deref()
+        .is_some_and(|error| error.starts_with("Server restarted"));
+    if killed || run.cut_off_at.is_some() {
+        "restarted"
+    } else {
+        "client_exited"
     }
 }
 
@@ -1766,7 +1797,7 @@ async fn acknowledge(
     let peer = asking(&state, &headers)?;
     let (id, input) = (run_id(id)?, body(input)?);
     if let Some(head) = &input.head {
-        ticket_bundle::checked_oid(head)?;
+        ticket_bundle::checked_oid(head).map_err(not_ids)?;
     }
     through(async move {
         let _turn = turn(id).await;

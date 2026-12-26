@@ -59,6 +59,8 @@ pub struct RemoteRun {
     pub phase: Option<String>,
     pub notes: Value,
     pub notes_revision: i64,
+    /// When Tendly ended here in the middle of its turn.
+    pub cut_off_at: Option<DateTime<Utc>>,
     pub report_cursor: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -120,7 +122,7 @@ pub enum RemoteStart {
     Conflict,
 }
 
-const RUN_COLUMNS: &str = "id,peer_id,workspace_id,base_commit,request_hash,title,endpoint_id,session_id,branch,worktree,state,error,phase,notes,notes_revision,report_cursor,created_at,updated_at,acknowledged_at,cleaned_at";
+const RUN_COLUMNS: &str = "id,peer_id,workspace_id,base_commit,request_hash,title,endpoint_id,session_id,branch,worktree,state,error,phase,notes,notes_revision,report_cursor,created_at,updated_at,acknowledged_at,cleaned_at,cut_off_at";
 const MESSAGE_COLUMNS: &str = "run_id,message_id,text,resume,delivery,error,created_at";
 
 fn time(text: String) -> rusqlite::Result<DateTime<Utc>> {
@@ -164,6 +166,7 @@ fn run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteRun> {
         updated_at: time(row.get(17)?)?,
         acknowledged_at: row.get::<_, Option<String>>(18)?.map(time).transpose()?,
         cleaned_at: row.get::<_, Option<String>>(19)?.map(time).transpose()?,
+        cut_off_at: row.get::<_, Option<String>>(20)?.map(time).transpose()?,
     })
 }
 
@@ -320,6 +323,15 @@ impl Store {
             "UPDATE remote_runs SET state=?3,error=?4,updated_at=?5 WHERE id=?1 AND state=?2",
             params![id.to_string(), from.as_str(), to.as_str(), error, now()],
         )? > 0)
+    }
+
+    /// Tendly is about to end here while this run's worker works.
+    pub fn cut_off_remote_run(&self, id: Uuid) -> Result<()> {
+        self.connection.lock().expect("sqlite lock").execute(
+            "UPDATE remote_runs SET cut_off_at=?2 WHERE id=?1 AND state='running'",
+            params![id.to_string(), now()],
+        )?;
+        Ok(())
     }
 
     /// Runs whose start this process's predecessor did not finish.
@@ -505,6 +517,7 @@ impl Store {
             .collect()
     }
 
+    /// Keep what became of a message. Once one is delivered the run goes on.
     pub fn set_remote_delivery(
         &self,
         run: Uuid,
@@ -512,10 +525,18 @@ impl Store {
         delivery: RemoteDelivery,
         error: Option<&str>,
     ) -> Result<()> {
-        self.connection.lock().expect("sqlite lock").execute(
+        let mut connection = self.connection.lock().expect("sqlite lock");
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "UPDATE remote_run_messages SET delivery=?3,error=?4,updated_at=?5 WHERE run_id=?1 AND message_id=?2",
             params![run.to_string(), message.to_string(), delivery.as_str(), error, now()],
         )?;
-        Ok(())
+        if delivery == RemoteDelivery::Delivered {
+            tx.execute(
+                "UPDATE remote_runs SET cut_off_at=NULL WHERE id=?1",
+                [run.to_string()],
+            )?;
+        }
+        tx.commit()
     }
 }

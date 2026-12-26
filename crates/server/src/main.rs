@@ -491,6 +491,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
         state.tailnet.shutdown().await;
         state.runtime.shutdown().await;
+        remote_runs::shutting_down(&state).await;
         state.chats.shutdown().await;
         state.accounts.shutdown().await;
     })

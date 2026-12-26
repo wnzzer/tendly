@@ -286,10 +286,13 @@ impl Rig {
         self.there.state.store.list_sessions(None).unwrap().len()
     }
 
-    /// End the running machine as a kill would and start it again.
-    async fn restart(&mut self, database: &str) {
+    /// End the machine, in good order or as a kill would, and start it again.
+    async fn restart(&mut self, database: &str, killed: bool) {
         let server = std::mem::replace(&mut self.server, tokio::spawn(async {}));
         stop(server).await;
+        if !killed {
+            crate::remote_runs::shutting_down(&self.there.state).await;
+        }
         self.there.state.chats.shutdown_and_join().await;
         // Connections and what they began hold the store a moment longer.
         for _ in 0..500 {
@@ -298,9 +301,19 @@ impl Rig {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        if killed {
+            // Nothing had the time to say that the clients ended.
+            for run in self.there.state.store.uncleaned_remote_runs().unwrap() {
+                let session = run.session_id.unwrap();
+                let running = SessionStatus::Running;
+                let store = &self.there.state.store;
+                store.set_session_status(session, running).unwrap();
+            }
+        }
         let database = self.there.path.join(database);
         self.there.reopen_chat_store(&database).await;
         let state = &self.there.state;
+        state.store.reconcile_after_restart_keeping(&[]).unwrap();
         crate::stall::reconcile_after_restart(state).await.unwrap();
         crate::remote_runs::reconcile_after_restart(state)
             .await
@@ -509,7 +522,7 @@ async fn a_restart_leaves_a_run_interrupted_until_told_to_go_on() {
         1
     );
 
-    rig.restart(database).await;
+    rig.restart(database, false).await;
     let view = rig.view(run).await;
     assert_eq!(view["status"], "interrupted", "{view}");
     assert_eq!(view["reason"], "restarted");
@@ -532,7 +545,10 @@ async fn a_restart_leaves_a_run_interrupted_until_told_to_go_on() {
     assert_eq!(said("One more thing"), 1, "in the order they were sent");
 
     // After another restart it can still be cancelled and cleaned up.
-    rig.restart(database).await;
+    rig.restart(database, true).await;
+    let view = rig.view(run).await;
+    assert_eq!(view["status"], "interrupted", "{view}");
+    assert_eq!(view["reason"], "restarted");
     let view = rig
         .ok("POST", &format!("runs/{run}/cancel"), json!({}))
         .await;
@@ -547,8 +563,11 @@ async fn a_restart_leaves_a_run_interrupted_until_told_to_go_on() {
 async fn a_client_that_dies_or_a_start_that_fails_says_so() {
     let rig = Rig::new(peers::Grant::Spawn).await;
     let (run, _) = rig.start("SIMULATE_EXIT").await;
-    let view = rig.status(run, "interrupted").await;
-    assert_eq!(view["reason"], "client_exited", "{view}");
+    // The turn ends a moment before the client is gone.
+    let view = rig
+        .until(run, |view| view["reason"] == "client_exited")
+        .await;
+    assert_eq!(view["status"], "interrupted", "{view}");
 
     // A branch of that name is in the way of its worktree.
     let run = Uuid::new_v4();
@@ -1034,6 +1053,7 @@ async fn an_older_machine_is_known_by_what_it_does_not_say() {
     assert_eq!(listed(&rig.here).await["ticket_runs"], 1);
     stop(rig.server).await;
     // As it was before: the greeting without the field, and none of the calls.
+    // It said so itself when it was paired, so it is called without a channel.
     let app = axum::Router::new().route(
         "/api/peer/hello",
         axum::routing::get(|| async {
@@ -1046,7 +1066,7 @@ async fn an_older_machine_is_known_by_what_it_does_not_say() {
     rig.here
         .state
         .peers
-        .amend(rig.id.parse().unwrap(), |peer| peer.old = None);
+        .amend(rig.id.parse().unwrap(), |peer| peer.old = Some(true));
     let machine = listed(&rig.here).await;
     assert_eq!(machine["online"], true, "{machine}");
     assert_eq!(machine["ticket_runs"], 0);

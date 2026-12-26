@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS remote_runs (
     -- The worker's progress note, by field, and how many updates it had.
     notes TEXT NOT NULL DEFAULT '{}',
     notes_revision INTEGER NOT NULL DEFAULT 0,
+    -- When Tendly ended here in the middle of a turn, until a message goes on
+    -- with it. Its session looks like one whose client just ended.
+    cut_off_at TEXT,
     -- The newest report the other machine has said it has.
     report_cursor INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
