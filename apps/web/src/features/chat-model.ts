@@ -2,14 +2,7 @@ import { reactive } from "vue";
 import type { ObjectRef } from "./orchestrator";
 import type { EndpointProfile, Session } from "@tendly/protocol";
 import type { Attachment } from "./attachment-state";
-import {
-  keptChoice,
-  keptPassedOver,
-  keptRedirected,
-  type ComposerChoice,
-  type PassedOver,
-  type Redirected,
-} from "./brain-targets";
+import { keptChoice, keptPassedOver, keptRedirected, type ComposerChoice, type PassedOver } from "./brain-targets";
 import { validMentions, type MessageMention } from "./brain-mentions";
 import { dropKept, keep, readKept } from "./chat-storage";
 import type { ComposerReference } from "./composer-references";
@@ -994,8 +987,8 @@ export interface ChatDraft {
   recipient?: ComposerChoice;
   /** Whom it was written for, while it goes to someone else; said above the composer. */
   passedOver?: PassedOver;
-  /** Messages sent on to the super agent from the conversation, until it has replied: whom the person chooses meanwhile outlives that. */
-  redirected?: Redirected[];
+  /** Messages sent on to the super agent from the conversation: whom the person chooses outlives its replies to them. */
+  redirected?: string[];
   /** Messages `pending` is through with that the conversation still lacks, oldest first; only ever shown. */
   sent?: SentMessage[];
 }

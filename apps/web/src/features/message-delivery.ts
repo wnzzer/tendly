@@ -145,7 +145,7 @@ export function step(
 }
 /** It did not get there, or nothing waits for it any more: no reply to it is to come. */
 function noReplyTo(draft: ChatDraft, id: string) {
-  if (draft.redirected) draft.redirected = draft.redirected.filter(message => message.id !== id);
+  if (draft.redirected) draft.redirected = draft.redirected.filter(sent => sent !== id);
 }
 /** A message in flight as one that waits: its words as they were written, its files and what it names. */
 function itemOf(pending: Pending): QueuedMessage {

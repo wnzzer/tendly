@@ -93,7 +93,7 @@ import {
   choiceStands,
   closedTarget,
   refKey,
-  replyTo,
+  repliesTo,
   targetState,
   type BrainTarget,
   type ComposerChoice,
@@ -406,18 +406,21 @@ const readOf = ref("");
 const conversationRead = computed(() => readOf.value === props.session.id);
 const composerTargets = computed(() => brainTargets(orchestrator?.views.value ?? []));
 /**
- * The brain's last message: a choice of a ticket lapses once the brain speaks
- * after it. "" when there is none, undefined while the conversation is not read.
+ * The brain's last message but for its replies to `held`: a choice of a ticket
+ * lapses once the brain speaks after it. "" when there is none, undefined while
+ * the conversation is not read.
  */
-const brainTurn = computed(() => {
+function brainTurnBut(held?: readonly string[]) {
   if (!orchestrator || !conversationRead.value) return undefined;
-  const items = view.value.items;
+  const replies = repliesTo(events.value, held),
+    items = view.value.items;
   for (let index = items.length - 1; index >= 0; index--) {
     const item = items[index];
-    if (item.type === "message" && item.role === "assistant") return item.id;
+    if (item.type === "message" && item.role === "assistant" && !replies.has(item.id)) return item.id;
   }
   return "";
-});
+}
+const brainTurn = computed(() => brainTurnBut(draft.value.recipient?.held));
 /** Whether the brain said the last word, so what is typed next answers it. */
 const brainSpokeLast = computed(() => {
   if (!orchestrator) return false;
@@ -429,43 +432,22 @@ const brainSpokeLast = computed(() => {
   }
   return false;
 });
-/** How far the super agent is with each message sent on to it from the conversation; none while that is not read. */
-const redirects = computed(
-  () =>
-    new Map(
-      (conversationRead.value ? (draft.value.redirected ?? []) : []).map(({ id, after }) => {
-        const missed = !stageOf(draft.value, id) && older.value !== undefined && older.value > (after ?? 0) + 1;
-        return [id, replyTo(events.value, id, missed)];
-      }),
-    ),
-);
-const repliesFor = (choice?: ComposerChoice) => (choice?.held ?? []).flatMap(id => redirects.value.get(id) ?? []);
 // The person's explicit choice of target, kept with the draft. Without one the
 // composer sends to the super agent (a focused requirement is the super agent's too).
 const composerTargetValue = computed(() =>
-  choiceStands(draft.value.recipient, brainTurn.value, repliesFor(draft.value.recipient))
+  choiceStands(draft.value.recipient, brainTurn.value)
     ? draft.value.recipient!.value
     : orchestrator?.focusedRequirement?.value
       ? `requirement:${orchestrator.focusedRequirement?.value}`
       : "",
 );
 watch(
-  [brainTurn, () => draft.value.recipient, redirects],
+  [brainTurn, () => draft.value.recipient],
   ([turn, choice]) => {
-    if (!orchestrator || turn === undefined) return;
-    // Replied to, one matters only to a choice held for it: that is where it is told what else was said.
-    const { redirected } = draft.value,
-      left = redirected?.filter(({ id }) => !redirects.value.get(id)?.over || choice?.held?.includes(id));
-    if (left?.length !== redirected?.length) draft.value.redirected = left;
-    if (!choice?.value) return;
+    if (!orchestrator || turn === undefined || !choice?.value) return;
     // Chosen, or put back, before the conversation was here to say what the brain said last.
     if (choice.brainTurn === undefined) return void (choice.brainTurn = turn);
-    const replies = repliesFor(choice);
-    if (choiceStands(choice, turn, replies)) {
-      // The reply it was held for is as far as it goes, also once that is further back than what is read.
-      if (replies.length && replies.every(({ over }) => over)) choice.brainTurn = turn;
-      return;
-    }
+    if (choiceStands(choice, turn)) return;
     draft.value.recipient = undefined;
     draft.value.passedOver = { value: choice.value, label: choice.label, why: "replied" };
   },
@@ -476,12 +458,13 @@ function pickTarget(value: string) {
 }
 /** Has a draft go to `value` from now on, by the person's choice or because it went there before. */
 function address(target: ChatDraft, value: string, known?: string) {
-  const found = composerTargets.value.find(item => item.value === value);
+  const found = composerTargets.value.find(item => item.value === value),
+    held = target.redirected?.slice();
   target.recipient = {
     value,
-    brainTurn: target === draft.value ? brainTurn.value : undefined,
+    brainTurn: target === draft.value ? brainTurnBut(held) : undefined,
     label: found ? targetName(found) : known,
-    held: target.redirected?.filter(({ id }) => !redirects.value.get(id)?.over).map(({ id }) => id),
+    held,
   };
   target.passedOver = undefined;
 }
@@ -706,7 +689,7 @@ async function sendToBrainInstead(id: string) {
     pending = pendingMessage(randomId(), text, text, props.session, lastChatSeq(events.value) ?? 0);
   // Into the running turn, or a turn of its own when there is none.
   target.pending = { ...pending, again: true, steer: true, mentions: receipt.mentions?.map(({ ref }) => ref) };
-  target.redirected = [...(target.redirected ?? []), { id: pending.id, after: pending.after }];
+  target.redirected = [...(target.redirected ?? []), pending.id];
   target.notice = undefined;
   forgetFailed(target);
   error.value = "";

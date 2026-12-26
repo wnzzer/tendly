@@ -86,22 +86,12 @@ export const inferable = (target: BrainTarget) => !closedTarget(target.state) &&
  */
 export interface ComposerChoice {
   value: string;
-  /** "" when the brain had said nothing; none when its conversation had not been read then. */
+  /** Its replies to `held` left out. "" when it had said nothing else; none when its conversation had not been read then. */
   brainTurn?: string;
   /** What it was called, to name it when it cannot be found any more. */
   label?: string;
   /** Messages sent on to the brain from the conversation (ChatDraft.redirected) whose replies do not end it. */
   held?: string[];
-}
-/** A message sent on to the brain from the conversation, and the last event there was before it. */
-export interface Redirected {
-  id: string;
-  after?: number;
-}
-/** What the brain made of a message: whether it is through with it, and the last thing it said to it. */
-export interface Reply {
-  over: boolean;
-  last?: string;
 }
 /** Whom the draft was written for, when that is not where it goes now, and why. */
 export interface PassedOver {
@@ -115,59 +105,49 @@ export interface PassedOver {
  * Whether an explicit choice of a requirement or ticket still stands. Once the
  * brain has said something after it, what the person types next is most
  * likely a reply to the brain, so the composer goes back to the super agent
- * (and says so) instead of sending a follow-up to a ticket unseen. `replies`
- * are those the choice is held for: it stands until each has been given, and
- * then for as long as nothing else is said.
+ * (and says so) instead of sending a follow-up to a ticket unseen. Its replies
+ * to the messages the choice is held for are no part of `brainTurn`.
  */
-export function choiceStands(
-  choice: ComposerChoice | undefined,
-  brainTurn: string | undefined,
-  replies: readonly Reply[] = [],
-) {
+export function choiceStands(choice: ComposerChoice | undefined, brainTurn: string | undefined) {
   if (!choice) return false;
-  if (replies.some(({ over, last }) => !over || (!!last && last === brainTurn))) return true;
   // Before its conversation is read, nothing says that the brain replied.
   return choice.value === "" || !brainTurn || choice.brainTurn === undefined || choice.brainTurn === brainTurn;
 }
 
 /**
- * How far the brain is with the message `id`: its reply is what it says from
- * reading it to the end of that turn. A client opens a turn under its message's
+ * What the brain said in reply to the messages `ids`: what it began to say from
+ * reading one to the end of that turn. A client opens a turn under its message's
  * id. One steered into a running turn is answered there, or, left unread, by
- * a turn of its own or of the first left unread before it. `missed` says that
- * the message is further back than `events` begin.
+ * a turn of its own or of the first left unread before it.
  */
-export function replyTo(events: readonly ChatEvent[], id: string, missed = false): Reply {
-  const steered: string[] = [];
+export function repliesTo(events: readonly ChatEvent[], ids: readonly string[] = []): Set<string> {
+  const replies = new Set<string>();
+  if (!ids.length) return replies;
+  const said = new Set<string>(),
+    steered: string[] = [];
   let open = false,
-    read = false,
-    arrived = missed,
-    last: string | undefined,
-    said: string | undefined;
+    begun = false;
   for (const event of events) {
     if (event.type === "message" && event.role === "assistant") {
-      said = event.id;
-      if (open) last = said;
+      // One it was in the middle of when the message came is no reply to it.
+      if (open && !said.has(event.id)) replies.add(event.id);
+      said.add(event.id);
     } else if (event.type === "message") {
-      if (event.steered && !steered.includes(event.id)) steered.push(event.id);
-      if (event.id !== id) continue;
-      arrived = true;
-      if (event.steered) open = read = true;
+      if (!event.steered) continue;
+      if (!steered.includes(event.id)) steered.push(event.id);
+      open ||= ids.includes(event.id);
     } else if (event.type === "turn" && event.status === "running") {
-      const first = event.id === undefined ? -1 : steered.indexOf(event.id);
-      open = event.id === id || (first >= 0 && steered.indexOf(id) > first);
-      read ||= open;
+      const first = steered.findIndex(id => id === event.id);
+      begun = true;
+      open = ids.some(id => id === event.id || (first >= 0 && steered.indexOf(id) > first));
     } else if (event.type === "turn") {
-      // Its turn began further back: what it said here is the reply.
-      if (missed && !read && event.id === id) last = said;
-      if (event.id === id) read = true;
+      // Its turn began further back than `events` do: all they have said so far is the reply.
+      if (!begun && ids.some(id => id === event.id)) said.forEach(id => replies.add(id));
+      begun = true;
       open = false;
-    } else if (event.type === "exit" || event.type === "cleared" || event.type === "configuration") {
-      read ||= arrived;
-      open = false;
-    }
+    } else if (event.type === "exit" || event.type === "cleared" || event.type === "configuration") open = false;
   }
-  return { over: !open && (read || missed), last };
+  return replies;
 }
 
 const text = (value: unknown) => (typeof value === "string" ? value : undefined);
@@ -177,11 +157,11 @@ const isTarget = (value: unknown): value is string =>
 export function keptChoice(kept: unknown): ComposerChoice | undefined {
   const { value, brainTurn, label, held } = (kept ?? {}) as Record<string, unknown>;
   if (!isTarget(value)) return undefined;
-  const ids = Array.isArray(held) ? held.filter(id => typeof id === "string") : [];
-  return { value, brainTurn: text(brainTurn), label: text(label), ...(ids.length ? { held: ids } : {}) };
+  const ids = keptRedirected(held);
+  return { value, brainTurn: text(brainTurn), label: text(label), ...(ids?.length ? { held: ids } : {}) };
 }
-export function keptRedirected(kept: unknown): Redirected[] | undefined {
-  return Array.isArray(kept) ? kept.filter(one => typeof one?.id === "string") : undefined;
+export function keptRedirected(kept: unknown): string[] | undefined {
+  return Array.isArray(kept) ? kept.filter(id => typeof id === "string") : undefined;
 }
 export function keptPassedOver(kept: unknown): PassedOver | undefined {
   const { value, label, why } = (kept ?? {}) as Record<string, unknown>;

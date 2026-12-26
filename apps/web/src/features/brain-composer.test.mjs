@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { brainCandidates, brainTargets, choiceStands, replyTo } from "./brain-targets.ts";
+import { brainCandidates, brainTargets, choiceStands, repliesTo } from "./brain-targets.ts";
 import { brainReceipts, deliveryToast, withBrainReceipts, withdrawable } from "./brain-delivery.ts";
 
 const at = minutes => new Date(Date.UTC(2026, 11, 1, 0, minutes)).toISOString();
@@ -186,43 +186,63 @@ const said = (id, role = "assistant", extra) => ({ type: "message", id, role, te
 const turn = (id, status = "running") => ({ type: "turn", id, status });
 const steered = id => said(id, "user", { steered: true });
 
-test("a choice held for a message sent on to the brain stands through the reply to it, and no further", () => {
-  const held = { value: "ticket:tz", brainTurn: "a1", held: ["m1"] },
-    stands = (events, last) => choiceStands(held, last, [replyTo(events, "m1")]);
+/** Whether a choice made after `a1`, held for `m1`, stands once `events` are read, at once or one by one. */
+const stands = events => {
+  const choice = { value: "ticket:tz", brainTurn: "a1", held: ["m1"] },
+    at = read => {
+      const replies = repliesTo(read, choice.held);
+      const last = read.findLast(
+        ({ type, role, id }) => type === "message" && role === "assistant" && !replies.has(id),
+      );
+      return choiceStands(choice, last?.id ?? "");
+    };
+  const from = events.findIndex(({ id }) => id === "a1") + 1;
+  const seen = events.slice(from).every((_, index) => at(events.slice(0, from + index + 1)));
+  assert.equal(at(events), seen, "read back at once as seen one by one");
+  return seen;
+};
+
+test("a choice held for a message sent on to the brain stands through the reply to it, and no other", () => {
   const before = [turn("m0"), said("a1"), turn("m0", "completed")],
-    asked = [...before, said("m1", "user"), turn("m1")],
-    answered = [...asked, said("a2"), said("a3"), turn("m1", "completed")];
-  assert.equal(stands([...before, turn("r1"), said("a2"), turn("r1", "completed")], "a2"), true, "not there yet");
-  assert.equal(stands([...asked, said("a2")], "a2"), true, "being answered");
-  assert.equal(stands(answered, "a3"), true, "answered");
-  assert.equal(stands([...answered, said("m2", "user"), turn("m2"), said("a4")], "a4"), false, "something else");
+    reply = [said("m1", "user"), turn("m1"), said("a2"), said("a3"), turn("m1", "completed")],
+    other = [said("r1", "user"), turn("r1"), said("b1"), turn("r1", "completed")];
+  assert.equal(stands([...before, ...reply.slice(0, 3)]), true, "being answered");
+  assert.equal(stands([...before, ...reply]), true, "answered");
+  assert.equal(stands([...before, ...other]), false, "something else, and no reply yet");
+  assert.equal(stands([...before, ...other, ...reply]), false, "something else, then the reply");
+  assert.equal(stands([...before, ...reply, ...other]), false, "the reply, then something else");
   // Nothing was said to it: what is said next is no reply to it either.
-  const silent = [...asked, turn("m1", "failed")];
-  assert.equal(stands([...silent, turn("m2"), said("a2")], "a2"), false);
+  const silent = [...before, ...reply.slice(0, 2), turn("m1", "failed")];
+  assert.equal(stands([...silent, ...other]), false);
 });
 
-test("the reply to a message read into a running turn ends with the turn that read it", () => {
-  const into = [turn("m0"), said("a1"), steered("s1"), steered("m1"), said("a2"), turn("m0", "completed")];
-  assert.deepEqual(replyTo(into, "m1"), { over: true, last: "a2" });
-  // Left unread, it is a turn of its own, or goes along with the one left before it.
+test("read into a running turn, a message is answered by what that turn says after it", () => {
+  const running = [turn("m0"), said("a1")],
+    rest = [steered("m1"), said("a2"), turn("m0", "completed")];
+  assert.equal(stands([...running, ...rest]), true);
+  assert.equal(stands([...running, said("b1"), ...rest]), false, "said before it");
+  assert.equal(stands([...running, ...rest, turn("m2"), said("b1")]), false, "said in the next turn");
+  // What it was in the middle of saying is not the reply, but was said by then.
+  const half = said("a1", "assistant", { delta: true });
+  assert.equal(stands([turn("m0"), half, steered("m1"), half, said("a2")]), true);
+});
+
+test("left unread by the running turn, a message is answered by its own, or along with the one before it", () => {
+  const into = [turn("m0"), said("a1"), steered("s1"), steered("m1"), turn("m0", "completed")];
   for (const opened of ["m1", "s1"]) {
-    const next = [...into, turn(opened), said("a3")];
-    assert.deepEqual(replyTo(next, "m1"), { over: false, last: "a3" }, opened);
-    assert.deepEqual(replyTo([...next, turn(opened, "completed"), said("a4")], "m1"), { over: true, last: "a3" });
+    const next = [...into, turn(opened), said("a2")];
+    assert.equal(stands(next), true, opened);
+    assert.equal(stands([...next, turn(opened, "completed"), said("b1")]), false, opened);
   }
   // A client that went away never ends its turn.
-  assert.equal(replyTo([steered("m1"), { type: "exit" }], "m1").over, true);
-  assert.equal(replyTo([steered("m1"), turn("m2"), said("a5")], "m1").over, true);
+  assert.deepEqual([...repliesTo([steered("m1"), { type: "exit" }, said("b1")], ["m1"])], []);
 });
 
-test("a message further back than what is read was answered, by the turn of its id if that ends here", () => {
-  assert.deepEqual(replyTo([], "m1"), { over: false, last: undefined });
-  assert.deepEqual(replyTo([said("a9")], "m1", true), { over: true, last: undefined });
-  assert.deepEqual(replyTo([said("a2"), turn("m1", "completed"), turn("m2"), said("a3")], "m1", true), {
-    over: true,
-    last: "a2",
-  });
-  assert.deepEqual(replyTo([turn("m1"), said("a2")], "m1", true), { over: false, last: "a2" });
+test("a reply that began further back than what is read is told by the turn that ends here", () => {
+  const tail = [said("a2"), turn("m1", "completed"), turn("m2"), said("b1")];
+  assert.deepEqual([...repliesTo(tail, ["m1"])], ["a2"]);
+  assert.deepEqual([...repliesTo(tail, ["m0"])], []);
+  assert.deepEqual([...repliesTo(tail)], []);
 });
 
 test("a ticket-directed message can be withdrawn only while Tendly still holds it", () => {

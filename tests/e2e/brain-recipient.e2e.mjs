@@ -353,6 +353,39 @@ for (const [when, reload] of [['before', false], ['after', false], ['before', tr
     await pane.getByText('超级 Agent 刚回复过').waitFor();
   });
 
+for (const away of [false, true])
+  test(`what the super agent says of an earlier message while a redirect waits its turn ends the choice${away ? ', also when both answers are read back at once' : ''}`, async () => {
+    const view = await parked('hold'), { page, pane, input, sends, row, pick, write, holds } = view;
+    const path = `/sessions/${brain.id}/conversation`, asked = async () => (await browser.api(path)).events.filter(event => event.type === 'approval');
+    const before = (await asked()).length, sentOn = (await inConversation('hold')).length;
+    // The turn before waits for an approval, so the redirect waits for that turn.
+    await toBrain('write');
+    await until(async () => (await asked()).length > before, 10000, 'the approval');
+    const answer = page.waitForResponse(response => response.url().endsWith('/conversation/steer'));
+    await row.getByRole('button', { name: REDIRECT }).click();
+    assert.equal((await (await answer).json()).delivery, 'queued');
+    await pick('Second ticket');
+    await write('words for the second');
+    await holds('words for the second', /Second ticket/, 'nothing said yet');
+    // Away meanwhile, the page reads both answers back together.
+    if (away) await page.goto('about:blank');
+    await browser.api(`${path}/approval`, { request_id: (await asked()).at(-1).id, decision: 'decline' });
+    await until(async () => (await inConversation('hold')).length > sentOn, 10000, 'the redirect to have its turn');
+    if (away) {
+      await toBrain('join', 'steer');
+      await until(async () => (await browser.api(path)).events.findLast(event => event.type === 'turn').status === 'completed', 10000, 'the redirect to be answered');
+      await page.goto(gateway.base);
+    }
+    await holds('words for the second', /超级 Agent/, 'the earlier message answered');
+    await pane.getByText('超级 Agent 刚回复过').waitFor();
+    view.answers(route => route.fulfill({ json: { accepted: true, delivery: 'queued' } }));
+    await input.click();
+    await page.keyboard.press('Enter');
+    await until(() => sends.length === 2, 5000, 'the message to go');
+    assert.deepEqual(sends[1], { content: 'words for the second', to: '' });
+    if (!away) await toBrain('join', 'steer');
+  });
+
 test('put back after a redirect that lost its connection, a message has its file and what it names', async () => {
   const view = await open(), { page, pane, input, sends, answers, pick, write, files = pane.locator('.chat-attachments li') } = view;
   answers(route => route.continue());

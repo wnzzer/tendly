@@ -204,10 +204,10 @@ test("a message sent on from the conversation has back what it names, below what
 test("a message sent on that does not go through has no reply to wait for", () => {
   const redirect = () => ({
     text: "next",
-    redirected: [{ id: "m0" }, { id: "m1", after: 4 }],
+    redirected: ["m0", "m1"],
     pending: { ...pendingMessage("m1", "hello", "hello", session), again: true },
   });
-  const left = draft => draft.redirected.map(({ id }) => id);
+  const left = draft => draft.redirected;
   const turnedDown = redirect();
   settleFailed(turnedDown, "m1", "hello", refused);
   assert.deepEqual(left(turnedDown), ["m0"]);

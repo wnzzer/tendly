@@ -73,13 +73,13 @@ test("whom a draft is for is kept with it, at once and before its first word", a
   );
 });
 
-test("a reply still waited for is kept with the draft, also before anything is written", async () => {
+test("a message sent on is kept with the draft, also before anything is written", async () => {
   store();
   const before = createChatDraftStore(true).get("redirected");
-  before.redirected = [{ id: "m1", after: 7 }];
+  before.redirected = ["m1"];
   flushKept();
   const after = createChatDraftStore(true).get("redirected");
-  assert.deepEqual(after.redirected, [{ id: "m1", after: 7 }]);
+  assert.deepEqual(after.redirected, ["m1"]);
   after.recipient = { value: "ticket:t1", brainTurn: "a1", held: ["m1"] };
   await Promise.resolve();
   assert.deepEqual(createChatDraftStore(true).get("redirected").recipient.held, ["m1"]);
