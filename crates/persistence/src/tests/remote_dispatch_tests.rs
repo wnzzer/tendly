@@ -564,3 +564,56 @@ fn a_message_goes_to_another_worker_only_when_it_was_not_sent() {
     let message = store.dispatch_message(old, kept).unwrap().unwrap();
     assert_eq!(message.delivery, DispatchDelivery::Closed);
 }
+
+#[test]
+fn a_message_its_worker_did_not_take_can_go_to_another() {
+    let store = Store::open(":memory:").unwrap();
+    let (row, _) = fixture(&store);
+    let (run, id) = (row.run_id, Uuid::new_v4());
+    store.queue_dispatch_message(run, id, "Go on").unwrap();
+    // The answer to the first try was lost, and the second says what became of
+    // both.
+    for _ in 0..2 {
+        assert!(store.sending_dispatch_message(run, id).unwrap());
+    }
+    let waiting = DispatchDelivery::Waiting;
+    store
+        .move_dispatch_message(run, id, waiting, Some("no client"), true)
+        .unwrap();
+    store.undelivered_dispatch_message(run, id).unwrap();
+    let message = store.dispatch_message(run, id).unwrap().unwrap();
+    assert_eq!((message.sent, message.failures), (0, 1));
+    // Sent once more without an answer it may have arrived again.
+    assert!(store.sending_dispatch_message(run, id).unwrap());
+    let found = store.release_dispatch_message(id, None).unwrap();
+    assert_eq!(found.unwrap().run_id, run);
+    store.undelivered_dispatch_message(run, id).unwrap();
+    assert!(store.release_dispatch_message(id, None).unwrap().is_none());
+}
+
+#[test]
+fn a_message_on_its_way_can_be_what_a_run_is_gone_on_with() {
+    let store = Store::open(":memory:").unwrap();
+    let (row, _) = fixture(&store);
+    let (run, id) = (row.run_id, Uuid::new_v4());
+    let go = |id: Uuid, known: usize| {
+        store
+            .queue_dispatch_resume(run, id, "Go on", None, known)
+            .unwrap()
+    };
+    let to = |delivery| {
+        store
+            .move_dispatch_message(run, id, delivery, None, false)
+            .unwrap()
+    };
+    assert!(go(id, 0));
+    to(DispatchDelivery::Taken);
+    assert!(!store.dispatch_messages(run).unwrap()[0].resume);
+    assert!(go(id, 1));
+    let messages = store.dispatch_messages(run).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].resume);
+    assert!(!go(Uuid::new_v4(), 1), "one at a time");
+    to(DispatchDelivery::Uncertain);
+    assert!(!go(id, 1), "nothing brings it back");
+}

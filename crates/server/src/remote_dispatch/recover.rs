@@ -205,6 +205,25 @@ pub(super) fn undecided(messages: &[DispatchMessage]) -> Vec<&DispatchMessage> {
         .collect()
 }
 
+/// The message that sends `lost` once more: the one that is on its way already,
+/// or else the id for a new one. A copy that was lost as well stands for the same
+/// message, so that asking for either finds what is on its way for both.
+fn once_more(run: Uuid, messages: &[DispatchMessage], lost: Uuid) -> (Uuid, bool) {
+    let copy = |first: Uuid, n: usize| message_id(&format!("{run} sends {first} again: {n}"));
+    let known = |id: Uuid| messages.iter().find(|message| message.message_id == id);
+    // How often it was sent again: the copies are numbered without a gap.
+    let copies = |first: Uuid| (0..).map(move |n| copy(first, n)).map_while(known);
+    let first = messages
+        .iter()
+        .map(|message| message.message_id)
+        .find(|first| copies(*first).any(|copy| copy.message_id == lost))
+        .unwrap_or(lost);
+    match copies(first).find(|copy| copy.delivery.open()) {
+        Some(copy) => (copy.message_id, true),
+        None => (copy(first, copies(first).count()), false),
+    }
+}
+
 pub(super) fn excerpt(text: &str) -> String {
     clip(
         &text.split_whitespace().collect::<Vec<_>>().join(" "),
@@ -328,12 +347,13 @@ async fn try_go_on(state: &AppState, ticket: &Ticket, how: &GoOn) -> Result<Opti
         return Err(ApiError::conflict(why));
     }
     let said = how.message.clone().filter(|text| !text.trim().is_empty());
+    let mut id = Uuid::new_v4();
     let text = match (said, how.resend) {
         (Some(_), Some(_)) => return Err(ApiError::bad("Give message or resend, not both")),
         (Some(text), None) => text,
-        (None, Some(id)) => {
+        (None, Some(lost)) => {
             let known = undecided(&messages);
-            let Some(message) = known.iter().find(|message| message.message_id == id) else {
+            let Some(message) = known.iter().find(|message| message.message_id == lost) else {
                 return Err(ApiError::conflict(
                     "That message is not one that may have been lost; look at the ticket again.",
                 ));
@@ -342,6 +362,13 @@ async fn try_go_on(state: &AppState, ticket: &Ticket, how: &GoOn) -> Result<Opti
                 return Err(ApiError::conflict(
                     "What that message said is not kept any more. Write it again.",
                 ));
+            }
+            let on_its_way;
+            (id, on_its_way) = once_more(run, &messages, lost);
+            // It arrives by itself, unless the run was interrupted again: then
+            // the same one goes on with it.
+            if on_its_way && row.status.as_deref() != Some("interrupted") {
+                return Ok(Some(answer(Some(id))));
             }
             message.text.clone()
         }
@@ -352,7 +379,6 @@ async fn try_go_on(state: &AppState, ticket: &Ticket, how: &GoOn) -> Result<Opti
             "message must be at most {MAX_MESSAGE_BYTES} bytes, without NUL"
         )));
     }
-    let id = Uuid::new_v4();
     let (status, known) = (row.status.clone(), messages.len());
     let queued = db(state, move |store| {
         store.queue_dispatch_resume(run, id, &text, status.as_deref(), known)

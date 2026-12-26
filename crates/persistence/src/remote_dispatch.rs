@@ -121,7 +121,7 @@ pub struct DispatchMessage {
     pub text: String,
     pub delivery: DispatchDelivery,
     pub error: Option<String>,
-    /// How often it was sent.
+    /// How often it was sent, without the times it certainly did not arrive.
     pub sent: i64,
     /// How often the worker did not take it.
     pub failures: i64,
@@ -408,8 +408,9 @@ impl Store {
         message_of(&connection, run, message)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
     }
 
-    /// The same for a message that goes on with an interrupted run. One of those
-    /// at a time: while another was not taken there yet this changes nothing. Nor
+    /// The same for a message that goes on with an interrupted run; one that is on
+    /// its way already does so from here on. One of those at a time: while another
+    /// was not taken there yet this changes nothing. Nor
     /// does it when the run does not stand any more as whoever decided saw it:
     /// at `status`, with `known` messages. Whether the message was queued.
     pub fn queue_dispatch_resume(
@@ -424,9 +425,11 @@ impl Store {
             "INSERT INTO remote_dispatch_messages (run_id,message_id,text,delivery,resume,created_at,updated_at)
              SELECT ?1,?2,?3,'waiting',1,?4,?4 WHERE NOT EXISTS (
                 SELECT 1 FROM remote_dispatch_messages
-                WHERE run_id=?1 AND resume=1 AND delivery='waiting')
+                WHERE run_id=?1 AND resume=1 AND delivery IN ('waiting','taken'))
              AND (SELECT status FROM remote_dispatches WHERE run_id=?1) IS ?5
-             AND (SELECT count(*) FROM remote_dispatch_messages WHERE run_id=?1)=?6",
+             AND (SELECT count(*) FROM remote_dispatch_messages WHERE run_id=?1)=?6
+             ON CONFLICT(run_id,message_id) DO UPDATE SET resume=1
+             WHERE delivery IN ('waiting','taken')",
             params![run.to_string(), message.to_string(), text, Utc::now().to_rfc3339(), status, known as i64],
         )? > 0)
     }
@@ -465,6 +468,16 @@ impl Store {
     pub fn unsent_dispatch_message(&self, run: Uuid, message: Uuid) -> Result<()> {
         self.connection.lock().expect("sqlite lock").execute(
             "UPDATE remote_dispatch_messages SET sent=max(sent-1,0)
+             WHERE run_id=?1 AND message_id=?2 AND delivery='waiting'",
+            [run.to_string(), message.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Its worker certainly did not get it, however often it was sent so far.
+    pub fn undelivered_dispatch_message(&self, run: Uuid, message: Uuid) -> Result<()> {
+        self.connection.lock().expect("sqlite lock").execute(
+            "UPDATE remote_dispatch_messages SET sent=0
              WHERE run_id=?1 AND message_id=?2 AND delivery='waiting'",
             [run.to_string(), message.to_string()],
         )?;

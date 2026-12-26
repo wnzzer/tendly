@@ -316,8 +316,9 @@ async fn hand_messages(
             body["resume"] = json!(true);
         }
         let answer = post(state, row.machine_id, &format!("{run}/messages"), &body).await;
-        // Whether it certainly did not get there this time.
-        let mut unsent = false;
+        // Whether it certainly did not get there this time, and whether that
+        // goes for every time before as well.
+        let (mut unsent, mut undelivered) = (false, false);
         // What became of it is in `delivery`, whatever else was answered.
         let (delivery, error, failed) = match answer {
             Ok(answer) => {
@@ -335,7 +336,11 @@ async fn hand_messages(
                 (delivery, None, false)
             }
             Err(Trouble::Refused(refused)) if !refused.no_run() => {
-                unsent = refused.code == "interrupted";
+                // Refused before it was looked at. Any other refusal may have
+                // come after the message was taken in.
+                unsent = matches!(&*refused.code, "interrupted" | "busy" | "not_allowed");
+                // That machine knows of every try under this id.
+                undelivered = refused.code == "delivery_failed";
                 if resume && refused.code == "delivery_uncertain" {
                     went_on(state, row, "delivery_uncertain").await?;
                 }
@@ -362,6 +367,9 @@ async fn hand_messages(
             store.move_dispatch_message(run, id, delivery, error.as_deref(), failed)?;
             if unsent {
                 store.unsent_dispatch_message(run, id)?;
+            }
+            if undelivered {
+                store.undelivered_dispatch_message(run, id)?;
             }
             Ok(())
         })
