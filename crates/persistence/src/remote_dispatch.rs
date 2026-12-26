@@ -409,15 +409,25 @@ impl Store {
     }
 
     /// The same for a message that goes on with an interrupted run. One of those
-    /// at a time: while another was not taken there yet this changes nothing. Whether the
-    /// message was queued.
-    pub fn queue_dispatch_resume(&self, run: Uuid, message: Uuid, text: &str) -> Result<bool> {
+    /// at a time: while another was not taken there yet this changes nothing. Nor
+    /// does it when the run does not stand any more as whoever decided saw it:
+    /// at `status`, with `known` messages. Whether the message was queued.
+    pub fn queue_dispatch_resume(
+        &self,
+        run: Uuid,
+        message: Uuid,
+        text: &str,
+        status: Option<&str>,
+        known: usize,
+    ) -> Result<bool> {
         Ok(self.connection.lock().expect("sqlite lock").execute(
             "INSERT INTO remote_dispatch_messages (run_id,message_id,text,delivery,resume,created_at,updated_at)
              SELECT ?1,?2,?3,'waiting',1,?4,?4 WHERE NOT EXISTS (
                 SELECT 1 FROM remote_dispatch_messages
-                WHERE run_id=?1 AND resume=1 AND delivery='waiting')",
-            params![run.to_string(), message.to_string(), text, Utc::now().to_rfc3339()],
+                WHERE run_id=?1 AND resume=1 AND delivery='waiting')
+             AND (SELECT status FROM remote_dispatches WHERE run_id=?1) IS ?5
+             AND (SELECT count(*) FROM remote_dispatch_messages WHERE run_id=?1)=?6",
+            params![run.to_string(), message.to_string(), text, Utc::now().to_rfc3339(), status, known as i64],
         )? > 0)
     }
 
@@ -459,6 +469,84 @@ impl Store {
             [run.to_string(), message.to_string()],
         )?;
         Ok(())
+    }
+
+    /// The other machine says by itself that it cannot tell whether its worker got
+    /// a message: that is not sent again. A decision to go on that was there when
+    /// the message was sent last went with it; one made since still counts.
+    /// Whether that is news.
+    pub fn dispatch_message_uncertain(
+        &self,
+        run: Uuid,
+        message: Uuid,
+        error: &str,
+    ) -> Result<bool> {
+        let mut connection = self.connection.lock().expect("sqlite lock");
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(lost) = message_of(&tx, run, message)?.filter(|lost| lost.delivery.open()) else {
+            return Ok(false);
+        };
+        let decided: Vec<DispatchMessage> = tx
+            .prepare(&format!(
+                "SELECT {MESSAGE_COLUMNS} FROM remote_dispatch_messages WHERE run_id=?1 AND resume=1"
+            ))?
+            .query_map([run.to_string()], message_row)?
+            .collect::<Result<_>>()?;
+        for used in decided
+            .iter()
+            .filter(|each| each.message_id == message || each.created_at <= lost.updated_at)
+        {
+            tx.execute(
+                "UPDATE remote_dispatch_messages SET resume=0 WHERE run_id=?1 AND message_id=?2",
+                [run.to_string(), used.message_id.to_string()],
+            )?;
+        }
+        tx.execute(
+            "UPDATE remote_dispatch_messages SET delivery='uncertain',error=?3,updated_at=?4
+             WHERE run_id=?1 AND message_id=?2",
+            params![
+                run.to_string(),
+                message.to_string(),
+                error,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Before a message goes to another worker than that of the runs it was for
+    /// so far: `Some` when one of those was sent it and may have it, which
+    /// settles it. Otherwise they are not sent it any more. `run` is the one it
+    /// is for now, if that is on another machine.
+    pub fn release_dispatch_message(
+        &self,
+        message: Uuid,
+        run: Option<Uuid>,
+    ) -> Result<Option<DispatchMessage>> {
+        let mut connection = self.connection.lock().expect("sqlite lock");
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (message, run) = (message.to_string(), run.map(|run| run.to_string()));
+        let sent = tx
+            .query_row(
+                &format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM remote_dispatch_messages
+                     WHERE message_id=?1 AND run_id IS NOT ?2 AND sent>0
+                     ORDER BY delivery='delivered' DESC,seq DESC LIMIT 1"
+                ),
+                params![message, run],
+                message_row,
+            )
+            .optional()?;
+        if sent.is_none() {
+            tx.execute(
+                "UPDATE remote_dispatch_messages SET delivery='closed',error='It goes to another worker',text='',resume=0,updated_at=?3
+                 WHERE message_id=?1 AND run_id IS NOT ?2 AND delivery IN ('waiting','taken')",
+                params![message, run, Utc::now().to_rfc3339()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(sent)
     }
 
     /// Record what became of sending a message. Its text is dropped once it is

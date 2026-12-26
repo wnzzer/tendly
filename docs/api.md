@@ -623,7 +623,7 @@ Which workspace: only one that shares history with this repository will do, what
 - Until the machine has cleaned up, the ticket's worktree and branch stay: `worktrees/remove`, `task/merge`, `task/close` (for any session in that worktree), `branches/rename` and `branches/delete` answer 409, and the clean-ups leave both out. If the worktree is lost all the same, acceptance and review fail and say so; they never look at the workspace directory instead.
 - A message or repair counts against `per_requirement` from when it is queued until the machine was asked how the worker stands after it. While a machine is away, a waiting message does not make this one ask more often.
 
-`tendly_ticket` list and get carry a short `remote`: `status`, `message`, `updated_at`, `workspace` (its name) and `session_id`.
+`tendly_ticket` list and get carry a short `remote`: `status`, `message`, `updated_at`, `workspace` (its name) and `session_id`. When messages may be lost it also has `messages`: `uncertain`, the newest 3 as `{message_id,text}`, and `uncertain_count`. `get` with `fields: ["details"]` has the same `remote` in `ticket`, with all of them.
 
 #### When it does not simply go on
 
@@ -633,20 +633,22 @@ A ticket that needs someone stays `running` and gets a `stall`, with a `blocked`
 | --- | --- | --- |
 | The machine does not answer | `reachable: false`, `message` with `Last updated …`; no stall | asked again by itself, on from the last report. After 30 minutes the super agent is reminded once (`long_away`). Never sent elsewhere by itself |
 | Tendly or the client ended there | `status: interrupted`, stall `exited` | nothing until someone chooses `continue` or `restart` |
-| It is not known whether a message arrived | `messages.uncertain`, stall `exited` unless the worker is at work | never sent again by itself, under the old id or another. `continue` with `resend`, or `restart` |
+| It is not known whether a message arrived | `messages.uncertain`, stall `exited` unless the worker is at work | never sent again by itself, under the old id or another, whether the call or the run's view says so. `continue` with `resend`, or `restart` |
 | This machine lets less be done, or its version runs no tickets | `refused`, stall `exited` | asked every 5 minutes; goes on by itself once put right |
 | The pairing ended here, or the machine does not know the run (it was paired anew) | `status: lost`, stall `exited` | neither cancelled nor done nor sent out again. `restart`, or cancel |
 | The worker's endpoint has no quota, is limited or signed out, or a turn failed | stall `quota`, `rate_limit`, `auth` or `failed`, naming the machine and the endpoint | message it once that works again, or `restart` |
 | The worker ended its turn without a report | it is reminded once there; then stall `unreported` with its last reply | message it, `adopt_report` (the code is fetched first; refused while files are not committed), or `restart` |
 | The machine kept something when it cleaned up | `kept`, and `message` says what and why | nothing failed; look at it there |
 
-`continue` answers with the requirement, and `continued`: `{continued,key,run_id,machine_id,machine_name,message_id,note}`. Without a body the worker is told to look at how far it got and go on; `message` says something else, and `resend` is the `message_id` of one in `messages.uncertain`, sent once more under a new id. The message goes with `resume: true` as soon as the machine can be reached, also after a restart here. While one is on its way a second `continue` changes nothing; after another interruption it can be used again. 409 when there is nothing to go on with: the run was not interrupted, is `lost`, refused or superseded, or its session was deleted there. The super agent has the same as `tendly_ticket` `{action:"continue",ticket_id,message?,resend?}`, except while dispatch is paused.
+`continue` answers with the requirement, and `continued`: `{continued,key,run_id,machine_id,machine_name,message_id,note}`. Without a body the worker is told to look at how far it got and go on; `message` says something else, and `resend` is the `message_id` of one in `messages.uncertain`, sent once more under a new id. The message goes with `resume: true` as soon as the machine can be reached, also after a restart here. While one is on its way a second `continue` changes nothing; after another interruption it can be used again. Once the machine took it, the run counts as going on until the machine says that it was interrupted again. 409 when there is nothing to go on with: the run was not interrupted, is `lost`, refused or superseded, or its session was deleted there. The super agent has the same as `tendly_ticket` `{action:"continue",ticket_id,message?,resend?}`, except while dispatch is paused.
 
 #### Restarting with a machine
 
 A ticket that has a `machine` is only restarted when `machine` is given, by name or id: the same one, another, or an empty string for this machine. Without it the answer is 409. A ticket that runs here goes to another machine in the same way. The rules of planning hold again (R0 or R1, no push target, `isolated` for code, no backup endpoints), and a new machine or client, or coming back here, needs an `endpoint_id` of that machine. In `review` only the person can do it, once the worker is not at work.
 
 - The old run no longer counts from that moment. It is cancelled there, now or once the machine is back. What it still reports is kept as `progress` and says so; commits that were not here yet go to `tendly/late-<run>`, not into the ticket.
+- A message the old worker was sent and may have got is not given to the next one, there or here: it ends as `uncertain`, and the super agent is told once. One that was certainly not sent goes to the next worker.
+- Coming back here takes a free place of this machine and of the endpoint. Without one the ticket waits as `queued`.
 - The new run has a new id and stand-in. It starts from the last commit that is here. The same machine has to have stopped the old run first; another one is not waited for.
 - Until it is sent out the ticket is `queued` and keeps the old `session_id`. `restarts` gets its entry when the new session is bound, with `by: "scheduler"` and the reason the last worker was held up, as for a restart that waits for a slot here.
 - The person's answer has `restart`: `{note,warning}`, and the super agent's `note`: which commits are here, on which branch, and which commits or files are not. `warning` says what the machine could not be asked.

@@ -162,7 +162,7 @@ Acceptance commands and reviews still run on this machine. Files on the other ma
 
 A ticket that was sent has `remote` in `list` and `get`: `status`, a `message` that says it in a sentence, `updated_at`, and the `workspace` and `session_id` there. Its reports, questions and messages work as for any ticket: `tendly_session message` with the ticket's id reaches the worker there. When its worker was interrupted there, or may not have got a message, nothing goes on by itself; the person decides between two actions:
 
-- `continue` (`ticket_id`, optional `message`, or `resend` with the id of the message that may be lost) has the same worker go on;
+- `continue` (`ticket_id`, optional `message`, or `resend` with the id of the message that may be lost, from `remote.messages.uncertain` in `list` and `get`) has the same worker go on;
 - `restart` with `machine` sends the ticket out again as a new run: to the same machine, to another one, or here with an empty string. Another machine or client, or coming back here, needs an `endpoint_id` of that machine in the same call. The rules above apply. `note` in the answer says which work is here and which is not.
 
 See [When it does not simply go on](api.md#when-it-does-not-simply-go-on).

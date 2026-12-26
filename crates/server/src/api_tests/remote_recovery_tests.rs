@@ -1186,3 +1186,508 @@ async fn remote_recovery_judges_the_branch_of_a_ticket_here_as_well() {
     rig.here.state.chats.shutdown().await;
     stop(rig.server).await;
 }
+
+// ---- What the machine said, and what it was sent, before anything goes on.
+
+impl Rig {
+    /// Have calls about how a run stands answered with what was said last,
+    /// changed like this.
+    fn says(&self, run: Uuid, changes: Value) {
+        let mut view = self.row("A").view;
+        for (key, value) in changes.as_object().unwrap() {
+            view[key] = value.clone();
+        }
+        self.fault(&format!("GET /{run}"), Fault::Refused(200, view));
+    }
+
+    /// Ask about every run once, on the side.
+    fn asking(&self) -> tokio::task::JoinHandle<()> {
+        let state = self.here.state.clone();
+        tokio::spawn(async move { Box::pin(crate::remote_dispatch::poll_all(&state)).await })
+    }
+
+    /// What became of a message in the ledger.
+    fn message_became(&self, sent: &Value) -> Value {
+        let id = sent["message_id"].as_str().unwrap().parse().unwrap();
+        let message = tendly_domain::Ref::uuid(tendly_domain::RefKind::Message, id);
+        let status = self.here.state.store.message_status(&message).unwrap();
+        status.unwrap()["delivery"].clone()
+    }
+
+    /// A message its worker got, while the answer to that was lost each time.
+    async fn sent_unheard(&self, run: Uuid, text: &str) -> Value {
+        self.fault("POST /messages", Fault::AnswerLost);
+        let sent = self.message("A", text).await;
+        self.until_heard(run, text).await;
+        let kept = &self.sent_messages(run)[0];
+        assert_eq!(kept.delivery, DispatchDelivery::Waiting);
+        assert!(kept.sent > 0);
+        assert_eq!(self.message_became(&sent), "parked");
+        sent
+    }
+
+    /// Another machine that has the repository, and what `here` calls it.
+    async fn another(&self) -> (Fixture, tokio::task::JoinHandle<()>, Uuid) {
+        let (other, address, server) = proving().await;
+        let theirs = other.path.join("repo");
+        let mine = self.here.path.join("repo");
+        git(&theirs, &["fetch", "-q", mine.to_str().unwrap(), "main"]);
+        git(&theirs, &["checkout", "-q", "-B", "main", "FETCH_HEAD"]);
+        let store = &other.state.store;
+        store
+            .create_workspace("shared", theirs.to_str().unwrap())
+            .unwrap();
+        let (id, _) = paired(&self.here, &other, address, peers::Grant::Spawn).await;
+        (other, server, id.parse().unwrap())
+    }
+
+    /// End with a worker of the ticket on this machine.
+    async fn end_here(self) {
+        self.here.state.chats.shutdown().await;
+        self.there.state.chats.shutdown().await;
+        stop(self.server).await;
+    }
+}
+
+/// `answer` is what became of the first try, `named` whether the run says which
+/// message it cannot tell of.
+async fn sends_nothing_that_is_uncertain(answer: Fault, named: bool) {
+    let mut rig = Rig::faulty().await;
+    let run = rig.sent("A", "conclusion", json!({})).await;
+    rig.fault("POST /messages", answer);
+    let sent = rig.message("A", "Use the other library").await;
+    rig.until("A", "has it sent", |_| {
+        rig.sent_messages(run)
+            .first()
+            .is_some_and(|each| each.sent > 0)
+    })
+    .await;
+    assert!(rig.sent_messages(run)[0].delivery.open());
+    let listed = json!([{ "message_id": sent["message_id"], "error": "Nobody knows" }]);
+    let listed = if named { listed } else { Value::Null };
+    rig.says(
+        run,
+        json!({ "status": "delivery_uncertain", "uncertain_messages": listed }),
+    );
+    let asked = rig.asked("/messages");
+    rig.steps().await;
+    assert_eq!(rig.asked("/messages"), asked, "it is not sent once more");
+    let view = rig.view("A").await;
+    let lost = &view["remote"]["messages"]["uncertain"][0];
+    assert_eq!(lost["message_id"], sent["message_id"], "{view}");
+    assert_eq!(lost["text"], "Use the other library");
+    assert!(stall(&view).contains("Use the other library"), "{view}");
+    assert_eq!(rig.message_became(&sent), "uncertain");
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_recovery_takes_the_runs_word_for_a_message_it_took() {
+    let taken = Fault::Refused(200, json!({ "delivery": "queued" }));
+    sends_nothing_that_is_uncertain(taken, true).await;
+}
+
+#[tokio::test]
+async fn remote_recovery_takes_the_runs_word_for_a_message_without_an_answer() {
+    sends_nothing_that_is_uncertain(Fault::AnswerLost, true).await;
+}
+
+#[tokio::test]
+async fn remote_recovery_sends_nothing_again_when_the_run_names_no_message() {
+    sends_nothing_that_is_uncertain(Fault::AnswerLost, false).await;
+}
+
+const NOT_GIVEN: &str = "the worker after it is not given it";
+
+#[tokio::test]
+async fn remote_recovery_gives_the_next_run_no_message_the_last_may_have() {
+    let mut rig = Rig::faulty().await;
+    let run = rig.sent("A", "conclusion", json!({})).await;
+    let sent = rig.sent_unheard(run, "Only for one of you").await;
+    rig.pause(true).await;
+    rig.restart_on("A", rig.anew()).await;
+    rig.heal();
+    rig.pause(false).await;
+    let next = rig.running("A").await;
+    assert_ne!(next, run);
+    rig.brain_told(NOT_GIVEN).await;
+    rig.steps().await;
+    assert_eq!(rig.heard(run, "Only for one of you"), 1);
+    assert_eq!(rig.heard(next, "Only for one of you"), 0);
+    assert!(rig.sent_messages(next).is_empty());
+    assert_eq!(rig.message_became(&sent), "uncertain");
+    assert_eq!(rig.brain_heard(NOT_GIVEN), 1);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_recovery_gives_the_worker_here_no_message_the_last_may_have() {
+    let mut rig = Rig::faulty().await;
+    let run = rig.sent("A", "conclusion", json!({})).await;
+    let old = rig.row("A").session_id;
+    let sent = rig.sent_unheard(run, "Only for one of you").await;
+    rig.restart_on("A", rig.home()).await;
+    rig.heal();
+    rig.until("A", "runs here", |view| {
+        view["stage"] == "running" && view["session_id"] != json!(old)
+    })
+    .await;
+    rig.brain_told(NOT_GIVEN).await;
+    rig.steps().await;
+    let new = rig.ticket("A").session_id.unwrap();
+    assert!(!said_to(&rig.here, new, "Only for one of you"));
+    assert_eq!(rig.message_became(&sent), "uncertain");
+    rig.end_here().await;
+}
+
+#[tokio::test]
+async fn remote_recovery_hands_on_a_message_that_was_never_sent() {
+    let mut rig = Rig::new().await;
+    let run = rig.sent("A", "conclusion", json!({})).await;
+    rig.stop_there().await;
+    rig.message("A", "For whoever is next").await;
+    rig.steps().await;
+    assert_eq!(rig.sent_messages(run)[0].sent, 0);
+    rig.restart_on("A", rig.anew()).await;
+    rig.steps().await;
+    rig.back().await;
+    let next = rig.running("A").await;
+    assert_ne!(next, run);
+    rig.until_heard(next, "For whoever is next").await;
+    rig.steps().await;
+    assert_eq!(rig.heard(next, "For whoever is next"), 1);
+    assert_eq!(rig.heard(run, "For whoever is next"), 0);
+    assert_eq!(rig.brain_heard(NOT_GIVEN), 0);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_recovery_keeps_the_new_run_when_an_older_try_comes_back() {
+    let mut rig = Rig::faulty().await;
+    let (other, other_server, second) = rig.another().await;
+    let run = rig.sent("A", "conclusion", json!({ "task": STAYS })).await;
+    // Sent out again to the same machine, which takes long to say what it has.
+    let gate = rig.hold("POST /prepare");
+    let asked = rig.asked("/prepare");
+    rig.restart_on("A", rig.anew()).await;
+    let state = rig.here.state.clone();
+    let passing = tokio::spawn(async move { Box::pin(crate::scheduler::pass(&state)).await });
+    rig.until_asked("/prepare", asked).await;
+    // Meanwhile the person picks the other one, and it runs there.
+    let to = json!({ "machine": second, "endpoint_id": other.endpoint("codex") });
+    rig.restart_on("A", to).await;
+    rig.until("A", "runs on the other", |view| {
+        view["remote"]["machine_id"] == json!(second) && view["remote"]["session_id"].is_string()
+    })
+    .await;
+    let row = rig.row("A");
+    let sessions = || {
+        let sessions = rig.here.state.store.list_sessions(None).unwrap();
+        let mut ids: Vec<_> = sessions.iter().map(|session| session.id).collect();
+        ids.sort();
+        ids
+    };
+    let before = sessions();
+    gate.add_permits(100);
+    passing.await.unwrap();
+    rig.steps().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    rig.steps().await;
+    assert_eq!(rig.row("A").run_id, row.run_id, "nothing was put after it");
+    assert_eq!(rig.all_runs("A").len(), 2);
+    assert_eq!(sessions(), before, "no stand-in is left over");
+
+    // Nor does one end it that was written down and never taken.
+    let stray = RemoteDispatch {
+        run_id: Uuid::new_v4(),
+        session_id: rig.all_runs("A")[0].session_id,
+        state: RemoteDispatchState::Placing,
+        created_at: chrono::Utc::now(),
+        ..row.clone()
+    };
+    rig.here.state.store.save_remote_dispatch(&stray).unwrap();
+    let mut elsewhere = stray.clone();
+    elsewhere.run_id = Uuid::new_v4();
+    elsewhere.session_id = Uuid::new_v4();
+    let ticket = rig.ticket("A");
+    assert!(!crate::remote_dispatch::superseded(&elsewhere, &ticket));
+    let workspace = ticket.workspace_id;
+    let made = rig
+        .here
+        .state
+        .store
+        .create_session(workspace, tendly_domain::ProviderKind::Codex, "Stand-in")
+        .unwrap();
+    elsewhere.session_id = made.id;
+    rig.here
+        .state
+        .store
+        .save_remote_dispatch(&elsewhere)
+        .unwrap();
+    rig.steps().await;
+    let store = &rig.here.state.store;
+    let now = store.remote_dispatch(row.run_id).unwrap().unwrap();
+    assert_eq!(now.state, RemoteDispatchState::Running);
+    let ticket = rig.ticket("A");
+    assert_eq!(ticket.stage, TicketStage::Running);
+    assert_eq!(ticket.session_id, Some(row.session_id));
+    let theirs = other.state.store.remote_run(row.run_id).unwrap().unwrap();
+    assert!(crate::agent::live(&other.state, theirs.session_id.unwrap()));
+    assert!(!crate::agent::live(&rig.there.state, rig.worker(run)));
+    other.state.chats.shutdown().await;
+    stop(other_server).await;
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_recovery_asks_nothing_of_a_ticket_cancelled_while_its_reports_come() {
+    let mut rig = Rig::faulty().await;
+    let run = rig.sent("A", "conclusion", json!({ "task": STAYS })).await;
+    let gate = rig.hold("GET /reports");
+    let ask = json!({
+        "state": "waiting", "summary": "Which one?", "question": "A or B?", "options": ["A", "B"],
+    });
+    rig.report(run, ask).await;
+    let stuck = json!({ "state": "blocked", "summary": "Stuck" });
+    rig.report(run, stuck).await;
+    let asked = rig.asked("/reports");
+    let polling = rig.asking();
+    rig.until_asked("/reports", asked).await;
+    rig.cancel("A").await;
+    gate.add_permits(100);
+    polling.await.unwrap();
+    rig.closed("A").await;
+    assert_eq!(rig.ticket("A").stage, TicketStage::Cancelled);
+    let reports = rig.reports("A");
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    for report in &reports {
+        assert_eq!(report.state, ReportState::Progress, "{report:?}");
+        assert_eq!(report.question, None);
+    }
+    // What it wanted to know is kept as what it said.
+    let said = reports.iter().find(|each| each.summary == "Which one?");
+    let detail = said.unwrap().detail.as_deref().unwrap();
+    assert!(detail.contains("after the ticket was over"), "{detail}");
+    assert!(detail.contains("A or B?"), "{detail}");
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_recovery_goes_on_with_nothing_cancelled_while_the_run_is_asked() {
+    let mut rig = Rig::faulty().await;
+    let run = rig.sent("A", "conclusion", json!({ "task": STAYS })).await;
+    rig.interrupt(run).await;
+    rig.interrupted("A").await;
+    let end = format!("/{run}");
+    let gate = rig.hold(&format!("GET {end}"));
+    rig.go_on("A", json!({ "message": "Go on then" })).await;
+    let asked = rig.asked(&end);
+    let polling = rig.asking();
+    rig.until_asked(&end, asked).await;
+    rig.cancel("A").await;
+    gate.add_permits(100);
+    polling.await.unwrap();
+    rig.closed("A").await;
+    assert_eq!(rig.asked("/messages"), 0);
+    assert_eq!(rig.heard(run, "Go on then"), 0);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_recovery_goes_on_once_for_one_interruption() {
+    let mut rig = Rig::faulty().await;
+    let run = rig.sent("A", "conclusion", json!({ "task": STAYS })).await;
+    rig.interrupt(run).await;
+    rig.interrupted("A").await;
+    let go = json!({ "message": "SIMULATE_STALL go on" });
+    rig.go_on("A", go.clone()).await;
+    let end = format!("/{run}");
+    let asked = rig.asked(&end);
+    Box::pin(crate::remote_dispatch::poll_all(&rig.here.state)).await;
+    // It has the message, and was not asked how it stands since.
+    assert_eq!(rig.asked(&end), asked + 1);
+    assert_eq!(rig.asked("/messages"), 1);
+    assert!(!rig.sent_messages(run)[0].resume);
+    let (status, said) = rig.post("A", "continue", go).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    assert!(error_of(&said).contains("not interrupted"), "{said}");
+    assert_eq!(rig.sent_messages(run).len(), 1);
+    rig.steps().await;
+    assert_eq!(rig.heard(run, "SIMULATE_STALL go on"), 1);
+    // The next one is another matter.
+    rig.interrupt(run).await;
+    rig.interrupted("A").await;
+    rig.go_on("A", json!({ "message": "And again" })).await;
+    rig.until_heard(run, "And again").await;
+    rig.end().await;
+}
+
+/// Bring a running and an interrupted ticket back while this machine is full.
+async fn waits_for_a_place_here(full: impl AsyncFnOnce(&Rig)) {
+    let mut rig = on_disk().await;
+    let mut busy = ticket(&rig.here, "BUSY", &[], "conclusion");
+    busy["task"] = json!(STAYS);
+    let input = |key| rig.remote(key, "conclusion", json!({ "task": STAYS }));
+    let tickets = vec![busy, input("A"), input("B")];
+    rig.approve(tickets).await;
+    rig.running("A").await;
+    let interrupted = rig.running("B").await;
+    rig.until("BUSY", "runs here", |view| {
+        view["stage"] == "running" && view["session_id"].is_string()
+    })
+    .await;
+    full(&rig).await;
+    let old = [rig.row("A").session_id, rig.row("B").session_id];
+    rig.restart_on("A", rig.home()).await;
+    rig.assert_waits("A", old[0]);
+    rig.interrupt(interrupted).await;
+    rig.interrupted("B").await;
+    rig.restart_on("B", rig.home()).await;
+    rig.assert_waits("B", old[1]);
+    rig.steps().await;
+    rig.assert_waits("A", old[0]);
+    rig.assert_waits("B", old[1]);
+    let working = |rig: &Rig| {
+        let store = &rig.here.state.store;
+        let sessions = store.list_sessions(None).unwrap();
+        let mut live = sessions.iter().map(|session| session.id);
+        live.by_ref()
+            .filter(|id| *id != rig.brain && crate::agent::live(&rig.here.state, *id))
+            .count()
+    };
+    assert_eq!(working(&rig), 1);
+
+    // One place is free, and one of them takes it.
+    rig.cancel("BUSY").await;
+    let started = std::time::Instant::now();
+    let here = |rig: &Rig| {
+        let running = |key: &&str| rig.ticket(key).stage == TicketStage::Running;
+        ["A", "B"].iter().filter(|key| running(key)).count()
+    };
+    while here(&rig) == 0 {
+        rig.step().await;
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+    rig.steps().await;
+    assert_eq!(here(&rig), 1);
+    assert_eq!(working(&rig), 1);
+    rig.end_here().await;
+}
+
+#[tokio::test]
+async fn remote_recovery_waits_for_a_free_place_on_this_machine() {
+    waits_for_a_place_here(async |rig: &Rig| {
+        limit(&rig.here, |settings| settings.slots = 1).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn remote_recovery_waits_for_a_free_place_on_the_endpoint_here() {
+    waits_for_a_place_here(async |rig: &Rig| {
+        let endpoint = rig.here.endpoint("codex");
+        limit(&rig.here, |settings| {
+            settings.per_endpoint.insert(endpoint, 1);
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn remote_recovery_says_of_every_ticket_that_its_machine_is_away() {
+    let mut rig = on_disk().await;
+    let input = |key| rig.remote(key, "conclusion", json!({ "task": STAYS }));
+    let tickets = vec![input("A"), input("B")];
+    rig.approve(tickets).await;
+    rig.running("A").await;
+    rig.running("B").await;
+    rig.stop_there().await;
+    // Started again, this machine asks about both at once.
+    rig.restart(DATABASE).await;
+    let path = format!("/api/sessions/{}/start", rig.brain);
+    let (status, said) = call(rig.here.app(), "POST", &path, json!({})).await;
+    assert!(status.is_success(), "{said}");
+    for key in ["A", "B"] {
+        assert_eq!(rig.view(key).await["remote"]["reachable"], true);
+        rig.silent_for(key, 31);
+    }
+    let away = crate::remote_dispatch::ask_when_due(&rig.here.state, rig.machine).await;
+    assert_eq!(away, 1, "it is asked once");
+    for key in ["A", "B"] {
+        let view = rig.view(key).await;
+        assert_eq!(view["remote"]["reachable"], false, "{view}");
+        assert_eq!(view["remote"]["long_away"], true, "{view}");
+        assert!(said_of(&view).contains("cannot be reached"), "{view}");
+        assert!(rig.row(key).told.is_some(), "the person is reminded");
+    }
+    const REMINDER: &str = "It is not given to another machine by itself";
+    rig.brain_told(REMINDER).await;
+    rig.steps().await;
+    assert_eq!(rig.brain_heard(REMINDER), 2);
+    rig.back().await;
+    for key in ["A", "B"] {
+        rig.until(key, "is there again", |view| {
+            view["remote"]["reachable"] == true
+        })
+        .await;
+    }
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_recovery_lets_the_super_agent_find_and_send_a_lost_message() {
+    let mut rig = Rig::faulty().await;
+    let run = rig.sent("A", "code", json!({})).await;
+    let worktree = rig.worktree(run);
+    commit(&worktree, "feature.txt", "bad\n");
+    rig.ready(run, "First").await;
+    rig.stage("A", "review").await;
+    // What Tendly itself tells the worker, so that no one here has its id.
+    const TOLD: &str = "Your ready report was not accepted";
+    let refusal = json!({ "code": "delivery_uncertain", "error": "Nobody knows" });
+    rig.fault("POST /messages", Fault::Refused(409, refusal));
+    fs::write(worktree.join("feature.txt"), "good\n").unwrap();
+    git(&worktree, &["commit", "-qa", "--amend", "-m", "Rewritten"]);
+    rig.ready(run, "Second").await;
+    rig.until("A", "may have lost it", |view| {
+        view["remote"]["messages"]["uncertain"][0].is_object()
+    })
+    .await;
+    rig.heal();
+    let sent = rig.sent_messages(run)[0].message_id;
+
+    let ask = async |rig: &Rig, arguments: Value| {
+        let said = agent_call(&rig.here, &rig.token, "tendly_ticket", arguments).await;
+        assert_eq!(said["isError"], false, "{said}");
+        tool_text(&said)
+    };
+    let id = rig.ids["A"];
+    let get = ask(&rig, json!({ "action": "get", "ticket_id": id })).await;
+    let list = ask(&rig, json!({ "action": "list" })).await;
+    let details = json!({ "action": "get", "ticket_id": id, "fields": ["details"] });
+    let details = ask(&rig, details).await;
+    for ticket in [
+        &get["tickets"][0],
+        &list["requirements"][0]["tickets"][0],
+        &details["ticket"],
+    ] {
+        let lost = &ticket["remote"]["messages"];
+        assert_eq!(lost["uncertain"][0]["message_id"], json!(sent), "{ticket}");
+        let text = lost["uncertain"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(TOLD), "{ticket}");
+        assert_eq!(lost["uncertain_count"], 1);
+    }
+
+    let found = &get["tickets"][0]["remote"]["messages"]["uncertain"][0]["message_id"];
+    let again = json!({ "action": "continue", "ticket_id": id, "resend": found });
+    ask(&rig, again).await;
+    rig.until_heard(run, TOLD).await;
+    rig.steps().await;
+    assert_eq!(rig.heard(run, TOLD), 1);
+    let get = ask(&rig, json!({ "action": "get", "ticket_id": id })).await;
+    let settled = &get["tickets"][0]["remote"];
+    assert!(settled["message"].is_string(), "{get}");
+    assert_eq!(settled["messages"], Value::Null, "{get}");
+    rig.end().await;
+}

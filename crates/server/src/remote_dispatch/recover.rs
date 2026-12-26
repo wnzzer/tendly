@@ -62,14 +62,30 @@ pub(super) fn may_have_run(row: &RemoteDispatch) -> bool {
         || row.view["asked"] == true
 }
 
-/// The run that counts for a ticket: its newest, unless it was restarted since.
+/// The run that counts for a ticket: the one it is bound to, or else one that may
+/// be going on, or else its newest, unless it was restarted since. One that is
+/// written down and not taken by the ticket yet stands in for no other.
 pub(super) fn current(
     store: &Store,
     ticket: &Ticket,
 ) -> std::result::Result<Option<RemoteDispatch>, DbError> {
-    Ok(store
-        .remote_dispatch_of_ticket(ticket.id)?
-        .filter(|row| !superseded(row, ticket)))
+    let mut rows = store.remote_dispatches_of_ticket(ticket.id)?;
+    rows.retain(|row| !superseded(row, ticket));
+    let at = rows
+        .iter()
+        .rposition(|row| ticket.session_id == Some(row.session_id))
+        .or_else(|| {
+            rows.iter().rposition(|row| {
+                matches!(
+                    row.state,
+                    RemoteDispatchState::Starting | RemoteDispatchState::Running
+                )
+            })
+        });
+    Ok(match at {
+        Some(at) => Some(rows.swap_remove(at)),
+        None => rows.pop(),
+    })
 }
 
 pub(super) async fn current_of(
@@ -266,6 +282,19 @@ pub(crate) async fn go_on(state: &AppState, ticket: &Ticket, how: GoOn) -> Resul
             "This ticket's worker runs on this machine: send it a message, or restart it.",
         ));
     }
+    // Once more when something became of the run while this looked at it.
+    for _ in 0..3 {
+        if let Some(answer) = try_go_on(state, ticket, &how).await? {
+            return Ok(answer);
+        }
+    }
+    Err(ApiError::conflict(
+        "How the run stands changes just now. Look at the ticket again.",
+    ))
+}
+
+/// `None` when the run does not stand any more as it was looked at.
+async fn try_go_on(state: &AppState, ticket: &Ticket, how: &GoOn) -> Result<Option<Value>> {
     let row = current_of(state, ticket)
         .await?
         .filter(|row| bound(row, ticket));
@@ -288,17 +317,17 @@ pub(crate) async fn go_on(state: &AppState, ticket: &Ticket, how: GoOn) -> Resul
         })
     };
     if going_on(&messages) {
-        return Ok(answer(
+        return Ok(Some(answer(
             messages
                 .iter()
                 .find(|message| message.resume && message.delivery.open())
                 .map(|message| message.message_id),
-        ));
+        )));
     }
     if let Some(why) = cannot_go_on(&row, &messages) {
         return Err(ApiError::conflict(why));
     }
-    let said = how.message.filter(|text| !text.trim().is_empty());
+    let said = how.message.clone().filter(|text| !text.trim().is_empty());
     let text = match (said, how.resend) {
         (Some(_), Some(_)) => return Err(ApiError::bad("Give message or resend, not both")),
         (Some(text), None) => text,
@@ -324,12 +353,16 @@ pub(crate) async fn go_on(state: &AppState, ticket: &Ticket, how: GoOn) -> Resul
         )));
     }
     let id = Uuid::new_v4();
+    let (status, known) = (row.status.clone(), messages.len());
     let queued = db(state, move |store| {
-        store.queue_dispatch_resume(run, id, &text)
+        store.queue_dispatch_resume(run, id, &text, status.as_deref(), known)
     })
     .await?;
+    if !queued {
+        return Ok(None);
+    }
     look_at(run);
-    Ok(answer(queued.then_some(id)))
+    Ok(Some(answer(Some(id))))
 }
 
 // ---- Holding a ticket up.
@@ -966,7 +999,7 @@ pub(super) async fn stop_earlier(
         let polled = {
             let state = state.clone();
             let poll: futures_util::future::BoxFuture<'static, _> =
-                Box::pin(async move { follow::poll(&state, run).await.map(|_| ()) });
+                Box::pin(async move { follow::poll(&state, run, None).await.map(|_| ()) });
             tokio::spawn(poll)
         };
         let _ = tokio::time::timeout(CALL, polled).await;

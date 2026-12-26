@@ -285,6 +285,45 @@ pub(crate) const NO_RESTART: &str = "This ticket's worker is on another machine.
 
 pub(crate) const STANDS_IN: &str = "This ticket's worker runs on another machine. This session only stands in for it here and cannot be started; open the worker on that machine.";
 
+/// What became of a message that an earlier worker of the ticket was sent on
+/// another machine, before it goes to `session`, wherever that works. It may have
+/// got there although nobody heard so: only one that certainly was not sent is
+/// handed on, and then not to the earlier one any more. `None` for those.
+pub(crate) async fn sent_before(
+    state: &AppState,
+    session: SessionId,
+    message: Uuid,
+) -> Result<Option<(&'static str, Option<String>)>> {
+    let found = db(state, move |store| {
+        let now = store.remote_dispatch_of_session(session)?;
+        let sent = store.release_dispatch_message(message, now.map(|row| row.run_id))?;
+        let Some(sent) = sent else {
+            return Ok(None);
+        };
+        Ok(store.remote_dispatch(sent.run_id)?.map(|row| (sent, row)))
+    })
+    .await?;
+    let Some((sent, row)) = found else {
+        return Ok(None);
+    };
+    let name = &row.machine_name;
+    Ok(Some(match sent.delivery {
+        DispatchDelivery::Delivered => ("delivered", None),
+        DispatchDelivery::Closed => ("closed", sent.error),
+        _ => {
+            let why = format!(
+                "It is not known whether the ticket's earlier worker on {name} got this message, so the one after it is not given it"
+            );
+            let what = format!(
+                "it is not known whether its earlier worker on {name} got the message \"{}\", so the worker after it is not given it. Send it again if that one is to have it.",
+                recover::excerpt(&sent.text)
+            );
+            tell_brain(state, &row, &what).await?;
+            ("uncertain", Some(why))
+        }
+    }))
+}
+
 /// How a message for a ticket's worker stands on its way there, taking it in
 /// first. `None` when the session is no stand-in.
 pub(crate) async fn hand_over(
@@ -753,18 +792,42 @@ pub(crate) async fn view(state: &AppState, ticket: &Ticket) -> Result<Option<Val
     })))
 }
 
+/// How many messages that may be lost the super agent's lists name.
+const LISTED: usize = 3;
+
 /// The same in short, for the super agent's lists. `None` for a ticket that
 /// was not sent out.
 pub(crate) async fn brief(state: &AppState, ticket: &Ticket) -> Result<Option<Value>> {
+    in_short(state, ticket, LISTED).await
+}
+
+/// With every message that may be lost, for the details of one ticket.
+pub(crate) async fn details(state: &AppState, ticket: &Ticket) -> Result<Option<Value>> {
+    in_short(state, ticket, usize::MAX).await
+}
+
+async fn in_short(state: &AppState, ticket: &Ticket, most: usize) -> Result<Option<Value>> {
     Ok(view(state, ticket).await?.map(|view| {
         let message = view["message"].as_str().unwrap_or_default();
-        json!({
+        let mut short = json!({
             "status": view["status"],
             "message": message.chars().take(300).collect::<String>(),
             "updated_at": view["updated_at"],
             "workspace": view["workspace"]["name"],
             "session_id": view["session_id"],
-        })
+        });
+        // What `continue` takes as `resend`, the newest last.
+        if let Some(lost) = view["messages"]["uncertain"]
+            .as_array()
+            .filter(|lost| !lost.is_empty())
+        {
+            let named: Vec<Value> = lost[lost.len().saturating_sub(most)..]
+                .iter()
+                .map(|lost| json!({ "message_id": lost["message_id"], "text": lost["text"] }))
+                .collect();
+            short["messages"] = json!({ "uncertain": named, "uncertain_count": lost.len() });
+        }
+        short
     }))
 }
 
@@ -887,21 +950,25 @@ async fn tick(state: &AppState) -> Result<Duration> {
                 }
             }
             let _asked = Asked(machine);
-            let mut away = None;
+            let mut away: Option<(Duration, String)> = None;
             for run in runs {
-                let delay = match away {
-                    Some(delay) => delay,
-                    None => match ask_after(&state, run).await {
-                        Some((Polled::Away, _)) => {
+                let delay = match &away {
+                    // Not asked for itself, and as much out of reach.
+                    Some((delay, why)) => {
+                        ask_after(&state, run, Some(why)).await;
+                        *delay
+                    }
+                    None => match ask_after(&state, run, None).await {
+                        Some((Polled::Away, _, why)) => {
                             let delay = {
                                 let mut all = AWAY.lock().expect("machines away");
                                 let times = all.entry(machine).or_default();
                                 *times += 1;
                                 growing(5, *times - 1, 300)
                             };
-                            *away.insert(delay)
+                            away.insert((delay, why.unwrap_or_default())).0
                         }
-                        Some((_, delay)) => {
+                        Some((_, delay, _)) => {
                             AWAY.lock().expect("machines away").remove(&machine);
                             delay
                         }
@@ -923,12 +990,19 @@ async fn tick(state: &AppState) -> Result<Duration> {
     Ok(wait)
 }
 
-/// Ask about one run and see to what follows. What it came to and how long
-/// to leave it alone, or `None` when something failed here.
-async fn ask_after(state: &AppState, run: Uuid) -> Option<(Polled, Duration)> {
+/// Ask about one run and see to what follows, or only to that when its machine
+/// is `away`. What it came to, how long to leave it alone and why it could not be
+/// asked, or `None` when something failed here.
+async fn ask_after(
+    state: &AppState,
+    run: Uuid,
+    away: Option<&str>,
+) -> Option<(Polled, Duration, Option<String>)> {
     // Before asking: what is wanted from here on may be missed by this time.
-    WANTED.lock().expect("wanted runs").remove(&run);
-    match follow::poll(state, run).await {
+    if away.is_none() {
+        WANTED.lock().expect("wanted runs").remove(&run);
+    }
+    match follow::poll(state, run, away).await {
         Ok((polled, row)) => {
             let quiet = {
                 let mut next = NEXT.lock().expect("next asks");
@@ -942,7 +1016,8 @@ async fn ask_after(state: &AppState, run: Uuid) -> Option<(Polled, Duration)> {
                 };
                 next.quiet
             };
-            Some((polled, row.map_or(IDLE, |row| pause(&row, quiet))))
+            let delay = row.as_ref().map_or(IDLE, |row| pause(row, quiet));
+            Some((polled, delay, row.and_then(|row| row.problem)))
         }
         Err(error) => {
             tracing::warn!(%run, "could not follow a run elsewhere: {}", error.message);
@@ -1049,6 +1124,6 @@ pub(crate) async fn ask_when_due(state: &AppState, machine: Uuid) -> u32 {
 pub(crate) async fn poll_all(state: &AppState) {
     let rows = state.store.open_remote_dispatches().unwrap();
     for row in rows {
-        follow::poll(state, row.run_id).await.unwrap();
+        follow::poll(state, row.run_id, None).await.unwrap();
     }
 }

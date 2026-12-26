@@ -588,7 +588,10 @@ async fn dispatch(
     let mut reason: Option<String> = None;
     let elsewhere = match to.id.filter(|_| !to.closed) {
         Some(_) if first && has_earlier(state, message).await? => None,
-        Some(id) => crate::remote_dispatch::hand_over(state, id, message.id, &message.text).await?,
+        Some(id) => match crate::remote_dispatch::sent_before(state, id, message.id).await? {
+            Some(known) => Some(known),
+            None => crate::remote_dispatch::hand_over(state, id, message.id, &message.text).await?,
+        },
         None => None,
     };
     let delivery = if to.closed {

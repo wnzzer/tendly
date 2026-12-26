@@ -2082,6 +2082,10 @@ async fn brain_get(
                 DetailField::Details => {
                     if let Some(ticket) = selected {
                         view["ticket"] = ticket_view(state, ticket, &keys, &targets);
+                        if let Some(remote) = crate::remote_dispatch::details(state, ticket).await?
+                        {
+                            view["ticket"]["remote"] = remote;
+                        }
                     } else {
                         view["requirement"] = json!(requirement);
                     }
@@ -4093,12 +4097,19 @@ async fn restart(
         ));
     }
     // A ticket in review with no worker holds no slot. Like a repair it takes
-    // any free one, held until the ticket itself counts, or it queues.
-    let reservation = if rework && !queue {
+    // any free one, held until the ticket itself counts, or it queues. Nor does
+    // one that worked on another machine: it moves here as any other does.
+    let reservation = if (rework || returns) && !queue {
         let _admission = state.slots.admission().await;
-        let pool = crate::endpoint_routing::Pool::load(state).await?;
+        let mut pool = crate::endpoint_routing::Pool::load(state).await?;
+        // Its worker there stops: it does not count twice for its requirement.
+        pool.elsewhere.retain(|holder| holder.id != ticket.id);
         let limits = crate::scheduler::settings(state);
-        let start = crate::endpoint_routing::Start::Review;
+        let start = if rework {
+            crate::endpoint_routing::Start::Review
+        } else {
+            crate::endpoint_routing::Start::New
+        };
         if pool.room(&limits, ticket.requirement_id, start).is_ok()
             && pool.capacity(&profile, &limits, None, start).is_ok()
         {

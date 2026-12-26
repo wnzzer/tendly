@@ -388,7 +388,7 @@ fn going_on_comes_with_an_upgrade_from_53_and_opens_again() {
     let store = Store::open_connection(connection).unwrap();
     assert!(
         store
-            .queue_dispatch_resume(row.run_id, Uuid::new_v4(), "Go on")
+            .queue_dispatch_resume(row.run_id, Uuid::new_v4(), "Go on", None, 1)
             .unwrap()
     );
     assert!(store.dispatch_messages(row.run_id).unwrap()[1].resume);
@@ -401,8 +401,13 @@ fn a_run_is_gone_on_with_once_until_the_message_was_taken() {
     let run = row.run_id;
     let (older, first, second) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     store.queue_dispatch_message(run, older, "Earlier").unwrap();
-    assert!(store.queue_dispatch_resume(run, first, "Go on").unwrap());
-    assert!(!store.queue_dispatch_resume(run, second, "Again").unwrap());
+    let go = |id: Uuid, text: &str, known: usize| {
+        store
+            .queue_dispatch_resume(run, id, text, None, known)
+            .unwrap()
+    };
+    assert!(go(first, "Go on", 1));
+    assert!(!go(second, "Again", 2));
     let resumes = |store: &Store| {
         let messages = store.dispatch_messages(run).unwrap();
         messages
@@ -429,7 +434,7 @@ fn a_run_is_gone_on_with_once_until_the_message_was_taken() {
     store
         .move_dispatch_message(run, first, taken, None, false)
         .unwrap();
-    assert!(store.queue_dispatch_resume(run, second, "Again").unwrap());
+    assert!(go(second, "Again", 2));
     assert_eq!(resumes(&store), [false, false, true]);
 }
 
@@ -469,4 +474,93 @@ fn every_run_of_a_ticket_is_listed_oldest_first() {
     let runs = store.remote_dispatches_of_ticket(first.ticket_id).unwrap();
     let runs: Vec<_> = runs.iter().map(|row| row.run_id).collect();
     assert_eq!(runs, [first.run_id, second.run_id]);
+}
+
+#[test]
+fn a_run_is_gone_on_with_only_as_it_was_looked_at() {
+    let store = Store::open(":memory:").unwrap();
+    let (mut row, _) = fixture(&store);
+    let run = row.run_id;
+    row.status = Some("interrupted".into());
+    store.save_remote_dispatch(&row).unwrap();
+    let go = |status: Option<&str>, known: usize| {
+        store
+            .queue_dispatch_resume(run, Uuid::new_v4(), "Go on", status, known)
+            .unwrap()
+    };
+    assert!(!go(Some("running"), 0));
+    assert!(!go(None, 0));
+    // Someone else's decision came and went since.
+    assert!(!go(Some("interrupted"), 1));
+    assert!(store.dispatch_messages(run).unwrap().is_empty());
+    assert!(go(Some("interrupted"), 0));
+}
+
+#[test]
+fn what_the_other_machine_cannot_tell_of_uses_up_only_earlier_decisions() {
+    let store = Store::open(":memory:").unwrap();
+    let (row, _) = fixture(&store);
+    let run = row.run_id;
+    let (lost, later) = (Uuid::new_v4(), Uuid::new_v4());
+    assert!(
+        store
+            .queue_dispatch_resume(run, lost, "Go on", None, 0)
+            .unwrap()
+    );
+    assert!(store.sending_dispatch_message(run, lost).unwrap());
+    let unknown = |id| {
+        let why = "Nobody knows";
+        store.dispatch_message_uncertain(run, id, why).unwrap()
+    };
+    assert!(unknown(lost));
+    assert!(!unknown(lost), "it is no news twice");
+    assert!(!unknown(Uuid::new_v4()));
+    let message = store.dispatch_message(run, lost).unwrap().unwrap();
+    assert_eq!(message.delivery, DispatchDelivery::Uncertain);
+    assert_eq!(message.text, "Go on");
+    assert_eq!(message.error.as_deref(), Some("Nobody knows"));
+    assert!(!message.resume);
+
+    // Decided after that one was sent, before the machine told of it.
+    let sent = Uuid::new_v4();
+    store.queue_dispatch_message(run, sent, "And test").unwrap();
+    assert!(store.sending_dispatch_message(run, sent).unwrap());
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert!(
+        store
+            .queue_dispatch_resume(run, later, "Go on again", None, 2)
+            .unwrap()
+    );
+    assert!(unknown(sent));
+    assert!(store.dispatch_message(run, later).unwrap().unwrap().resume);
+}
+
+#[test]
+fn a_message_goes_to_another_worker_only_when_it_was_not_sent() {
+    let store = Store::open(":memory:").unwrap();
+    let (first, session) = fixture(&store);
+    let second = sent_out(first.ticket_id, session, first.workspace_id);
+    store.save_remote_dispatch(&second).unwrap();
+    let (old, new) = (first.run_id, second.run_id);
+    let (sent, kept) = (Uuid::new_v4(), Uuid::new_v4());
+    store.queue_dispatch_message(old, sent, "Sent").unwrap();
+    store.queue_dispatch_message(old, kept, "Kept").unwrap();
+    assert!(store.sending_dispatch_message(old, sent).unwrap());
+    // For the run it is with, nothing changes.
+    for id in [sent, kept] {
+        let found = store.release_dispatch_message(id, Some(old)).unwrap();
+        assert!(found.is_none());
+        let message = store.dispatch_message(old, id).unwrap().unwrap();
+        assert!(message.delivery.open());
+    }
+    for next in [Some(new), None] {
+        let found = store.release_dispatch_message(sent, next).unwrap().unwrap();
+        assert_eq!((found.run_id, &*found.text), (old, "Sent"));
+        let found = store.release_dispatch_message(kept, next).unwrap();
+        assert!(found.is_none());
+    }
+    // The earlier one is not sent it from here on.
+    assert!(!store.sending_dispatch_message(old, kept).unwrap());
+    let message = store.dispatch_message(old, kept).unwrap().unwrap();
+    assert_eq!(message.delivery, DispatchDelivery::Closed);
 }

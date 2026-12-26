@@ -427,6 +427,12 @@ async fn send(
         // Never started under this id, so it can be.
         Some((row, session)) if row.state == RemoteDispatchState::Placing => (row, session),
         earlier => {
+            // The machine may have taken long to answer, and the ticket gone
+            // elsewhere meanwhile: then there is no such run.
+            let change = CHANGES.lock().await;
+            if ticket_of(state, ticket.id).await?.as_ref() != Some(ticket) {
+                return Ok(Placed::Changed);
+            }
             let session = match earlier {
                 Some((_, session)) => session,
                 None => stand_in(state, requirement, ticket, &name).await?,
@@ -464,6 +470,7 @@ async fn send(
             // Before its worktree is made: whatever happens, the next try
             // finds both.
             save(state, &row).await?;
+            drop(change);
             (row, session)
         }
     };

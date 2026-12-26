@@ -24,8 +24,13 @@ const REPORTS_PAGE: usize = 50;
 /// How often a message its worker does not take is sent.
 const TRIES: i64 = 5;
 
-/// Ask about one run, and do what follows.
-pub(super) async fn poll(state: &AppState, run: Uuid) -> Result<(Polled, Option<RemoteDispatch>)> {
+/// Ask about one run, and do what follows. With `away`, its machine did not
+/// answer just now for that reason: it is not asked, and the rest is done.
+pub(super) async fn poll(
+    state: &AppState,
+    run: Uuid,
+    away: Option<&str>,
+) -> Result<(Polled, Option<RemoteDispatch>)> {
     let _turn = turn(run).await;
     let Some(mut row) = db(state, move |store| store.remote_dispatch(run)).await? else {
         return Ok((Polled::Over, None));
@@ -34,18 +39,33 @@ pub(super) async fn poll(state: &AppState, run: Uuid) -> Result<(Polled, Option<
         return Ok((Polled::Over, Some(row)));
     }
     let ticket_id = row.ticket_id;
-    let (ticket, newest) = db(state, move |store| {
-        Ok((
-            store.ticket(ticket_id)?,
-            store.remote_dispatch_of_ticket(ticket_id)?,
-        ))
+    let (ticket, counts) = db(state, move |store| {
+        let ticket = store.ticket(ticket_id)?;
+        let counts = match &ticket {
+            Some(ticket) => recover::current(store, ticket)?,
+            None => None,
+        };
+        Ok((ticket, counts))
     })
     .await?;
-    let replaced = newest.is_some_and(|newest| newest.run_id != run);
+    let replaced = counts.is_some_and(|counts| counts.run_id != run);
     if row.state != RemoteDispatchState::Closing && (replaced || over(&row, ticket.as_ref())) {
         row.state = RemoteDispatchState::Closing;
         row.fetch_error = None;
         save(state, &row).await?;
+    }
+    if let Some(why) = away
+        && row.state != RemoteDispatchState::Placing
+    {
+        let why = why.to_owned();
+        let polled = missed(state, &mut row, Trouble::Away { why, sent: false }).await?;
+        if row.state == RemoteDispatchState::Running {
+            catch_up(state, &row).await?;
+        }
+        if row.state != RemoteDispatchState::Closing {
+            recover::tell(state, &mut row, false).await?;
+        }
+        return Ok((polled, Some(row)));
     }
     // On the heap, all that is long below: together it is more than a stack holds.
     let polled = match row.state {
@@ -157,6 +177,7 @@ async fn follow(state: &AppState, row: &mut RemoteDispatch) -> Result<Polled> {
     save(state, row).await?;
     take_notes(state, row, &notes).await?;
     take_phase(state, row).await?;
+    changed |= take_uncertain(state, row).await?;
     if let Err(trouble) = Box::pin(hand_messages(state, row, &mut changed)).await? {
         return missed(state, row, trouble).await;
     }
@@ -222,12 +243,50 @@ async fn take_phase(state: &AppState, row: &RemoteDispatch) -> Result<()> {
 
 // ---- Messages.
 
+/// Why a message is not sent again that its worker may have got.
+fn not_known(name: &str) -> String {
+    format!(
+        "It is not known whether the worker on {name} got this message, so it is not sent again. Look at what it did, then send another."
+    )
+}
+
+/// Write down which messages the other machine says it cannot tell of, before
+/// anything is sent: none of them goes out again. Whether there are new ones.
+async fn take_uncertain(state: &AppState, row: &RemoteDispatch) -> Result<bool> {
+    let listed: HashSet<Uuid> = row.view["uncertain_messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["message_id"].as_str()?.parse().ok())
+        .collect();
+    // It does not say which: any that was sent may be the one.
+    let any = listed.is_empty() && row.status.as_deref() == Some("delivery_uncertain");
+    if listed.is_empty() && !any {
+        return Ok(false);
+    }
+    let (run, why) = (row.run_id, not_known(&row.machine_name));
+    let news = db(state, move |store| {
+        let mut news = false;
+        for message in store.dispatch_messages(run)? {
+            if listed.contains(&message.message_id) || (any && message.sent > 0) {
+                news |= store.dispatch_message_uncertain(run, message.message_id, &why)?;
+            }
+        }
+        Ok(news)
+    })
+    .await?;
+    if news {
+        Box::pin(crate::conversations::drain_agent_queue(state)).await;
+    }
+    Ok(news)
+}
+
 /// Send what waits for the worker, in order, each under its own id until the
 /// other machine says that it was delivered. One that may have arrived without
 /// anyone knowing is never sent again.
 async fn hand_messages(
     state: &AppState,
-    row: &RemoteDispatch,
+    row: &mut RemoteDispatch,
     changed: &mut bool,
 ) -> Result<std::result::Result<(), Trouble>> {
     let run = row.run_id;
@@ -240,8 +299,17 @@ async fn hand_messages(
     let mut trouble = None;
     for message in messages.into_iter().filter(|each| each.delivery.open()) {
         let id = message.message_id;
-        if !db(state, move |store| store.sending_dispatch_message(run, id)).await? {
-            continue;
+        {
+            // The ticket may have ended while the machine was asked. Whoever ends
+            // it after this has the run cancelled after this message.
+            let _change = CHANGES.lock().await;
+            if over(row, ticket_of(state, row.ticket_id).await?.as_ref()) {
+                look_at(run);
+                break;
+            }
+            if !db(state, move |store| store.sending_dispatch_message(run, id)).await? {
+                continue;
+            }
         }
         let mut body = json!({ "message_id": id, "text": message.text });
         if resume {
@@ -252,12 +320,25 @@ async fn hand_messages(
         let mut unsent = false;
         // What became of it is in `delivery`, whatever else was answered.
         let (delivery, error, failed) = match answer {
-            Ok(answer) if answer["delivery"] == "delivered" => {
-                (DispatchDelivery::Delivered, None, false)
+            Ok(answer) => {
+                if resume {
+                    // Before the decision is used up in the store: nobody finds
+                    // the run interrupted without it and decides once more.
+                    let status = answer["status"].as_str();
+                    went_on(state, row, status.unwrap_or("running")).await?;
+                }
+                let delivery = if answer["delivery"] == "delivered" {
+                    DispatchDelivery::Delivered
+                } else {
+                    DispatchDelivery::Taken
+                };
+                (delivery, None, false)
             }
-            Ok(_) => (DispatchDelivery::Taken, None, false),
             Err(Trouble::Refused(refused)) if !refused.no_run() => {
                 unsent = refused.code == "interrupted";
+                if resume && refused.code == "delivery_uncertain" {
+                    went_on(state, row, "delivery_uncertain").await?;
+                }
                 became(row, &message, &refused)
             }
             Err(why) => {
@@ -304,6 +385,21 @@ async fn hand_messages(
     Ok(trouble.map_or(Ok(()), Err))
 }
 
+/// The other machine took a message that goes on with a run, or may have. How the
+/// run stands is what it says to that, not what it said before; that it was
+/// interrupted once more is for the next time it is asked, which also says why.
+async fn went_on(state: &AppState, row: &mut RemoteDispatch, status: &str) -> Result<()> {
+    let status = if status == "interrupted" {
+        "running"
+    } else {
+        status
+    };
+    row.view["status"] = json!(status);
+    row.view["reason"] = Value::Null;
+    row.status = Some(status.to_owned());
+    save(state, row).await
+}
+
 /// What a refused message is from then on, why, and whether that was a try its
 /// worker did not take.
 fn became(
@@ -320,13 +416,7 @@ fn became(
         )
     };
     match refused.code.as_str() {
-        "delivery_uncertain" => (
-            DispatchDelivery::Uncertain,
-            Some(format!(
-                "It is not known whether the worker on {name} got this message, so it is not sent again. Look at what it did, then send another."
-            )),
-            false,
-        ),
+        "delivery_uncertain" => (DispatchDelivery::Uncertain, Some(not_known(name)), false),
         "delivery_failed" if message.failures + 1 >= TRIES => (
             DispatchDelivery::Closed,
             Some(format!(
@@ -560,12 +650,24 @@ async fn take_reports(
                 continue;
             }
             if kind != ReportState::Ready {
+                // The ticket as it is when this goes into the ledger, not as it
+                // was when the machine was asked.
+                let change = CHANGES.lock().await;
                 let ticket = ticket_of(state, row.ticket_id).await?;
-                if ticket.is_some_and(|ticket| recover::superseded(row, &ticket)) {
-                    told(state, row, report, EARLIER_RUN).await?;
-                    continue;
-                }
+                let ended = ticket.as_ref().is_none_or(|ticket| {
+                    ticket.stage == TicketStage::Cancelled || recover::superseded(row, ticket)
+                });
+                let (report, kind) = if ended {
+                    let why = late(row, ticket.as_ref());
+                    (report.told_only(why), ReportState::Progress)
+                } else {
+                    (report, kind)
+                };
                 report.store(state, row, None).await?;
+                drop(change);
+                if ended {
+                    save(state, row).await?;
+                }
                 apply(state, row, id, kind).await?;
                 continue;
             }

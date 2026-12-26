@@ -519,15 +519,9 @@ impl Rig {
         git(&self.here.path.join("repo"), &["rev-parse", &name])
     }
 
-    /// What the worker reported, without what Tendly noted itself.
     fn reports(&self, key: &str) -> Vec<tendly_domain::AgentReport> {
         let session = self.row(key).session_id;
-        let mut reports = self.here.state.store.reports(session, 100).unwrap();
-        reports.retain(|report| {
-            let detail = report.detail.as_deref().unwrap_or_default();
-            !detail.starts_with(tendly_persistence::STALL_DETAIL_PREFIX)
-        });
-        reports
+        self.here.state.store.reports(session, 100).unwrap()
     }
 
     /// The runs the other machine was ever asked for.
