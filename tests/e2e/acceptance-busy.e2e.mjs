@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { test } from 'node:test';
 import { openBrowser, setLayout, startGateway, until } from './harness.mjs';
+import { instrument, small } from './interaction.mjs';
 
 const TICK = '**/api/orchestrator/requirements/*/acceptance/*';
 const TICKET_TICK = '**/api/orchestrator/tickets/*/acceptance/*';
@@ -238,4 +239,148 @@ test('a slow answer holds only what it is about, and is not waited for in silenc
     run('desktop', wide, { viewport: { width: 1440, height: 900 } }),
     run('390', narrow, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 }),
   ]);
+});
+
+// A check failed: "accept anyway" in a list opens the ticket, where what failed
+// is to be read, and only the answer to its question there delivers it.
+test('no list or menu accepts a ticket whose check failed: its details ask first', async t => {
+  const gateway = await startGateway();
+  t.after(() => gateway.stop());
+  const browser = await openBrowser(gateway);
+  t.after(() => browser.close());
+  if (SHOTS) await mkdir(SHOTS, { recursive: true });
+  const { api } = browser;
+  const claude = await api('/endpoint-profiles', { name: 'Claude fixture', provider: 'claude_code', environment: { FIXTURE_ENDPOINT: { kind: 'literal', value: '1' } } });
+  await api('/workspaces', { name: 'E2E', root_path: gateway.workspace });
+  const brain = await api('/orchestrator/brains', { provider: 'claude_code', endpoint_profile_id: claude.id });
+  const say = (session, content, target = { kind: 'session', id: session }) =>
+    api(`/sessions/${session}/conversation/message`, { id: randomUUID(), content, target_ref: target });
+  const call = (name, args) => `tendly-call ${JSON.stringify({ name, arguments: args })}`;
+  const KEYS = ['ROW', 'TOP', 'PHONE', 'R2', 'R3'];
+  await say(brain.id, call('tendly_ticket', { action: 'plan', title: 'Totals', tickets: KEYS.map(key => ({
+    key, title: `Total ${key}`, task: 'Correct the total', provider: 'claude_code', endpoint_id: claude.id,
+    deliverable: 'code', review: false, workspace: 'E2E', acceptance: [{ label: 'total.txt exists', kind: 'file', path: 'total.txt' }],
+  })) }));
+  const first = async () => (await api(`/orchestrator/requirements?brain_session_id=${brain.id}`)).requirements?.[0];
+  await until(first, 20000, 'the plan');
+  const { id } = (await first()).requirement;
+  await api(`/orchestrator/requirements/${id}/approve`, null);
+  const read = async key => (await api(`/orchestrator/requirements/${id}`)).tickets.find(ticket => ticket.key === key);
+  const told = new Set();
+  await until(async () => {
+    const { tickets } = await api(`/orchestrator/requirements/${id}`);
+    for (const ticket of tickets)
+      if (!told.has(ticket.id) && ticket.stage === 'running' && ticket.session_id && ticket.activity === 'idle') {
+        told.add(ticket.id);
+        await say(ticket.session_id, call('tendly_report', { state: 'ready', summary: `${ticket.key} is done` }), { kind: 'ticket', id: ticket.id });
+      }
+    return tickets.every(ticket => ticket.stage === 'review' && ticket.acceptance[0].status === 'failed' && ticket.activity === 'idle');
+  }, 90000, 'every check to fail');
+  for (const risk of ['R2', 'R3'])
+    await browser.context.request.put(`${gateway.base}/api/orchestrator/tickets/${(await read(risk)).id}/risk`, { headers: { 'X-Tendly-Client': 'web' }, data: { risk, reason: 'For the test' } });
+  await setLayout(api, { type: 'pane', id: 'orchestrator', kind: 'orchestrator', title: 'Super agent', metadata: { brain_session_id: brain.id } });
+
+  const open = async options => {
+    const context = await browser.browser.newContext({ locale: 'zh-CN', ...options });
+    t.after(() => context.close());
+    await context.request.post(gateway.base + '/api/auth', { headers: { 'X-Tendly-Client': 'web' }, data: { token: gateway.token } });
+    await context.route(/\/api\/endpoint-profiles\/[^/]+\/(models|ticket-options)/, route => route.fulfill({ json: { models: [] } }));
+    const page = await context.newPage(), sent = [];
+    await instrument(page);
+    page.on('request', request => { if (request.url().endsWith('/accept')) sent.push(request.postDataJSON()); });
+    await page.goto(gateway.base);
+    const details = page.locator('dialog.ticket-details[open]'), asked = details.locator('.td-ask');
+    const shot = async name => {
+      if (!SHOTS) return;
+      for (const colorScheme of ['light', 'dark']) {
+        await page.emulateMedia({ colorScheme });
+        await page.waitForTimeout(300);
+        await page.screenshot({ path: `${SHOTS}/force-${name}-${colorScheme}.png` });
+      }
+    };
+    return {
+      page, sent, details, asked, shot,
+      yes: asked.getByRole('button', { name: '仍然验收', exact: true }), no: asked.getByRole('button', { name: '返回' }),
+      /** What a row's menu offers. */
+      async menu(row) {
+        await row.hover();
+        await row.locator('.tr-more-btn').click();
+        const menu = page.locator('.context-menu');
+        await menu.waitFor();
+        return menu;
+      },
+      /** "Accept anyway" in a list: the details open on the question, and nothing has been sent. */
+      async force(row, key) {
+        await (await this.menu(row)).getByText('仍然验收', { exact: true }).click();
+        await asked.waitFor({ timeout: 5000 }).catch(() => assert.fail(`no question in the details of ${key}; sent ${JSON.stringify(sent)}`));
+        assert.match(await details.innerText(), new RegExp(`${key}[^]*total\\.txt exists[^]*失败`));
+        assert.match(await asked.innerText(), /total\.txt exists/);
+        assert.ok(await asked.evaluate(box => { const { top, bottom } = box.getBoundingClientRect(); return top >= 0 && bottom <= innerHeight && box.contains(document.activeElement); }), 'the question is in view and has the focus');
+        await page.waitForTimeout(300);
+        assert.deepEqual(sent, []);
+        assert.equal((await read(key)).stage, 'review');
+      },
+    };
+  };
+  const delivered = key => until(async () => (await read(key)).stage === 'delivered', 10000, `${key} to be delivered`);
+  const inPanel = async (view, key) => view.page.locator(`.orch-drawer .tr-line[data-ticket="${(await read(key)).id}"]`);
+
+  const desk = await open({ viewport: { width: 1600, height: 1000 } });
+  const row = await inPanel(desk, 'ROW');
+  await row.waitFor();
+  // Back leaves everything as it was, and so does closing the page.
+  await desk.force(row, 'ROW');
+  await desk.shot('desktop');
+  await desk.no.click();
+  await desk.asked.waitFor({ state: 'detached' });
+  assert.ok(await desk.details.evaluate(dialog => dialog.contains(document.activeElement)), 'the focus stays in the details');
+  // The details' own menu asks as well.
+  await desk.details.getByRole('button', { name: '更多操作' }).click();
+  await desk.details.getByRole('menuitem', { name: '仍然验收' }).click();
+  await desk.asked.waitFor();
+  assert.deepEqual(desk.sent, []);
+  await desk.page.keyboard.press('Escape');
+  await desk.details.waitFor({ state: 'detached' });
+  await row.locator('.tr').click();
+  await desk.details.waitFor();
+  assert.equal(await desk.asked.count(), 0, 'opened by itself, the page asks nothing');
+  await desk.page.keyboard.press('Escape');
+  await desk.force(row, 'ROW');
+  await desk.yes.click();
+  await delivered('ROW');
+  assert.deepEqual(desk.sent.map(({ force }) => force), [true]);
+  await desk.page.keyboard.press('Escape');
+
+  // R2 still takes a reason, and R3 is not offered it at all.
+  desk.sent.length = 0;
+  await desk.force(await inPanel(desk, 'R2'), 'R2');
+  await desk.yes.click();
+  const reason = desk.page.locator('dialog[open]').filter({ has: desk.page.locator('textarea') }).last();
+  await reason.locator('textarea').fill('The file is made later');
+  assert.deepEqual(desk.sent, []);
+  await reason.getByRole('button', { name: '仍然验收' }).click();
+  await delivered('R2');
+  assert.deepEqual(desk.sent.map(({ force, reason }) => ({ force, reason })), [{ force: true, reason: 'The file is made later' }]);
+  await desk.page.keyboard.press('Escape');
+  await desk.details.waitFor({ state: 'detached' });
+  assert.equal(await (await desk.menu(await inPanel(desk, 'R3'))).getByText('仍然验收').count(), 0);
+  await desk.page.keyboard.press('Escape');
+
+  // The list above the conversation, with the panel shut; then a phone's.
+  desk.sent.length = 0;
+  await desk.page.locator('.dh-close').click();
+  if (!await desk.page.locator('.orch-att').count()) await desk.page.locator('.att-toggle').click();
+  await desk.force(desk.page.locator('.orch-att .att-row').filter({ hasText: 'Total TOP' }), 'TOP');
+  await desk.yes.click();
+  await delivered('TOP');
+  assert.equal(desk.sent.length, 1);
+
+  const phone = await open({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  await phone.page.locator('button', { hasText: /^工单/ }).first().click();
+  await phone.force(await inPanel(phone, 'PHONE'), 'PHONE');
+  await phone.shot('phone');
+  assert.deepEqual((await small(phone.page, { within: '.td-ask' })).wrong, []);
+  await phone.yes.click();
+  await delivered('PHONE');
+  assert.equal(phone.sent.length, 1);
 });

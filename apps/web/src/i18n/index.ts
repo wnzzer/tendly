@@ -3816,6 +3816,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Waiting for confirmation": "待确认",
   Recheck: "重新检查",
   "Accept anyway": "仍然验收",
+  "Deliver it with this unmet?": "这些条件还没满足，仍然交付？",
   "Accepted · waiting for review": "已认可·等复审",
   "Deliver after review passes": "复审通过后自动交付",
   "Reviewing · Round {round} · {minutes} min": "复审中 · 第 {round} 轮 · 已 {minutes} 分钟",

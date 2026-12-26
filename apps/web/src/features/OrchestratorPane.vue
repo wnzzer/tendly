@@ -832,6 +832,31 @@ async function handleAccept(ticket: Ticket, force = false) {
     acceptBlocked.value = null;
   }
 }
+/**
+ * "Accept anyway" is never one press in a list or a menu: the ticket's page
+ * opens with its conditions, and asks below them. The press there is what
+ * accepts, or takes the reason a tier wants first.
+ */
+const forceAsked = ref("");
+const forceQuestion = ref<HTMLElement>();
+function askForce(ticket: Ticket) {
+  if (!forceOffered(ticket)) return;
+  showTicket(ticket.id);
+  forceAsked.value = ticket.id;
+}
+const forceShown = computed(
+  () => !!ticketDetail.value && forceAsked.value === ticketDetail.value.id && forceOffered(ticketDetail.value),
+);
+watch(forceQuestion, box => box?.querySelector<HTMLElement>("[data-cancel]")?.focus());
+// Answered, or not to be asked any more: it does not come back by itself.
+watch([ticketDetailId, forceShown], ([id, shown], [before, was]) => {
+  if (id !== before ? id !== forceAsked.value : was && !shown) forceAsked.value = "";
+});
+function dropForce() {
+  const page = forceQuestion.value?.closest("dialog");
+  forceAsked.value = "";
+  page?.querySelector<HTMLElement>(".td-menu > button")?.focus();
+}
 /** What a ticket that cannot be delivered yet still lacks, for the one line under it. */
 const unmetHint = (ticket: Ticket) => acceptanceHint(ticket.acceptance, t);
 const unmetText = (ticket: Ticket) => {
@@ -995,8 +1020,9 @@ function perform(ticket: Ticket, id: RowActionId, place: Place) {
     case "conditions":
       showTicket(ticket.id);
       break;
+    // Nor does it accept anyway: what failed is read there, and the question about it answered.
     case "force":
-      void handleAccept(ticket, true);
+      askForce(ticket);
       break;
     case "recheck":
       recheck(ticket);
@@ -2822,6 +2848,19 @@ async function setUp() {
             ticketDetailId = '';
           "
         />
+        <div v-if="forceShown" ref="forceQuestion" class="td-ask" role="group" :aria-label="t('Accept anyway')">
+          <p>{{ t("Deliver it with this unmet?") }} {{ unmetText(ticketDetail) }}</p>
+          <div class="td-ask-answers">
+            <button type="button" class="small-button" data-cancel @click="dropForce">{{ t("Back") }}</button>
+            <TicketAcceptanceButton
+              :ticket="ticketDetail"
+              :disabled="locked(ticketDetail.id)"
+              :pending="turning(ticketDetail.id, 'accept') ? pendingLabel(ticketDetail.id) : undefined"
+              force
+              @accept="handleAccept(ticketDetail, true)"
+            />
+          </div>
+        </div>
       </template>
       <template #actions>
         <template v-if="fixable(ticketDetail)">
@@ -2870,7 +2909,7 @@ async function setUp() {
           :disabled="locked(ticketDetail.id)"
           force
           role="menuitem"
-          @accept="handleAccept(ticketDetail, true)"
+          @accept="askForce(ticketDetail)"
         />
         <button
           v-if="ticketAcceptanceActions(ticketDetail) && hasAutoChecks(ticketDetail.acceptance)"
@@ -4187,6 +4226,29 @@ async function setUp() {
   justify-content: flex-end;
   gap: var(--space-2);
   margin-top: var(--space-4);
+}
+.td-ask {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--warn-line);
+  border-radius: var(--radius-sm);
+}
+.td-ask > p {
+  flex: 1 1 260px;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.td-ask-answers {
+  display: flex;
+  gap: var(--space-2);
+}
+.td-ask .small-button {
+  border: 1px solid var(--line-strong);
 }
 .orch-confirm-actions .danger {
   color: var(--danger-ink);

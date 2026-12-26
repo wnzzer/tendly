@@ -938,7 +938,7 @@ test("a list never accepts a ticket itself: accepting there opens its details", 
   const source = readFileSync(new URL("./OrchestratorPane.vue", import.meta.url), "utf8");
   const perform = source.slice(source.indexOf("function perform("), source.indexOf("function performRequirement("));
   assert.match(perform, /case "accept":\s+case "conditions":\s+showTicket\(ticket\.id\);\s+break;/);
-  assert.doesNotMatch(perform, /handleAccept\(ticket\);/);
+  assert.doesNotMatch(perform, /handleAccept\(/);
 });
 
 test("what a ticket still lacks says whose turn it is, and only a failure is a failure", () => {
