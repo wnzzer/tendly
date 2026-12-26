@@ -132,6 +132,7 @@ import {
   reviewEndable,
   settleable,
   settleNotes,
+  settleQuestion,
   stallDetail,
   settleTicket,
   endReviews,
@@ -748,10 +749,11 @@ async function submitRiskAction(reason: string, tier?: RiskTier) {
   if (view && riskAction.value === action) riskAction.value = undefined;
 }
 /**
- * Settle a finished ticket: R0/R1 at once; R2/R3 ask for a reason first, in
- * the same dialog as an override. A delivered ticket has its review ended.
+ * Settle a finished ticket: R0/R1 once `confirmed` on its page; R2/R3 ask for a
+ * reason first, in the same dialog as an override. A delivered ticket has its
+ * review ended.
  */
-function handleSettle(ticket: Ticket) {
+async function handleSettle(ticket: Ticket, confirmed = false) {
   if (locked(ticket.id)) return;
   if (reviewEndable(ticket)) {
     void endTicketReviews([ticket]);
@@ -762,7 +764,12 @@ function handleSettle(ticket: Ticket) {
     openRiskAction({ kind: "settle", ticket });
     return;
   }
-  void actOn(settling(ticket), () => settleTicket(ticket.id));
+  if (!confirmed) {
+    askOnPage(ticket, "settle");
+    return;
+  }
+  await actOn(settling(ticket), () => settleTicket(ticket.id));
+  void nextTick(keepFocusOnPage);
 }
 /** End the reviews going on after delivery; what was left out shows in the drawer's line. */
 async function endTicketReviews(tickets: readonly Ticket[]) {
@@ -819,6 +826,7 @@ async function handleAccept(ticket: Ticket, force = false) {
   const shown = sameBrain();
   const switches = brainSwitches;
   const view = await actOn(accepting(ticket), () => acceptTicket(ticket, force));
+  if (force) void nextTick(keepFocusOnPage);
   if (!shown()) return;
   const updated = view?.tickets.find(item => item.id === ticket.id);
   if (!updated) return;
@@ -833,29 +841,45 @@ async function handleAccept(ticket: Ticket, force = false) {
   }
 }
 /**
- * "Accept anyway" is never one press in a list or a menu: the ticket's page
- * opens with its conditions, and asks below them. The press there is what
- * accepts, or takes the reason a tier wants first.
+ * "Accept anyway" and "Settle as done" are never one press in a list or a menu:
+ * the ticket's page opens with its conditions, and asks below them. The press
+ * there is what does it, or takes the reason a tier wants first. One question
+ * at a time: asking the other takes its place.
  */
-const forceAsked = ref("");
-const forceQuestion = ref<HTMLElement>();
-function askForce(ticket: Ticket) {
-  if (!forceOffered(ticket)) return;
+type Question = "force" | "settle";
+const asked = ref<{ id: string; kind: Question }>();
+const askedBox = ref<HTMLElement>();
+const askable = (ticket: Ticket, kind: Question) =>
+  kind === "force" ? forceOffered(ticket) : settleable(ticket) && !ticket.settle?.confirm;
+function askOnPage(ticket: Ticket, kind: Question) {
+  if (!askable(ticket, kind)) return;
   showTicket(ticket.id);
-  forceAsked.value = ticket.id;
+  asked.value = { id: ticket.id, kind };
+  // Asked again while it is open: the menu that had the focus has closed.
+  void nextTick(focusQuestion);
 }
-const forceShown = computed(
-  () => !!ticketDetail.value && forceAsked.value === ticketDetail.value.id && forceOffered(ticketDetail.value),
-);
-watch(forceQuestion, box => box?.querySelector<HTMLElement>("[data-cancel]")?.focus());
-// Answered, or not to be asked any more: it does not come back by itself.
-watch([ticketDetailId, forceShown], ([id, shown], [before, was]) => {
-  if (id !== before ? id !== forceAsked.value : was && !shown) forceAsked.value = "";
+/** The question the open page asks. */
+const question = computed(() => {
+  const ticket = ticketDetail.value;
+  const { id, kind } = asked.value ?? {};
+  return ticket && kind && ticket.id === id && askable(ticket, kind) ? kind : undefined;
 });
-function dropForce() {
-  const page = forceQuestion.value?.closest("dialog");
-  forceAsked.value = "";
-  page?.querySelector<HTMLElement>(".td-menu > button")?.focus();
+const focusQuestion = () => askedBox.value?.querySelector<HTMLElement>("[data-cancel]")?.focus();
+watch(askedBox, box => (box ? focusQuestion() : void nextTick(keepFocusOnPage)));
+// Answered, or not to be asked any more: it does not come back by itself.
+watch([ticketDetailId, question], () => {
+  if (!question.value) asked.value = undefined;
+});
+/** A button that was busy or is gone has lost the focus: the question takes it, or else the page's menu. */
+function keepFocusOnPage() {
+  if (!ticketDetail.value) return;
+  const page = document.querySelector<HTMLElement>("dialog.ticket-details[open]");
+  if (!page || (document.activeElement && document.activeElement !== document.body)) return;
+  const next =
+    askedBox.value?.querySelector<HTMLElement>("button:not([data-cancel], :disabled)") ??
+    page.querySelector<HTMLElement>(".td-menu > button") ??
+    page.querySelector<HTMLElement>(".td-tools > button:last-child");
+  next?.focus();
 }
 /** What a ticket that cannot be delivered yet still lacks, for the one line under it. */
 const unmetHint = (ticket: Ticket) => acceptanceHint(ticket.acceptance, t);
@@ -863,6 +887,7 @@ const unmetText = (ticket: Ticket) => {
   const { failed, rest } = unmetHint(ticket);
   return [failed, rest].filter(Boolean).join(" · ");
 };
+const settleAsked = computed(() => (ticketDetail.value ? settleQuestion(ticketDetail.value, t) : undefined));
 function primary(item: AttentionItem) {
   if (item.kind === "plan") approvePlan(item.requirement.id);
   else if (item.ticket) {
@@ -1022,7 +1047,7 @@ function perform(ticket: Ticket, id: RowActionId, place: Place) {
       break;
     // Nor does it accept anyway: what failed is read there, and the question about it answered.
     case "force":
-      askForce(ticket);
+      askOnPage(ticket, "force");
       break;
     case "recheck":
       recheck(ticket);
@@ -2772,6 +2797,7 @@ async function setUp() {
       :busy="locked(ticketDetail.id)"
       :working="turning(ticketDetail.id, 'restart', 'executor')"
       :error="ticketDetailError || (ticks[ticketDetail.id] ? '' : actionErrors[ticketDetail.id]) || loadError"
+      :asking="!!question"
       :now="now"
       :checkout="checkoutOf(ticketDetail)"
       :branch="branchOf(ticketDetail)"
@@ -2848,11 +2874,42 @@ async function setUp() {
             ticketDetailId = '';
           "
         />
-        <div v-if="forceShown" ref="forceQuestion" class="td-ask" role="group" :aria-label="t('Accept anyway')">
-          <p>{{ t("Deliver it with this unmet?") }} {{ unmetText(ticketDetail) }}</p>
+        <div
+          v-if="question"
+          :key="question"
+          ref="askedBox"
+          class="td-ask"
+          role="group"
+          :aria-label="t(question === 'settle' ? 'Settle as done' : 'Accept anyway')"
+        >
+          <p v-if="question === 'force'">{{ t("Deliver it with this unmet?") }} {{ unmetText(ticketDetail) }}</p>
+          <div v-else class="td-ask-settle">
+            <p>{{ settleAsked?.ask }}</p>
+            <p v-if="settleAsked?.unmet" class="td-ask-unmet">{{ settleAsked.unmet }}</p>
+            <p v-if="settleAsked?.rest">{{ settleAsked.rest }}</p>
+          </div>
           <div class="td-ask-answers">
-            <button type="button" class="small-button" data-cancel @click="dropForce">{{ t("Back") }}</button>
+            <button
+              type="button"
+              class="small-button"
+              data-cancel
+              :disabled="turning(ticketDetail.id, 'accept', 'settle')"
+              @click="asked = undefined"
+            >
+              {{ t("Back") }}
+            </button>
+            <ActionButton
+              v-if="question === 'settle'"
+              class="small-button"
+              :busy="turning(ticketDetail.id, 'settle')"
+              :busy-label="said(ticketDetail.id)"
+              :disabled="locked(ticketDetail.id)"
+              @click="handleSettle(ticketDetail, true)"
+            >
+              {{ t("Settle as done") }}
+            </ActionButton>
             <TicketAcceptanceButton
+              v-else
               :ticket="ticketDetail"
               :disabled="locked(ticketDetail.id)"
               :pending="turning(ticketDetail.id, 'accept') ? pendingLabel(ticketDetail.id) : undefined"
@@ -2909,7 +2966,7 @@ async function setUp() {
           :disabled="locked(ticketDetail.id)"
           force
           role="menuitem"
-          @accept="askForce(ticketDetail)"
+          @accept="askOnPage(ticketDetail, 'force')"
         />
         <button
           v-if="ticketAcceptanceActions(ticketDetail) && hasAutoChecks(ticketDetail.acceptance)"
@@ -4237,11 +4294,22 @@ async function setUp() {
   border: 1px solid var(--warn-line);
   border-radius: var(--radius-sm);
 }
-.td-ask > p {
+.td-ask > p,
+.td-ask-settle {
   flex: 1 1 260px;
   min-width: 0;
   margin: 0;
   overflow-wrap: anywhere;
+}
+.td-ask-settle > p {
+  margin: 0;
+}
+/* All of them are listed in full right above. */
+.td-ask-unmet {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 .td-ask-answers {
   display: flex;

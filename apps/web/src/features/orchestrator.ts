@@ -963,6 +963,43 @@ export function settleNotes(ticket: Ticket): { text: string; reason?: string }[]
 }
 /** A ticket the person can settle now: waiting for acceptance. */
 export const settleable = (ticket: Ticket) => ticket.settle?.action === "settle";
+/** How many conditions the question before settling names; the rest are counted. All are listed above it. */
+const SETTLE_NAMED = 3;
+/** What settling a ticket passes over, and whether a review is still open that it ends: said before it is done. */
+export function settleQuestion(
+  ticket: Pick<Ticket, "acceptance">,
+  t: (source: string, values?: Record<string, string>) => string,
+): { ask: string; unmet: string; rest: string } {
+  const failed = (condition: Acceptance) => acceptanceStatus(condition) === "failed";
+  const unmet = ticket.acceptance.filter(
+    // A check that was skipped is overridden too, as the server counts it.
+    condition => !condition.met || (condition.status === "skipped" && condition.kind !== "person"),
+  );
+  const labels = [...unmet.filter(failed), ...unmet.filter(condition => !failed(condition))].map(({ label }) =>
+    label === "Cross-review" ? t("Cross-review") : label,
+  );
+  const more = labels.length - SETTLE_NAMED;
+  const reviewing = ticket.acceptance.some(
+    condition =>
+      condition.kind === "review" &&
+      (condition.status === "running" || (!condition.met && !condition.manual && !failed(condition))),
+  );
+  return {
+    ask: unmet.length
+      ? t("Settle it as done with this unmet?")
+      : ticket.acceptance.length
+        ? t("Every condition is met. Settle it as done?")
+        : t("Settle it as done?"),
+    unmet: labels.slice(0, SETTLE_NAMED).join(t(", ")),
+    // Apart from the names: long ones are cut short, this is not.
+    rest: [
+      more > 0 ? t("{count} more", { count: String(more) }) : "",
+      reviewing ? t("The review still open ends with it.") : "",
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  };
+}
 /** A delivered ticket whose review is still running or retrying. */
 export const reviewEndable = (ticket: Ticket) => ticket.settle?.action === "end_review";
 export const recheckTicket = (id: string) => post(`/tickets/${encodeURIComponent(id)}/recheck`);
