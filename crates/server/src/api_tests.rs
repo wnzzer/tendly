@@ -197,6 +197,10 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
+        // A terminal nobody ends holds its open files until all tests are done.
+        for (_, pid) in self.state.runtime.process_ids() {
+            tendly_runtime::process::kill_group(pid);
+        }
         let _ = fs::remove_dir_all(&self.path);
     }
 }
