@@ -35,7 +35,7 @@ Turn it off for every session under **Settings → Preferences → Tendly tools 
 | `tendly_show` | Open a file at a line, the Git changes, or a session in your window | — |
 | `tendly_usage` | The quota its official account last reported | — |
 | `tendly_canvas` | List the tabs on the canvas; close some or all | Only when it would discard a temporary session still working |
-| `tendly_machines` | The other machines this one is [paired with](security.md#paired-machines), whether each answers now, and what each lets it do | — |
+| `tendly_machines` | The other machines this one is [paired with](security.md#paired-machines), whether each answers now, and what each lets it do; its `id`, `version`, and whether it can run tickets for this one (`can_run_tickets`, or why not in `tickets_problem`) | — |
 
 `tendly_list`, `tendly_spawn` and `tendly_session` take an optional `machine`: the call then runs on that paired machine. A start there takes `workspace` (by name or id; the default is the one named like the caller's own), and asks you here the first time per session; that machine allowed it when it made the invite. The session runs there, in that machine's copy of the repository, and is kept in its list with the caller's machine in its title. A session can follow only the ones it started there.
 
@@ -67,7 +67,7 @@ These roles are the ground the [super agent](super-agent.md) is built on. A sess
 | --- | --- | --- |
 | none (ordinary session) | everything above | — |
 | `worker` | `tendly_status`, `tendly_report`, `tendly_usage`, `tendly_show`, `tendly_note` (list only) | do only the work it was given, commit in its own directory and branch, open files inside its own worktree for the person to inspect with `tendly_show`, and report with `tendly_report` whenever how its work stands changes and before every turn ends |
-| `brain` | `tendly_ticket`, `tendly_note`, `tendly_status`, `tendly_list`, `tendly_session`, `tendly_usage`, `tendly_balance`, `tendly_endpoint`, `tendly_worktree` | plan requirements and tickets with `tendly_ticket` (drafts until the person approves) and do none of the work; choose where work runs by each endpoint's balance or quota; keep summaries and ids, read details when needed |
+| `brain` | `tendly_ticket`, `tendly_note`, `tendly_status`, `tendly_list`, `tendly_machines`, `tendly_session`, `tendly_usage`, `tendly_balance`, `tendly_endpoint`, `tendly_worktree` | plan requirements and tickets with `tendly_ticket` (drafts until the person approves) and do none of the work; choose where work runs by each endpoint's balance or quota; keep summaries and ids, read details when needed |
 | `reviewer` | `tendly_status`, `tendly_review_diff`, `tendly_verdict` | read only this ticket's baseline diff (trusting author-reported passing checks without re-running full suites), stay within the review budget, and report blocking issues via `tendly_verdict`. Tendly starts it on a different client. |
 
 A tool a role does not list is refused when called, not only left out of the list. For a `worker`, `tendly_show` is restricted to files inside its own checkout (its worktree, or the workspace directory if not isolated), its own Git changes, and its own session; paths outside its checkout are refused.
@@ -143,6 +143,22 @@ Requirement-level `command` and `file` acceptance conditions each take their own
 
 Use local ticket keys in `depends_on` or use ticket ids from `tendly_ticket get` to depend on another requirement's tickets. A dependency can cross workspace boundaries as long as both tickets belong to the same brain. Tendly dispatches the dependent ticket after the upstream ticket is delivered.
 
+### Naming another machine for a ticket
+
+`tendly_ticket plan`, `add` and `update.changes` accept `machine`: the name or id of a [paired machine](security.md#paired-machines). Tendly stores the pairing's id and shows it as `machine`, with `machine_name` beside it (null once unpaired). Omit it for this machine; an empty string in `update` goes back to this one. A ticket that has started cannot change it. **This version does not send tickets to other machines yet**: such a ticket stays queued with that reason in `blocked`, and never starts here instead.
+
+The brain finds machines with `tendly_machines`, and their endpoints and workspaces with `tendly_list` and `machine`. It has no `tendly_spawn`; a worker has neither.
+
+Planning refuses, and says how to fix it:
+
+- a machine that is not paired, or a name that several have (give the id);
+- a risk above R1, any `push_to`, an `external` or `release` deliverable, and `integration`;
+- a missing `endpoint_id`, which must be one of that machine's, and any `fallback_endpoints` or `providers`. Changing the machine needs the new endpoint in the same call;
+- when the machine answers: a grant below `spawn`, a version that cannot run tickets, and an endpoint that is missing, unusable or for another client, or does not have the model or effort.
+
+When the machine does not answer, the ticket is still saved and the result says what was not checked: `warnings` (`key`, `message`) from `plan`, `warning` from `add` and `update`. If the person raises the ticket to R2 or above later, it is held until its machine is changed.
+
+Acceptance commands and reviews still run on this machine. Files on the other machine's disk cannot be read here, so conclusions belong in the report or in commits on the branch.
 
 ### Choosing a ticket's model and thinking depth
 

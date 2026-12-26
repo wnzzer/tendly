@@ -132,6 +132,7 @@ async fn a_role_decides_the_tools_and_a_worker_reports_how_its_work_stands() {
             "tendly_balance",
             "tendly_endpoint",
             "tendly_list",
+            "tendly_machines",
             "tendly_note",
             "tendly_session",
             "tendly_status",

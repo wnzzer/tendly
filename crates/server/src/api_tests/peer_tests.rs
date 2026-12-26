@@ -13,7 +13,7 @@ async fn serve(token: Option<&str>) -> (Fixture, SocketAddr) {
 }
 
 /// `call`, addressed to a fixture bound somewhere other than 8787.
-async fn call_on(
+pub(super) async fn call_on(
     f: &Fixture,
     address: SocketAddr,
     method: &str,
@@ -205,7 +205,7 @@ async fn a_machine_pairs_by_invite_and_reaches_only_what_it_was_granted() {
 
 /// A machine paired with a served one: what this one calls it, and the key it
 /// presents there.
-async fn paired(
+pub(super) async fn paired(
     here: &Fixture,
     there: &Fixture,
     address: SocketAddr,
@@ -707,7 +707,7 @@ async fn a_key_opens_nothing_outside_the_peer_api_and_view_no_session() {
 
 /// Listen at an address, waiting out a connection of another test's that
 /// happens to hold the port.
-async fn listen(address: SocketAddr) -> tokio::net::TcpListener {
+pub(super) async fn listen(address: SocketAddr) -> tokio::net::TcpListener {
     for _ in 0..100 {
         if let Ok(listener) = tokio::net::TcpListener::bind(address).await {
             return listener;
@@ -733,7 +733,7 @@ async fn serve_at(there: &Fixture, port: u16) -> (SocketAddr, tokio::task::JoinH
 }
 
 /// A machine listening beyond loopback, which one of them is served here.
-async fn proving() -> (Fixture, SocketAddr, tokio::task::JoinHandle<()>) {
+pub(super) async fn proving() -> (Fixture, SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = listen(SocketAddr::from(([127, 0, 0, 1], 0))).await;
     let address = listener.local_addr().unwrap();
     let there = Fixture::new(
@@ -745,7 +745,7 @@ async fn proving() -> (Fixture, SocketAddr, tokio::task::JoinHandle<()>) {
     (there, address, server)
 }
 
-async fn stop(server: tokio::task::JoinHandle<()>) {
+pub(super) async fn stop(server: tokio::task::JoinHandle<()>) {
     server.abort();
     let _ = server.await;
 }

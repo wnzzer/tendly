@@ -71,6 +71,9 @@ const INVITE_FAILURES: u32 = 10;
 const GLANCE: Duration = Duration::from_secs(4);
 /// The longest a forwarded call may take: `tendly_session` wait is 120 s.
 const LONGEST_CALL: Duration = Duration::from_secs(150);
+/// How long planning a ticket waits for another machine's endpoints: it may
+/// have to ask each for its models.
+const ENDPOINTS_CALL: Duration = Duration::from_secs(30);
 /// The header `tailscale serve` puts the caller's Tailscale account in. It
 /// replaces any the caller sent, and only `serve` reaches the tailnet listener.
 pub(crate) const TAILSCALE_LOGIN: &str = "Tailscale-User-Login";
@@ -461,7 +464,7 @@ impl Peers {
         }
     }
 
-    fn name_of(&self, id: Uuid) -> Option<String> {
+    pub(crate) fn name_of(&self, id: Uuid) -> Option<String> {
         self.get(id).map(|peer| peer.name)
     }
 
@@ -667,6 +670,8 @@ fn client() -> reqwest::Client {
 /// Why a call to another machine came to nothing.
 #[derive(Debug)]
 enum Failure {
+    /// This machine has no address or key for it.
+    NoAddress,
     /// It could not be reached, or did not answer in time. `sent` when the
     /// call may have arrived all the same.
     Unreachable { why: String, sent: bool },
@@ -679,6 +684,9 @@ enum Failure {
 impl Failure {
     fn into_api(self, name: &str) -> ApiError {
         match self {
+            Failure::NoAddress => ApiError::conflict(format!(
+                "{name} has no address this machine can reach. It can reach this one; set up Remote access there to reach it from here."
+            )),
             Failure::Unreachable { why, .. } => unreachable(name, &why),
             Failure::Unknown => ApiError::conflict(format!(
                 "{name} no longer recognises this machine. Remove it here and pair again."
@@ -826,11 +834,22 @@ async fn call_by(
     body: Option<&Value>,
     limit: Duration,
 ) -> Result<(Value, Route)> {
+    try_call(state, peer, method, path, body, limit)
+        .await
+        .map_err(|failure| failure.into_api(&peer.name))
+}
+
+/// [`call_by`], with a failure still told apart by what it was.
+async fn try_call(
+    state: &AppState,
+    peer: &Peer,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&Value>,
+    limit: Duration,
+) -> std::result::Result<(Value, Route), Failure> {
     if peer.addresses().is_empty() || peer.token.is_none() {
-        return Err(ApiError::conflict(format!(
-            "{} has no address this machine can reach. It can reach this one; set up Remote access there to reach it from here.",
-            peer.name
-        )));
+        return Err(Failure::NoAddress);
     }
     let mut walk = Walk::new(state, peer);
     while let Some(mut route) = walk.next().await {
@@ -871,10 +890,13 @@ async fn call_by(
                     break;
                 }
             }
-            Err(failure) => return Err(failure.into_api(&peer.name)),
+            Err(failure) => return Err(failure),
         }
     }
-    Err(unreachable(&peer.name, &walk.why))
+    Err(Failure::Unreachable {
+        why: walk.why,
+        sent: false,
+    })
 }
 
 // ---- What the person sees and does, from this machine's own window.
@@ -888,6 +910,178 @@ fn view(peer: &Peer) -> Value {
         "granted": peer.granted,
         "paired_at": peer.paired_at,
     })
+}
+
+/// Why a machine that said `hello` does not take tickets from this one, if it
+/// does not, and what to do about it.
+fn tickets_problem(hello: &Value) -> Option<String> {
+    if hello["peer_api"].as_u64() != Some(PEER_API) {
+        return Some("It runs a different version of Tendly. Update both.".into());
+    }
+    if hello["ticket_runs"].as_u64().is_none_or(|runs| runs < 1) {
+        return Some(format!(
+            "Its version of Tendly ({}) does not run tickets for another machine. Update Tendly there.",
+            hello["version"].as_str().unwrap_or("unknown")
+        ));
+    }
+    let granted = serde_json::from_value::<Grant>(hello["grant"].clone()).ok();
+    if granted < Some(Grant::Spawn) {
+        return Some(
+            "It lets this machine only look. In its Settings → Machines, let this machine start sessions too."
+                .into(),
+        );
+    }
+    None
+}
+
+/// The machine a ticket names, as it answered while the ticket was planned.
+pub(crate) struct TicketHost {
+    name: String,
+    /// Its endpoints as its `tendly_list` has them, or why nothing could be
+    /// asked of it just now.
+    endpoints: std::result::Result<Vec<Value>, String>,
+}
+
+/// Ask the machine a ticket is for whether it takes tickets, and for its
+/// endpoints. One that does not answer is no error: it is asked again before
+/// the ticket is sent there.
+pub(crate) async fn ticket_host(state: &AppState, id: Uuid) -> Result<TicketHost> {
+    let peer = state.peers.get(id).ok_or_else(|| {
+        ApiError::bad("The ticket's machine is no longer paired with this one. Choose another from tendly_machines, or set machine to an empty string to run it here.")
+    })?;
+    let name = peer.name.clone();
+    // A proxy in front of a Tendly that is not running answers 5xx.
+    let away = |failure: &Failure| match failure {
+        Failure::Unreachable { why, .. } => Some(why.clone()),
+        Failure::Refused(status, message) if status.is_server_error() => Some(message.clone()),
+        _ => None,
+    };
+    let hello = try_call(
+        state,
+        &peer,
+        reqwest::Method::GET,
+        "/api/peer/hello",
+        None,
+        GLANCE,
+    )
+    .await;
+    let hello = match hello {
+        Ok((hello, _)) => hello,
+        Err(failure) => {
+            return match away(&failure) {
+                Some(why) => Ok(TicketHost {
+                    endpoints: Err(format!(
+                        "{name} did not answer: {}. Nothing about it was checked: whether it lets this machine start sessions, whether it runs tickets, and the endpoint. It is checked before the ticket is sent there.",
+                        why.trim_end_matches('.')
+                    )),
+                    name,
+                }),
+                None => Err(failure.into_api(&name)),
+            };
+        }
+    };
+    if let Some(problem) = tickets_problem(&hello) {
+        return Err(ApiError::bad(format!(
+            "{name} cannot run tickets: {problem}"
+        )));
+    }
+    let answer = try_call(
+        state,
+        &peer,
+        reqwest::Method::POST,
+        "/api/peer/call",
+        Some(&json!({ "name": "tendly_list", "arguments": { "what": "endpoints" } })),
+        ENDPOINTS_CALL,
+    )
+    .await;
+    let endpoints = match answer {
+        Ok((answer, _)) => {
+            if let Some(error) = answer["error"].as_str() {
+                return Err(ApiError::bad(format!("{name}: {error}")));
+            }
+            Ok(answer["ok"].as_array().cloned().unwrap_or_default())
+        }
+        Err(failure) => match away(&failure) {
+            Some(why) => Err(format!(
+                "{name} did not list its endpoints ({why}), so the endpoint was not checked. It is checked before the ticket is sent there."
+            )),
+            None => return Err(failure.into_api(&name)),
+        },
+    };
+    Ok(TicketHost { name, endpoints })
+}
+
+impl TicketHost {
+    /// Whether a ticket's executor is one this machine has. `Some` says what
+    /// could not be checked.
+    pub(crate) fn check(&self, ticket: &tendly_domain::Ticket) -> Result<Option<String>> {
+        let (name, key, client) = (&self.name, &ticket.key, ticket.provider);
+        let look = format!("tendly_list with what=endpoints and machine={name:?} shows them");
+        let Some(id) = ticket.endpoint_id else {
+            return Err(ApiError::bad(format!(
+                "Ticket {key} names no endpoint_id. With machine, name one of the {} endpoints on {name}: {look}.",
+                client.label()
+            )));
+        };
+        crate::providers::validate_effort(ticket.effort.as_deref())?;
+        let endpoints = match &self.endpoints {
+            Ok(endpoints) => endpoints,
+            Err(why) => return Ok(Some(why.clone())),
+        };
+        let Some(endpoint) = endpoints
+            .iter()
+            .find(|endpoint| endpoint["id"] == json!(id))
+        else {
+            return Err(ApiError::bad(format!(
+                "Ticket {key}: {name} has no endpoint {id}. With machine, endpoint_id is one of that machine's, not of this one's: {look}."
+            )));
+        };
+        let called = endpoint["name"].as_str().unwrap_or_default();
+        if endpoint["provider"] != json!(client) {
+            return Err(ApiError::bad(format!(
+                "Ticket {key}: endpoint {called} on {name} is not for {}: {look}.",
+                client.label()
+            )));
+        }
+        if endpoint["usable"] != true {
+            return Err(ApiError::bad(format!(
+                "Ticket {key}: endpoint {called} on {name} cannot be used now: {}. Choose another: {look}.",
+                endpoint["reason_text"]
+                    .as_str()
+                    .unwrap_or("it gave no reason")
+                    .trim_end_matches('.')
+            )));
+        }
+        let models = endpoint["models"].as_array().map_or(&[][..], Vec::as_slice);
+        let find = |model: &str| models.iter().find(|entry| entry["id"] == model);
+        if let Some(model) = &ticket.model
+            && find(model).is_none()
+        {
+            let known: Vec<&str> = models.iter().filter_map(|m| m["id"].as_str()).collect();
+            return Err(ApiError::bad(format!(
+                "Model {model:?} is unavailable on {called} on {name}. Available models: {}",
+                if known.is_empty() {
+                    "(none)".into()
+                } else {
+                    known.join(", ")
+                }
+            )));
+        }
+        let model = ticket
+            .model
+            .as_deref()
+            .or(endpoint["default_model"].as_str());
+        if ticket.codex_fast
+            && !model
+                .and_then(find)
+                .is_some_and(|entry| entry["codex_fast"] == true)
+        {
+            return Err(ApiError::bad(
+                "This endpoint and model do not advertise Codex Fast. Choose Standard.",
+            ));
+        }
+        Ok(None)
+    }
 }
 
 /// A paired machine, and how it answers just now.
@@ -941,6 +1135,7 @@ async fn glance(state: &AppState, peer: Peer) -> Value {
             if let Some(name) = hello["name"].as_str() {
                 out["name"] = json!(name);
             }
+            out["tickets_problem"] = json!(tickets_problem(&hello));
             if hello["peer_api"].as_u64() != Some(PEER_API) {
                 out["problem"] = json!("It runs a different version of Tendly. Update both.");
             }
@@ -1743,7 +1938,7 @@ async fn serve_session(state: &AppState, peer: &Peer, arguments: &Value) -> Resu
 pub fn tool() -> Value {
     crate::agent::tool(
         "tendly_machines",
-        "Other machines running Tendly that this one is paired with, whether each is reachable now, and what each lets you do there: view (list its workspaces and sessions), spawn (also start sessions there and follow them) or control. Pass a machine's name as `machine` to tendly_list, tendly_spawn or tendly_session to run that call there.",
+        "Other machines running Tendly that this one is paired with, whether each is reachable now, and what each lets you do there: view (list its workspaces and sessions), spawn (also start sessions there and follow them) or control. can_run_tickets says whether a super agent's ticket may name it as its machine, and tickets_problem why not. Pass a machine's name or id as `machine` to tendly_list, tendly_spawn or tendly_session, where you have them, to run that call there.",
         json!({ "type": "object", "properties": {}, "additionalProperties": false }),
     )
 }
@@ -1763,10 +1958,18 @@ pub async fn machines(state: &AppState) -> Result<Value> {
     Ok(json!({
         "this_machine": own_name(state),
         "machines": peers.iter().map(|peer| json!({
+            "id": peer["id"],
             "name": peer["name"],
+            "version": peer["version"],
             "reachable": peer["online"] == true,
             "you_may": peer["granted"],
             "problem": peer["problem"],
+            "can_run_tickets": peer["online"] == true && peer["tickets_problem"].is_null(),
+            "tickets_problem": match peer["online"].as_bool() {
+                Some(true) => peer["tickets_problem"].clone(),
+                Some(false) => json!("It does not answer now. A ticket for it can be planned; it is checked before the ticket is sent."),
+                None => json!("This machine has no address for it. Set up Remote access there and pair again."),
+            },
         })).collect::<Vec<_>>(),
     }))
 }
@@ -1780,6 +1983,34 @@ fn peer_named(state: &AppState, named: &str) -> Result<Peer> {
                 "No paired machine is called {named:?}; tendly_machines lists them"
             ))
         })
+}
+
+/// The paired machine a ticket names. Unlike a call, which shows at once where
+/// it went, a ticket runs later: a name two machines have is refused.
+pub(crate) fn ticket_machine(state: &AppState, named: &str) -> Result<Uuid> {
+    only_in(&state.peers.list(), named.trim())
+}
+
+fn only_in(peers: &[Peer], named: &str) -> Result<Uuid> {
+    let Some(found) = named_in(peers, named) else {
+        return Err(ApiError::bad(format!(
+            "No paired machine is called {named:?}; tendly_machines lists them. Leave machine out to run the ticket on this one."
+        )));
+    };
+    if found.id.to_string() == named {
+        return Ok(found.id);
+    }
+    // Whichever else the name could mean once the first is set aside.
+    let others: Vec<Peer> = peers.iter().filter(|p| p.id != found.id).cloned().collect();
+    if let Some(other) = named_in(&others, named)
+        && (other.name.eq_ignore_ascii_case(named) || !found.name.eq_ignore_ascii_case(named))
+    {
+        return Err(ApiError::bad(format!(
+            "More than one paired machine is called {named:?}. Give machine as an id from tendly_machines, such as {} or {}.",
+            found.id, other.id
+        )));
+    }
+    Ok(found.id)
 }
 
 /// The paired machine a name means: its id, its name, or its host name or
@@ -2066,6 +2297,82 @@ mod tests {
         assert_eq!(named("phone-only"), Some("phone-only"));
         assert_eq!(named("tail1"), None);
         assert_eq!(named(""), None);
+    }
+
+    #[test]
+    fn ticket_machine_executor_is_one_that_machine_offers() {
+        let id = Uuid::new_v4();
+        let ticket = |changes: Value| -> tendly_domain::Ticket {
+            let mut ticket = json!({
+                "id": Uuid::new_v4(), "requirement_id": Uuid::new_v4(), "key": "A", "title": "A",
+                "task": "Do it", "provider": "codex", "endpoint_id": id,
+                "workspace_id": Uuid::new_v4(), "deliverable": "code", "stage": "queued",
+                "isolated": true, "scope": [], "depends_on": [], "acceptance": [],
+                "created_by": "brain", "routing": {},
+                "created_at": "2026-11-11T00:00:00Z", "updated_at": "2026-11-11T00:00:00Z",
+            });
+            for (key, value) in changes.as_object().unwrap() {
+                ticket[key] = value.clone();
+            }
+            serde_json::from_value(ticket).unwrap()
+        };
+        let host = TicketHost {
+            name: "studio".into(),
+            endpoints: Ok(vec![json!({
+                "id": id, "name": "work", "provider": "codex", "usable": true,
+                "default_model": "plain",
+                "models": [{ "id": "plain" }, { "id": "quick", "codex_fast": true }],
+            })]),
+        };
+        let check = |changes: Value| host.check(&ticket(changes));
+        assert_eq!(check(json!({})).unwrap(), None);
+        assert_eq!(
+            check(json!({ "model": "quick", "codex_fast": true })).unwrap(),
+            None
+        );
+        assert!(
+            check(json!({ "codex_fast": true })).is_err(),
+            "the default has none"
+        );
+        assert!(check(json!({ "model": "plain", "codex_fast": true })).is_err());
+        assert!(check(json!({ "model": "other" })).is_err());
+        assert!(check(json!({ "provider": "pi" })).is_err());
+        assert!(check(json!({ "endpoint_id": Uuid::new_v4() })).is_err());
+        // Unlisted, only what the ticket itself says is checked.
+        let away = TicketHost {
+            name: "studio".into(),
+            endpoints: Err("not checked".into()),
+        };
+        let said = away.check(&ticket(json!({ "model": "other" }))).unwrap();
+        assert_eq!(said.as_deref(), Some("not checked"));
+        assert!(away.check(&ticket(json!({ "endpoint_id": null }))).is_err());
+        assert!(
+            away.check(&ticket(json!({ "effort": "enormous" })))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ticket_machine_name_must_mean_one_machine() {
+        let peers = [
+            peer("box", Some("https://one.tail1.ts.net/")),
+            peer("Box", Some("https://two.tail1.ts.net/")),
+            peer("studio", Some("https://mac.tail1.ts.net/")),
+            peer("laptop", Some("https://mac.tail2.ts.net/")),
+            peer("mini", Some("https://studio.tail1.ts.net/")),
+        ];
+        let named = |name: &str| only_in(&peers, name);
+        assert!(named("BOX").is_err(), "two of that name");
+        assert!(named("mac").is_err(), "two hosts of that first label");
+        assert_eq!(named("one").unwrap(), peers[0].id);
+        assert_eq!(named("mac.tail2.ts.net").unwrap(), peers[3].id);
+        assert_eq!(
+            named("studio").unwrap(),
+            peers[2].id,
+            "a name before a host"
+        );
+        assert_eq!(named(&peers[1].id.to_string()).unwrap(), peers[1].id);
+        assert!(named("nowhere").is_err());
     }
 
     #[test]

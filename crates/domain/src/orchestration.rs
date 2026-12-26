@@ -419,6 +419,10 @@ pub struct Ticket {
     pub stage: TicketStage,
     pub provider: ProviderKind,
     pub endpoint_id: Option<Uuid>,
+    /// The paired machine its worker runs on, by pairing id; `None` is this
+    /// machine. `endpoint_id` is then one of that machine's endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<Uuid>,
     #[serde(flatten)]
     pub routing: TicketRouting,
     pub model: Option<String>,

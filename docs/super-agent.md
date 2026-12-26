@@ -6,7 +6,7 @@
 
 | 角色 | 能用的客户端 | Tendly 工具 | 原生工具 |
 | --- | --- | --- | --- |
-| 大脑 `brain` | 四家都可以 | `tendly_ticket`、`tendly_status`、`tendly_list`（含各端点余额与额度）、`tendly_session`、`tendly_note`、`tendly_usage`、`tendly_balance`、`tendly_endpoint` | 能用启动参数收窄的就收窄：Claude Code 只留 Read / Grep / Glob，Codex 关掉 shell、保留改代码。Antigravity 和 Pi 收不窄，保留自己的工具，照常询问；大脑说明要求它把活派出去 |
+| 大脑 `brain` | 四家都可以 | `tendly_ticket`、`tendly_status`、`tendly_list`（含各端点余额与额度）、`tendly_machines`（只读）、`tendly_session`、`tendly_note`、`tendly_usage`、`tendly_balance`、`tendly_endpoint` | 能用启动参数收窄的就收窄：Claude Code 只留 Read / Grep / Glob，Codex 关掉 shell、保留改代码。Antigravity 和 Pi 收不窄，保留自己的工具，照常询问；大脑说明要求它把活派出去 |
 | 执行者 `worker` | 四家都可以 | `tendly_status`、`tendly_report`、`tendly_usage`、`tendly_show`（仅限自己 worktree 内的文件与自身会话/Git 变更） | 各家自带；在自己的 worktree 里以 `trusted` 运行（见下） |
 
 细节见 [Agent tools · Roles](agent-tools.md#roles)。角色只能在会话停止时设置（`PUT /api/sessions/:id/role`）。
@@ -85,6 +85,21 @@
 升级保留已有大脑、运行目录和工单的 `workspace_id`。已有需求的命令和文件检查在迁移时记录原来使用的仓库。后续工单和需求验收按新参数选工作区。
 
 [跨工作区工单截图](assets/ui-refresh/xws-orchestrator.png) · [新建超级 agent 截图](assets/ui-refresh/xws-new.png)
+
+## 派到配对机器（接口已有，还不能派发）
+
+工单可以用 `machine` 指定一台[配对机器](security.md#paired-machines)，写名称或 ID，账本只存配对 ID；不写就是本机。`update` 传空字符串改回本机，开工后不能改。**这个版本还不会把工单发到其他机器**：指定了机器的工单留在队列里并写明原因，不会改在本机启动。
+
+大脑先用 `tendly_machines` 看哪些机器能接工单（`can_run_tickets`，不能时原因在 `tickets_problem`），再用带 `machine` 的 `tendly_list` 看那台机器的端点和工作区。大脑没有 `tendly_spawn`，不能绕过工单直接在那边开会话；worker 两个工具都没有。
+
+规划时按下面的规则拒绝，并说明怎么改：
+
+- 机器必须已配对。几台机器重名时要写 ID。
+- 只收 R0/R1，不收推送目标、`external` / `release` 交付和集成工单。人之后把档位抬到 R2 以上，工单会停在队列里，直到换回本机。
+- `endpoint_id` 必填，而且是那台机器的端点。换机器时要一起给新的端点。`fallback_endpoints` 和 `providers` 不支持。
+- 那台机器在线时，还会查它给本机的授权（至少「也可启动会话」）、它的版本是否支持执行工单、端点是否存在且可用，以及模型和深度。
+
+那台机器暂时不在线也能建单，结果里会写明哪些没查。验收命令和复审仍在本机运行。那台机器磁盘上的文件在这里看不到，所以结论要写进汇报，或提交到分支上。
 
 ## 派工模型与思考深度
 

@@ -111,7 +111,8 @@ pub async fn for_ticket(
     settings: &Settings,
     refresh: bool,
 ) -> Result<Option<Reserve>, ApiError> {
-    let Some(id) = ticket.endpoint_id else {
+    // Another machine's endpoint has no figures here.
+    let Some(id) = ticket.endpoint_id.filter(|_| ticket.machine.is_none()) else {
         return Ok(None);
     };
     let Some(profile) = db(state, move |store| store.get_endpoint_profile(id)).await? else {

@@ -539,6 +539,22 @@ pub async fn pass(state: &AppState) -> Duration {
     }
 }
 
+/// Why a ticket for another machine stays queued.
+pub(crate) const OTHER_MACHINE: &str = "This version cannot send tickets to other machines yet. Set the ticket's machine to this one to run it here.";
+
+/// Hold a ticket that names another machine: a worker started here for it
+/// would be on the wrong machine, with an endpoint this one does not have.
+fn hold_for_machine(state: &AppState, ticket: &Ticket, machine: uuid::Uuid) {
+    let why = if state.peers.name_of(machine).is_none() {
+        "The machine this ticket names is no longer paired with this one. Change the ticket's machine.".to_owned()
+    } else {
+        crate::orchestrator::machine_refusal(ticket).unwrap_or_else(|| OTHER_MACHINE.to_owned())
+    };
+    // An earlier failure to start it here says nothing any more.
+    failed(|all| all.remove(&ticket.id));
+    hold(ticket.id, None, why);
+}
+
 async fn start_ready(state: &AppState) -> Result<(), ApiError> {
     let limits = settings(state);
     if limits.paused {
@@ -560,6 +576,10 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
         {
             if settings(state).paused {
                 return Ok(());
+            }
+            if let Some(machine) = ticket.machine {
+                hold_for_machine(state, ticket, machine);
+                continue;
             }
             if loaded.is_none() {
                 loaded = Some(Pool::load(state).await?);
