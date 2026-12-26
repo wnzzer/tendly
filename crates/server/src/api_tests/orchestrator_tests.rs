@@ -2162,6 +2162,8 @@ fn ticket_origin(f: &Fixture) -> PathBuf {
     let repo = f.path.join("repo");
     let origin = f.path.join("origin.git");
     git(&f.path, &["init", "--bare", origin.to_str().unwrap()]);
+    git(&origin, &["config", "user.name", "Tendly test"]);
+    git(&origin, &["config", "user.email", "test@tendly.invalid"]);
     git(
         &repo,
         &["remote", "add", "origin", origin.to_str().unwrap()],
@@ -7791,7 +7793,13 @@ async fn a_reported_rate_limit_replaces_the_worker_in_its_worktree_without_wakin
     let view = view_of(&f, &requirement).await;
     let original = &view["tickets"][0];
     let old = original["session_id"].as_str().unwrap().parse().unwrap();
-    wait_event(&f, old, "turn", Some("completed")).await;
+    // The turn ended without a report, so the worker is asked for one, and that
+    // second turn has to be over too: ending after the rate limit is reported,
+    // it would show that the worker works again.
+    super::idle_stop_tests::quiet(&f, old).await;
+    let turns = f.state.store.conversation(old).unwrap().events;
+    let completed = |event: &&Value| event["type"] == "turn" && event["status"] == "completed";
+    assert_eq!(turns.iter().filter(completed).count(), 2);
     let checkout = original["checkout_path"].as_str().unwrap();
     std::fs::write(
         std::path::Path::new(checkout).join("unfinished.txt"),

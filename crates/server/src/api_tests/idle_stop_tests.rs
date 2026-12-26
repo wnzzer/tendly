@@ -39,7 +39,7 @@ async fn set(f: &Fixture, changes: Value) {
 /// turn over whatever age a test gave it. Tendly has done with the worker
 /// when it is idle and the last turn it recorded is one that asked for nothing
 /// more.
-async fn quiet(f: &Fixture, session: Uuid) {
+pub(super) async fn quiet(f: &Fixture, session: Uuid) {
     let is_worker =
         f.state.store.session_role(session).unwrap() == Some(tendly_domain::AgentRole::Worker);
     tokio::time::timeout(Duration::from_secs(10), async {
