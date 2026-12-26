@@ -1403,10 +1403,11 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
   padding-top: 14px;
   border-top: 1px solid var(--border);
 }
-/* As high while it looks as with a short answer, so what is below stays. */
+/* As high while it looks as with a short answer, so what is below stays: the
+   two rows it holds, and this machine's own line, which takes two on a phone. */
 .machine-tailnet {
   align-content: start;
-  min-height: 158px;
+  min-height: calc(125px + 2 * 1.6 * var(--text-xs));
 }
 .machine-way-head {
   display: flex;

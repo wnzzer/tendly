@@ -142,6 +142,37 @@ describe('settings and files', () => {
       } finally { await close(); }
     });
 
+    test(`Machines is as high while it looks on the tailnet as with a short answer, ${size}`, async () => {
+      const { page, close } = await visit(browser, size);
+      try {
+        const ANSWERS = {
+          'no other machine': { json: [] },
+          'the tailnet cannot be read': { status: 409, json: { error: 'The tailnet could not be read: `tailscale status --json` was not readable: expected value at line 1 column 1' } },
+        };
+        let answer;
+        await page.route(/\/api\/peers\/discover$/, route => route.fulfill(answer));
+        await slow(page, path => (path.endsWith('/peers/discover') ? 1500 : 0));
+        const widths = size === 'phone' ? [390, 320] : [1440];
+        for (const width of widths) for (const what of Object.keys(ANSWERS)) {
+          answer = ANSWERS[what];
+          await page.setViewportSize({ ...SIZES[size].viewport, width });
+          await page.goto(`${gateway.base}/settings/machines`);
+          const looking = page.locator('.machine-tailnet .skeleton');
+          await looking.waitFor();
+          await page.waitForTimeout(300);
+          // At the end of the page, where a card that shrinks takes what is above along.
+          await page.locator('.machine-add').evaluate(card => card.scrollIntoView({ block: 'end', behavior: 'instant' }));
+          const places = () => page.locator('.machine-add').evaluate(card => ({ height: card.getBoundingClientRect().height, choice: card.querySelector('select').getBoundingClientRect().top }));
+          const before = await places();
+          await shot(page, `machines-${width}-looking`);
+          await looking.waitFor({ state: 'detached' });
+          await page.waitForTimeout(300);
+          await shot(page, `machines-${width}-${what.replaceAll(' ', '-')}`);
+          assert.deepEqual(await places(), before, `${what}, ${width}px`);
+        }
+      } finally { await close(); }
+    });
+
     test(`Usage's filters stay put, ${size}`, async () => {
       const { page, close } = await visit(browser, size);
       try {
