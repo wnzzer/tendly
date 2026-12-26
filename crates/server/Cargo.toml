@@ -27,6 +27,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 indexmap = "2"
+# Already in the tree through `url`; names one file two ways compare equal.
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 url = "2"
 rusqlite.workspace = true
 toml = "0.8"

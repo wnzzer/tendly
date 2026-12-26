@@ -88,6 +88,7 @@ mod tailscale;
 mod tasks;
 #[cfg(test)]
 mod test_clients;
+mod ticket_bundle;
 mod ticket_git;
 mod ticket_models;
 mod ticket_run;
