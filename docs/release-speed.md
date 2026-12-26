@@ -160,7 +160,7 @@ Windows 各步中位数：`cargo test` 1.95、`pnpm test` 0.78、`cargo clippy` 
 - **Checkout 和工具下载**。构建、Check、npm 沿用 checkout 默认深度 1。GitHub Release 用完整历史和 tags 生成 changelog。短检出的收益已拿到，稀疏检出省时有限且需要维护各 job 的文件清单。历史日志确认 cargo-zigbuild 和 git-cliff 已走预编译二进制及校验和验证。
 - **pnpm**。release build 只安装 `@tendly/web` 及其工作区依赖，Check 仍完整安装。Node 安装和 pnpm store 恢复共用 setup-node 步骤，GitHub 的步骤计时无法将它们拆开。store 继续共享现有缓存，历史恢复量约 123–138 MiB。拆 store key 会降低复用率，暂时保留。
 - **Artifacts**。发行 tarball 已经 gzip 压缩，上传 artifact 关闭二次压缩。npm 和 GitHub Release 仍各下载一次同一批 artifacts，两者只等 Check 和 build，保持并行。合并下载需要合并 job 或增加依赖，会改动发布隔离或延长路径，暂时保留。
-- **npm 和 GitHub Release**。npm 并行处理五个平台包，等它们全部成功或确认已存在后才处理主包。任一平台失败时主包不发，重跑跳过已发布版本。dry run 会验证 npm 凭据并对六个包跑 `npm publish --dry-run`。GitHub Release 上传仅在 tag push 执行。
+- **npm 和 GitHub Release**。npm 并行处理五个平台包，等它们全部成功或确认已存在，且在 registry.npmjs.org 上都能查到后才处理主包（最多等 15 分钟，每 15 秒查一次）。任一平台包发布失败或超时仍查不到时主包不发，重跑跳过已发布版本。dry run 会验证 npm 凭据并对六个包跑 `npm publish --dry-run`。GitHub Release 上传仅在 tag push 执行。
 - **Check**。Rust 格式化、Prettier、桥接类型检查集中在 Ubuntu。三平台仍执行前端构建、Clippy、Rust 和 JS 测试。保留 cargo test，nextest 在 Windows 上的净收益需独立测量。发版前最小预检、原子推送和安全重试见 [Release](development.md#release)。
 
 ### 发行产物体积
