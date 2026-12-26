@@ -12,9 +12,12 @@ import {
   GRANTS,
   GRANT_LABELS,
   GRANT_NOTES,
+  INVITE_LINK_LABELS,
   discoverPeers,
   foundAction,
+  inviteLinks,
   invitePeer,
+  lacksLan,
   looksLikeAddress,
   looksLikeInvite,
   pairProblem,
@@ -22,6 +25,7 @@ import {
   reachedAt,
   reachesBack,
   requestPairing,
+  routeNotes,
   readyToPair,
   splitInvite,
   openPeer,
@@ -589,6 +593,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
                 </button>
               </div>
             </div>
+            <p v-for="note in routeNotes(peer)" :key="note" class="machine-hint machine-route">{{ t(note) }}</p>
             <p v-if="peer.problem" class="machine-problem">{{ peer.problem }}</p>
             <p v-if="removeProblems.has(peer.id)" class="machine-problem" role="alert">
               {{ t("Not removed: {reason}", { reason: removeProblems.get(peer.id)! }) }}
@@ -933,15 +938,30 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
           }}
         </p>
         <template v-if="invite">
-          <div class="machine-invite">
-            <code>{{ invite.link }}</code><CopyButton :text="invite.link" :label="t('Copy link')" />
-          </div>
-          <p class="machine-hint">
-            {{ t("Pairing with this link lets that machine: {grant}", { grant: t(GRANT_LABELS[invite.grant]) }) }}
+          <ul class="machine-links">
+            <li v-for="{ kind, link: at } in inviteLinks(invite)" :key="at">
+              <span v-if="kind" class="machine-link-kind">{{ t(INVITE_LINK_LABELS[kind]) }}</span>
+              <div class="machine-invite">
+                <code>{{ at }}</code><CopyButton :text="at" :label="t('Copy link')" />
+              </div>
+            </li>
+          </ul>
+          <p v-if="inviteLinks(invite).length > 1" class="machine-hint">
+            {{ t("All of these are one invite: use the one that machine can reach. The first use spends it.") }}
+          </p>
+          <p v-if="lacksLan(invite)" class="machine-hint machine-no-lan">
+            {{
+              t(
+                "There is no LAN link, as this machine listens on itself only. To have one, put lan = true in config.toml in the state directory (~/.tendly unless set otherwise), then run tendly restart in a terminal of that machine itself, not in one opened in Tendly; where it is not installed as a service, stopping it and starting it there with tendly --lan does as well. A restart stops the sessions that are running.",
+              )
+            }}
           </p>
           <p class="machine-hint">
-            {{ t("Or type the address and the code there:") }}
-            <code>{{ invite.url }}</code> · <code>{{ invite.code }}</code>
+            {{ t("Pairing with this invite lets that machine: {grant}", { grant: t(GRANT_LABELS[invite.grant]) }) }}
+          </p>
+          <p class="machine-hint">
+            {{ t("Or type an address there, the part of a link before #, and this code:") }}
+            <code class="machine-code">{{ invite.code }}</code>
           </p>
         </template>
         <p v-if="inviteError" class="inline-error" role="alert">
@@ -1564,6 +1584,27 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
 .machine-grants select {
   height: 28px;
   font-size: var(--text-xs);
+}
+.machine-route {
+  margin-left: 19px;
+}
+.machine-links {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.machine-links > li {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.machine-link-kind {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--ink-soft);
 }
 .machine-invite {
   display: flex;

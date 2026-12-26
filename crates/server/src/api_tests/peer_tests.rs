@@ -1225,3 +1225,129 @@ async fn a_paired_machine_cannot_pair_again_through_its_channel_as_another_accou
     assert_eq!(kept.len(), 1);
     assert!(peers::allowed(&kept[0], peers::Grant::Spawn).is_err());
 }
+
+#[tokio::test]
+async fn an_invite_answers_with_a_link_for_each_address_and_one_code() {
+    let invite = json!({ "grant": "view", "origin": "http://localhost:8787" });
+    let mut alone = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (status, answer) = call(alone.app(), "POST", "/api/peers/invite", invite.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+
+    // Tailscale is all there is, and the answer has why.
+    alone.state.tailnet = crate::tailscale::Tailnet::new(&alone.path, 8787);
+    alone.state.tailnet.live();
+    let (status, answer) = call(alone.app(), "POST", "/api/peers/invite", invite.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (url, code) = (
+        "https://here.tail1.ts.net/",
+        answer["code"].as_str().unwrap(),
+    );
+    let link = format!("{url}#tendly-pair={code}");
+    assert_eq!(
+        (&answer["url"], &answer["link"]),
+        (&json!(url), &json!(link))
+    );
+    assert_eq!(
+        answer["links"],
+        json!([{ "kind": "tailnet", "url": url, "link": link }])
+    );
+    assert_eq!(answer["loopback_only"], true);
+
+    // Listening on the LAN as well, a page open at localhost has both.
+    let mut both = Fixture::new("192.168.0.5:8787".parse().unwrap(), Some("there-token"));
+    both.state.tailnet = crate::tailscale::Tailnet::new(&both.path, 8787);
+    both.state.tailnet.live();
+    let at = "192.168.0.5:8787".parse().unwrap();
+    let (status, answer) = call_on(&both, at, "POST", "/api/peers/invite", invite).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let code = answer["code"].as_str().unwrap();
+    let links = answer["links"].as_array().unwrap();
+    let kinds: Vec<_> = links.iter().map(|link| &link["kind"]).collect();
+    assert_eq!(kinds, ["lan", "tailnet"]);
+    assert_eq!(links[0]["url"], "http://192.168.0.5:8787/");
+    for link in links {
+        let ends = format!("#tendly-pair={code}");
+        assert!(link["link"].as_str().unwrap().ends_with(&ends), "{link}");
+    }
+    assert_eq!(answer["url"], url, "the one it always was");
+    assert_eq!(answer["loopback_only"], false);
+}
+
+#[tokio::test]
+async fn a_machine_on_this_lan_is_said_to_come_back_only_over_tailscale_when_it_is_so() {
+    let (there, _, main) = proving().await;
+    let (lan, server) = serve_at(&there, 0).await;
+    let mut here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    here.state.tailnet = crate::tailscale::Tailnet::new(&here.path, 8787);
+    let (id, _) = paired(&here, &there, lan, peers::Grant::View).await;
+    // Met nowhere near, there is nothing to say of it.
+    here.state.tailnet.live();
+    assert_eq!(listed(&here).await["back_by_tailnet"], false);
+    // As if paired at its LAN address, served on loopback here.
+    here.state.peers.amend(id.parse().unwrap(), move |peer| {
+        peer.url = Some("http://192.168.0.9:1/".into());
+        peer.lan = Some(format!("http://{lan}/"));
+    });
+    let peer = listed(&here).await;
+    assert_eq!(
+        (&peer["online"], &peer["back_by_tailnet"]),
+        (&json!(true), &json!(true)),
+        "{peer}"
+    );
+    assert_eq!(peer["loopback_only"], false, "{peer}");
+    // Without Tailscale it cannot come back at all, which is another matter.
+    here.state.tailnet = crate::tailscale::Tailnet::new(&here.path, 8787);
+    assert_eq!(listed(&here).await["back_by_tailnet"], false);
+    stop(server).await;
+    stop(main).await;
+}
+
+#[tokio::test]
+async fn a_listing_says_that_a_machine_listens_on_itself_only_when_it_said_so() {
+    let listener = listen(SocketAddr::from(([127, 0, 0, 1], 0))).await;
+    let address = listener.local_addr().unwrap();
+    // On loopback only, and served with the channel its word is proved on.
+    let there = Fixture::new(address, Some("there-token"));
+    let app = crate::peer_route::listening(there.app());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    paired(&here, &there, address, peers::Grant::View).await;
+    here.state.peers.take_as_tailnet(only(&here).url.unwrap());
+    let peer = listed(&here).await;
+    assert_eq!(
+        (&peer["online"], &peer["via"]),
+        (&json!(true), &json!("tailnet")),
+        "{peer}"
+    );
+    assert_eq!(
+        (&peer["loopback_only"], &peer["back_by_tailnet"]),
+        (&json!(true), &json!(false)),
+        "{peer}"
+    );
+    stop(server).await;
+}
+
+#[tokio::test]
+async fn an_invite_spent_through_one_link_is_spent_for_the_others() {
+    let (mut there, address) = serve(Some("there-token")).await;
+    there.state.tailnet = crate::tailscale::Tailnet::new(&there.path, address.port());
+    there.state.tailnet.live();
+    let body = json!({ "grant": "view", "origin": "http://192.168.0.9:8787" });
+    let (status, invite) = call_on(&there, address, "POST", "/api/peers/invite", body).await;
+    assert_eq!(status, StatusCode::OK, "{invite}");
+    let links = invite["links"].as_array().unwrap();
+    assert_eq!(links.len(), 2, "{invite}");
+    // Neither address leads anywhere in a test: each link's code is used here.
+    let mut answers = Vec::new();
+    for link in links {
+        let (_, code) = link["link"].as_str().unwrap().split_once('#').unwrap();
+        let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+        let body = json!({ "invite": format!("http://{address}/#{code}"), "grant": "view" });
+        let (status, answer) = call(here.app(), "POST", "/api/peers", body).await;
+        answers.push((status.is_success(), answer));
+    }
+    assert!(answers[0].0 && !answers[1].0, "{answers:?}");
+    let refused = answers[1].1["error"].as_str().unwrap();
+    assert!(refused.contains("invite"), "{refused}");
+    assert_eq!(there.state.peers.list().len(), 1);
+}

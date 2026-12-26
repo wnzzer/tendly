@@ -3487,9 +3487,21 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Pairing did not go through": "没有配对成功",
   "Machines on your tailnet": "你 tailnet 上的机器",
   "Once paired, it may do this here": "配对后，它在本机可以",
-  "Pairing with this link lets that machine: {grant}": "用这条链接配对后，那台机器在本机可以：{grant}",
+  "Pairing with this invite lets that machine: {grant}": "用这份邀请配对后，那台机器在本机可以：{grant}",
+  "Public address": "公开地址",
+  "On the same LAN": "同一内网",
+  "Over Tailscale": "经 Tailscale",
+  "The address open here": "当前打开的地址",
+  "All of these are one invite: use the one that machine can reach. The first use spends it.":
+    "这些链接是同一份邀请，选那台机器能访问的一条即可；用过一次后全部失效。",
+  "There is no LAN link, as this machine listens on itself only. To have one, put lan = true in config.toml in the state directory (~/.tendly unless set otherwise), then run tendly restart in a terminal of that machine itself, not in one opened in Tendly; where it is not installed as a service, stopping it and starting it there with tendly --lan does as well. A restart stops the sessions that are running.":
+    "这台机器只监听本机，所以没有内网链接。要开启，请在状态目录（默认 ~/.tendly）的 config.toml 里写 lan = true，然后在这台机器的系统终端（不是在 Tendly 里打开的终端）运行 tendly restart；没有安装成系统服务的，也可以停止后在那里用 tendly --lan 启动。重启会停掉正在运行的会话。",
+  "It listens on itself only, so the LAN does not reach it.": "它只监听本机，内网连不到。",
+  "This machine does not listen on the LAN, so for that one to connect back to it, Tailscale is the only way.":
+    "这台机器没有监听内网，对方要连回这台机器，只能经 Tailscale。",
   "Invite code": "邀请码",
-  "Or type the address and the code there:": "或在那台机器上填写地址和邀请码：",
+  "Or type an address there, the part of a link before #, and this code:":
+    "也可以在那台机器上填写地址（链接里 # 之前的部分）和邀请码：",
   "Pairing…": "配对中…",
   Pair: "配对",
   "Looking…": "查找中…",

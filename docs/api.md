@@ -562,7 +562,7 @@ Recording that payload requires adding a status line command to the Claude sessi
 GET    /api/peers                      this machine's name; each paired machine and whether it answers now
 POST   /api/peers                      { invite, grant } redeem another machine's invite link
                                        { url, grant, asked } or pair with a machine of the same Tailscale account
-POST   /api/peers/invite               { grant } a one-time invite link to this machine
+POST   /api/peers/invite               { grant } a one-time invite to this machine, with a link for each of its addresses
 PUT    /api/peers/{id}                 { grant } what that machine may do here
 DELETE /api/peers/{id}                 unpair, on both sides
 GET    /api/peers/{id}/sessions        its workspaces and sessions
@@ -575,7 +575,9 @@ GET    /api/peers/discover             machines on the tailnet, whether they run
 
 Requires `peers`. `grant` is `view`, `spawn` or `control`; `granted` in a listing is what the other machine allows this one. Machines call each other under `/api/peer/` (`pair`, `channel`, `hello`, `granted`, `unpair`, `sessions`, `ticket`, `call`) with `X-Tendly-Client: peer` and the key the called machine issued; nothing else accepts that key. `POST /api/auth` takes `{ ticket }` as well as `{ token }`. See [Security → Paired machines](security.md#paired-machines).
 
-In a listing, `url` is the address in use just now and `via` what it is (`lan`, `tailnet` or `other`); while the machine does not answer, `via` is absent and `url` is the one it is known by. `PUT` answers with both, or with neither when the machine was not reached. `hello` and `sessions` answer with the called machine's `url` and `lan`, and `set` when `url` is its `TENDLY_PUBLIC_URL`; a caller says with `X-Tendly-Channel` that it takes channels, as `channel` in the answer to `pair` does, and names its own LAN address in `X-Tendly-Lan` (empty for none); older versions ignore all of these, and `peer_api` stays 1.
+An invite answers with `code`, `expires_in` (seconds), `links`, one `{ kind, url, link }` for each address (`public`, `lan`, `tailnet`, or `page` for the one the page is open at when it is none of these), all with the same code, and `loopback_only`, whether this machine listens on loopback only and so has no LAN link. `url` and `link` are the preferred one of them.
+
+In a listing, `url` is the address in use just now and `via` what it is (`lan`, `tailnet` or `other`); while the machine does not answer, `via` is absent and `url` is the one it is known by. `loopback_only` is true when it is reached over the tailnet and said itself that it listens on loopback only; `back_by_tailnet` when the address in use, or the one it was paired at, is on a LAN, this machine listens on loopback only with no `TENDLY_PUBLIC_URL`, and its tailnet address is published. The tailnet is then the only way back there may be; it does not say that the other machine can use it. `PUT` answers with both, or with neither when the machine was not reached. `hello` and `sessions` answer with the called machine's `url` and `lan`, and `set` when `url` is its `TENDLY_PUBLIC_URL`; a caller says with `X-Tendly-Channel` that it takes channels, as `channel` in the answer to `pair` does, and names its own LAN address in `X-Tendly-Lan` (empty for none); older versions ignore all of these, and `peer_api` stays 1.
 
 ## Updates
 

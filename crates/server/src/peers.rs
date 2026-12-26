@@ -176,10 +176,21 @@ struct Inner {
     lines: peer_route::Lines,
     /// The app itself, which `peer_proxy` hands what it lets through to.
     app: std::sync::OnceLock<Router>,
+    /// An address a test has [`Peers::via`] call the tailnet's: it has no
+    /// tailnet to reach a machine over.
+    #[cfg(test)]
+    as_tailnet: std::sync::OnceLock<String>,
 }
 
 #[derive(Clone, Default)]
 pub struct Peers(Arc<Inner>);
+
+#[cfg(test)]
+impl Peers {
+    pub(crate) fn take_as_tailnet(&self, base: String) {
+        self.0.as_tailnet.set(base).expect("set once");
+    }
+}
 
 fn secret(prefix: &str) -> String {
     format!(
@@ -439,6 +450,10 @@ impl Peers {
 
     /// What to call the way it is reached.
     fn via(&self, peer: &Peer, base: &str) -> &'static str {
+        #[cfg(test)]
+        if self.0.as_tailnet.get().is_some_and(|stands| stands == base) {
+            return "tailnet";
+        }
         // A name on the LAN is one all the same: it was met there.
         match peer_route::kind(base) {
             "other" if self.lines().met_at(peer.id, base) => "lan",
@@ -524,6 +539,37 @@ fn invite_url(
         Some(_) => choose_url(configured, None, None, page),
         None => choose_url(configured, tailnet, None, page),
     }
+}
+
+/// Every address an invite may lead to, each with what it is: the one the
+/// person set, the LAN's (`lan`, or the one the page is open at), the
+/// tailnet's; and the page's own (`page`) when that is all there is or is what
+/// [`invite_url`] has. That one comes first in the answer, and is in the list.
+fn invite_urls(
+    configured: Option<String>,
+    tailnet: Option<String>,
+    lan: Option<String>,
+    page: Option<&str>,
+) -> Option<(String, Vec<(&'static str, String)>)> {
+    let open_at = page
+        .filter(|page| peer_route::lan_ip(page).is_some())
+        .and_then(|page| choose_url(None, None, None, Some(page)));
+    let lan = open_at.or(lan);
+    let first = invite_url(configured.clone(), tailnet.clone(), page).or_else(|| lan.clone())?;
+    let mut all: Vec<(&'static str, String)> = Vec::new();
+    for (kind, url) in [("public", configured), ("lan", lan), ("tailnet", tailnet)] {
+        if let Some(url) = url.filter(|url| all.iter().all(|(_, known)| known != url)) {
+            all.push((kind, url));
+        }
+    }
+    if all.iter().all(|(_, known)| *known != first) {
+        let kind = match peer_route::kind(&first) {
+            "other" => "page",
+            kind => kind,
+        };
+        all.insert(0, (kind, first.clone()));
+    }
+    Some((first, all))
 }
 
 /// What the person set, else the tailnet's when it is published, else the
@@ -865,7 +911,18 @@ async fn glance(state: &AppState, peer: Peer) -> Value {
             out["online"] = json!(true);
             // The way it is reached just now, which is what the page shows.
             out["url"] = json!(route.base);
-            out["via"] = json!(state.peers.via(&peer, &route.base));
+            let via = state.peers.via(&peer, &route.base);
+            out["via"] = json!(via);
+            // Why it is not reached on the LAN, when it said so itself.
+            out["loopback_only"] =
+                json!(via == "tailnet" && peer_route::says_loopback_only(&route, &hello));
+            // The two share a LAN, and yet it cannot come back that way.
+            let near = via == "lan"
+                || peer
+                    .url
+                    .as_deref()
+                    .is_some_and(|url| state.peers.via(&peer, url) == "lan");
+            out["back_by_tailnet"] = json!(near && peer_route::only_by_tailnet(state));
             out["version"] = hello["version"].clone();
             let granted = serde_json::from_value::<Grant>(hello["grant"].clone()).ok();
             let name = hello["name"].as_str().map(str::to_owned);
@@ -941,9 +998,10 @@ async fn invite(
     State(state): State<AppState>,
     Json(input): Json<InviteInput>,
 ) -> Result<Json<Value>> {
-    let Some(url) = invite_url(
+    let Some((url, all)) = invite_urls(
         configured_url(),
         state.tailnet.published_url(),
+        peer_route::listening_lan(&state.security),
         input.origin.as_deref(),
     ) else {
         return Err(ApiError::conflict(
@@ -951,10 +1009,19 @@ async fn invite(
         ));
     };
     let code = state.peers.invite(input.grant);
+    let link = |url: &str| format!("{url}#{INVITE_FRAGMENT}={code}");
+    let links: Vec<Value> = all
+        .iter()
+        .map(|(kind, url)| json!({ "kind": kind, "url": url, "link": link(url) }))
+        .collect();
     Ok(Json(json!({
-        "link": format!("{url}#{INVITE_FRAGMENT}={code}"),
+        "link": link(&url),
         "code": code,
         "url": url,
+        // The same invite at each address this machine has.
+        "links": links,
+        // Why there may be no LAN one among them.
+        "loopback_only": !state.security.listens_beyond_loopback(),
         "expires_in": INVITE_LIFETIME.as_secs(),
     })))
 }
@@ -2086,6 +2153,64 @@ mod tests {
         assert_eq!(invite_url(None, None, Some("http://localhost:28789")), None);
         let set = || Some("https://tendly.example.com/".to_owned());
         assert_eq!(invite_url(set(), tailnet(), page), set());
+    }
+
+    #[test]
+    fn an_invite_has_a_link_for_every_address_there_is() {
+        let (lan, tailnet) = ("http://192.168.0.5:28789/", "https://mac.tail1.ts.net/");
+        let set = "https://tendly.example.com/";
+        let (local, at_lan) = ("http://localhost:28789", "http://192.168.0.5:28789");
+        let urls = |set: Option<&str>, tailnet: Option<&str>, lan: Option<&str>, page: &str| {
+            let own = |url: Option<&str>| url.map(str::to_owned);
+            invite_urls(own(set), own(tailnet), own(lan), Some(page))
+        };
+        let is = |first: &str, all: &[(&'static str, &str)]| {
+            let all = all.iter().map(|(kind, url)| (*kind, (*url).to_owned()));
+            Some((first.to_owned(), all.collect::<Vec<_>>()))
+        };
+        // Listening on loopback, with and without Tailscale.
+        assert_eq!(
+            urls(None, Some(tailnet), None, local),
+            is(tailnet, &[("tailnet", tailnet)])
+        );
+        assert_eq!(urls(None, None, None, local), None);
+        // On the LAN alone, wherever the page is open.
+        for page in [local, at_lan] {
+            assert_eq!(urls(None, None, Some(lan), page), is(lan, &[("lan", lan)]));
+        }
+        // Both; the first is as it was when there was one link only.
+        let both = [("lan", lan), ("tailnet", tailnet)];
+        assert_eq!(
+            urls(None, Some(tailnet), Some(lan), local),
+            is(tailnet, &both)
+        );
+        assert_eq!(urls(None, Some(tailnet), Some(lan), at_lan), is(lan, &both));
+        // With one set, which goes first; and once only when it is another too.
+        assert_eq!(
+            urls(Some(set), Some(tailnet), Some(lan), at_lan),
+            is(set, &[("public", set), both[0], both[1]])
+        );
+        assert_eq!(
+            urls(Some(lan), None, Some(lan), local),
+            is(lan, &[("public", lan)])
+        );
+        // The address the page is open at says which of the LAN's works.
+        let other = "http://10.0.0.5:28789/";
+        assert_eq!(
+            urls(None, None, Some(lan), "http://10.0.0.5:28789"),
+            is(other, &[("lan", other)])
+        );
+        // Open at a name nothing here knows, that stays the first.
+        let named = "http://box.local:28789/";
+        assert_eq!(
+            urls(None, None, Some(lan), "http://box.local:28789"),
+            is(named, &[("page", named), ("lan", lan)])
+        );
+        let tail_ip = "http://100.64.0.1:28789/";
+        assert_eq!(
+            urls(None, None, None, "http://100.64.0.1:28789"),
+            is(tail_ip, &[("tailnet", tail_ip)])
+        );
     }
 
     #[test]

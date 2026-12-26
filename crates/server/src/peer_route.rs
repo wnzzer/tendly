@@ -148,6 +148,82 @@ pub(crate) fn local_ip(to: IpAddr) -> Option<IpAddr> {
     Some(socket.local_addr().ok()?.ip())
 }
 
+/// Interfaces of tunnels, containers and virtual machines on this one: another
+/// machine on the network reaches none of their addresses.
+const VIRTUAL: [&str; 23] = [
+    "docker",
+    "podman",
+    "lxc",
+    "lxd",
+    "bridge",
+    "veth",
+    "virbr",
+    "vmnet",
+    "vboxnet",
+    "vmware",
+    "virtualbox",
+    "cni",
+    "flannel",
+    "utun",
+    "tun",
+    "tap",
+    "wg",
+    "tailscale",
+    "ppp",
+    "ipsec",
+    "nordlynx",
+    "zt",
+    "zerotier",
+];
+
+/// Whether an interface of this name is one of those.
+fn is_virtual(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    // Windows: an external Hyper-V switch is where this machine's LAN address
+    // is; the switches Hyper-V, WSL and Docker make for themselves are not.
+    if let Some(switch) = name.strip_prefix("vethernet (") {
+        return ["default switch", "wsl", "dockernat", "nat)"]
+            .iter()
+            .any(|own| switch.starts_with(own));
+    }
+    // Docker names a network's bridge `br-` and 12 hex digits; `br-lan` and the
+    // like are real ones.
+    let docker = name
+        .strip_prefix("br-")
+        .is_some_and(|id| id.len() == 12 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    docker || VIRTUAL.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// This server's address on the LAN when no other machine there is known yet,
+/// as for an invite; `None` when it does not listen on one.
+pub(crate) fn listening_lan(security: &crate::security::Security) -> Option<String> {
+    if !security.listens_beyond_loopback() {
+        return None;
+    }
+    if !security.bound().is_unspecified() {
+        return security.lan_url(security.bound());
+    }
+    let networks = sysinfo::Networks::new_with_refreshed_list();
+    let own = networks.iter().flat_map(|(name, network)| {
+        let own = network.ip_networks().iter();
+        own.map(move |own| (name.as_str(), own.addr))
+    });
+    // The way out of this network: documentation addresses, which nobody has.
+    let out = local_ip(IpAddr::from([192, 0, 2, 1]));
+    security.lan_url(pick_lan(own, out)?)
+}
+
+/// Of this machine's own addresses, the one others on the LAN have most likely
+/// a way to: the one it goes `out` from, when that is one.
+fn pick_lan<'a>(
+    own: impl Iterator<Item = (&'a str, IpAddr)>,
+    out: Option<IpAddr>,
+) -> Option<IpAddr> {
+    own.filter(|(name, ip)| is_lan(*ip) && !is_virtual(name))
+        .map(|(_, ip)| ip)
+        .min_by_key(|ip| (Some(*ip) != out, ip.is_ipv6(), *ip))
+}
+
 fn local_toward(base: &str) -> Option<IpAddr> {
     local_ip(literal(&url::Url::parse(base).ok()?)?)
 }
@@ -577,6 +653,23 @@ pub(crate) fn told(state: &AppState, peer: &Peer) -> Told {
         .map_or(Told::Unknown, Told::At)
 }
 
+/// Whether an answer that came the way `route` says has it that the machine
+/// listens on loopback only: it has no LAN address, and nobody set another for
+/// it. An older version says nothing of either.
+pub(crate) fn says_loopback_only(route: &Route, answer: &Value) -> bool {
+    (route.proved || !plain(&route.base))
+        && answer.get("lan").is_some_and(Value::is_null)
+        && answer["set"] == Value::Bool(false)
+}
+
+/// Whether another machine has only the tailnet to reach this one by: it
+/// listens on loopback, and no address is set for it.
+pub(crate) fn only_by_tailnet(state: &AppState) -> bool {
+    !state.security.listens_beyond_loopback()
+        && crate::peers::configured_url().is_none()
+        && state.tailnet.published_url().is_some()
+}
+
 /// Add this machine's addresses to an answer. `lan` is left out when there is
 /// nothing to say, and null when it has none.
 pub(crate) fn introduce(state: &AppState, peer: &Peer, answer: &mut Value) {
@@ -902,6 +995,135 @@ mod tests {
             assert_eq!(kind(url), is, "{url}");
             assert_eq!(lan_ip(url).is_some(), is == "lan", "{url}");
         }
+    }
+
+    #[test]
+    fn the_lan_address_of_an_invite_is_the_one_others_have_a_way_to() {
+        let ip = |ip: &str| ip.parse::<IpAddr>().unwrap();
+        let own = [
+            ("lo", ip("127.0.0.1")),
+            ("docker0", ip("172.17.0.1")),
+            ("utun4", ip("10.8.0.2")),
+            ("utun5", ip("100.64.0.1")),
+            ("en0", ip("fd12::5")),
+            ("en0", ip("192.168.0.5")),
+            ("en1", ip("192.168.0.7")),
+        ];
+        let pick = |out: Option<&str>| pick_lan(own.into_iter(), out.map(ip));
+        assert_eq!(pick(Some("192.168.0.7")), Some(ip("192.168.0.7")));
+        assert_eq!(pick(None), Some(ip("192.168.0.5")), "no way out at all");
+        assert_eq!(pick(Some("10.8.0.2")), Some(ip("192.168.0.5")), "a VPN");
+        assert_eq!(pick(Some("100.64.0.1")), Some(ip("192.168.0.5")));
+        assert_eq!(pick_lan(own[..4].iter().copied(), None), None);
+    }
+
+    #[test]
+    fn no_interface_of_a_tunnel_or_a_virtual_machine_gives_the_lan_address() {
+        let vpn: IpAddr = "10.8.0.2".parse().unwrap();
+        let lan: IpAddr = "192.168.0.5".parse().unwrap();
+        // Whether an address on `name` is taken, going out from it or not.
+        let taken = |name: &str| {
+            let alone = pick_lan([(name, vpn)].into_iter(), Some(vpn));
+            let beside = pick_lan([(name, vpn), ("en0", lan)].into_iter(), Some(vpn));
+            assert_eq!(
+                beside,
+                Some(if alone.is_some() { vpn } else { lan }),
+                "{name}"
+            );
+            alone.is_some()
+        };
+        for name in [
+            "ppp0",
+            "ipsec0",
+            "nordlynx",
+            "ztabcd1234",
+            "ZeroTier One [abcdef]",
+            "wg0",
+            "tun0",
+            "tap0",
+            "utun4",
+            "Tailscale",
+            "docker0",
+            "br-0123456789ab",
+            "podman0",
+            "cni-podman0",
+            "lxcbr0",
+            "lxdbr0",
+            "virbr0",
+            "veth1a2b3c4",
+            "vethXy12Ab",
+            "bridge100",
+            "vmnet8",
+            "VMware Network Adapter VMnet8",
+            "VirtualBox Host-Only Network",
+            "vEthernet (Default Switch)",
+            "vEthernet (WSL)",
+            "vEthernet (WSL (Hyper-V firewall))",
+            "vEthernet (DockerNAT)",
+            "vEthernet (nat)",
+        ] {
+            assert!(!taken(name), "{name}");
+        }
+        for name in [
+            "eth0",
+            "enp3s0",
+            "wlan0",
+            "br0",
+            "br-lan",
+            "br-guest",
+            "Ethernet",
+            "Wi-Fi",
+            "以太网",
+            "vEthernet (External Switch)",
+            "vEthernet (外部交换机)",
+        ] {
+            assert!(taken(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_invite_has_a_lan_address_only_where_the_server_listens() {
+        let lan = |bound: &str| {
+            listening_lan(&crate::security::Security::for_test(
+                bound.parse().unwrap(),
+                Some("t"),
+            ))
+        };
+        assert_eq!(lan("127.0.0.1:4000"), None);
+        assert_eq!(lan("100.64.0.1:4000"), None, "Tailscale's");
+        assert_eq!(
+            lan("192.168.0.5:4000").as_deref(),
+            Some("http://192.168.0.5:4000/")
+        );
+        // Whatever network this runs on, it is a LAN's or none.
+        assert!(lan("0.0.0.0:4000").is_none_or(|url| lan_ip(&url).is_some()));
+    }
+
+    #[test]
+    fn only_a_machine_that_says_so_is_taken_to_listen_on_loopback() {
+        let says = |base: &str, proved: bool, answer: Value| {
+            let route = Route {
+                base: base.into(),
+                secret: String::new(),
+                channel: None,
+                proved,
+            };
+            says_loopback_only(&route, &answer)
+        };
+        let alone = || json!({ "lan": null, "set": false });
+        assert!(says("https://box.tail1.ts.net/", false, alone()));
+        assert!(says("http://100.64.0.9:1/", true, alone()));
+        assert!(
+            !says("http://100.64.0.9:1/", false, alone()),
+            "anyone's word"
+        );
+        let tailnet = |answer| says("https://box.tail1.ts.net/", false, answer);
+        assert!(!tailnet(json!({})), "an older version");
+        assert!(!tailnet(json!({ "set": false })), "not met on a LAN");
+        assert!(!tailnet(json!({ "lan": null, "set": true })), "one is set");
+        assert!(!tailnet(
+            json!({ "lan": "http://192.168.0.9:1/", "set": false })
+        ));
     }
 
     #[test]

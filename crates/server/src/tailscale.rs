@@ -845,6 +845,13 @@ impl Tailnet {
             ..Machine::default()
         });
     }
+
+    /// As if it were published, as `here.tail1.ts.net`.
+    #[cfg(test)]
+    pub fn live(&self) {
+        self.signed_in_as("me@example.com");
+        self.current().phase = Phase::Live;
+    }
 }
 
 fn save(state_dir: &Path, change: impl FnOnce(&mut Saved)) {

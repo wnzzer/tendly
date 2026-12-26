@@ -4,7 +4,10 @@ import {
   GRANTS,
   GRANT_LABELS,
   GRANT_NOTES,
+  INVITE_LINK_LABELS,
   foundAction,
+  inviteLinks,
+  lacksLan,
   looksLikeAddress,
   looksLikeInvite,
   pairProblem,
@@ -12,6 +15,7 @@ import {
   reachedAt,
   readyToPair,
   remoteState,
+  routeNotes,
   REMOTE_STATE_LABELS,
   sidebarMachine,
   splitInvite,
@@ -246,4 +250,36 @@ test("a machine is shown at the address it is reached at, and what that is", () 
   // Not answering, or from an older server: the address alone.
   assert.equal(said("http://192.168.0.5:28789/"), "192.168.0.5:28789");
   assert.equal(said(null), null);
+});
+
+test("an invite shows every link it came with, and says why there is no LAN one", () => {
+  const at = (kind, url) => ({ kind, url, link: `${url}#tendly-pair=AB12CD34EF56` });
+  const lan = at("lan", "http://192.168.0.5:28789/"),
+    tailnet = at("tailnet", "https://mac.tail1.ts.net/"),
+    set = at("public", "https://tendly.example.com/");
+  const invite = (links, loopback_only) => ({
+    ...links[0],
+    code: "AB12CD34EF56",
+    expires_in: 600,
+    links,
+    loopback_only,
+  });
+  assert.deepEqual(inviteLinks(invite([lan, tailnet], false)), [lan, tailnet]);
+  assert.equal(lacksLan(invite([tailnet], true)), true);
+  assert.equal(lacksLan(invite([tailnet], false)), false, "it listens, on no LAN: that is not the reason");
+  assert.equal(lacksLan(invite([lan, tailnet], false)), false);
+  assert.equal(lacksLan(invite([set, tailnet], true)), false, "one was set on purpose");
+  // An older server.
+  const { url, link } = lan;
+  const older = { url, link, code: "AB12CD34EF56", expires_in: 600 };
+  assert.deepEqual(inviteLinks(older), [{ url, link }]);
+  assert.equal(lacksLan(older), false);
+  for (const label of Object.values(INVITE_LINK_LABELS)) assert.ok(zhCN[label], label);
+});
+
+test("why a machine is reached over Tailscale is said only when it is known", () => {
+  const said = peer => routeNotes(peer).map(note => zhCN[note]);
+  assert.deepEqual(said({ loopback_only: true, back_by_tailnet: false }), ["它只监听本机，内网连不到。"]);
+  assert.deepEqual(said({ back_by_tailnet: true }), ["这台机器没有监听内网，对方要连回这台机器，只能经 Tailscale。"]);
+  assert.deepEqual(said({}), []);
 });
