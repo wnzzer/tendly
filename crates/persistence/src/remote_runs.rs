@@ -75,18 +75,28 @@ pub enum RemoteDelivery {
     Delivered,
     /// The client could not take it; the same message may be sent again.
     Failed,
+    /// Tendly ended while it was handed over, so the client may have it. It
+    /// is not sent again.
+    Uncertain,
     /// The run was cancelled first.
     Withdrawn,
 }
 
 impl RemoteDelivery {
-    const ALL: [Self; 4] = [Self::Queued, Self::Delivered, Self::Failed, Self::Withdrawn];
+    const ALL: [Self; 5] = [
+        Self::Queued,
+        Self::Delivered,
+        Self::Failed,
+        Self::Uncertain,
+        Self::Withdrawn,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
             Self::Delivered => "delivered",
             Self::Failed => "failed",
+            Self::Uncertain => "uncertain",
             Self::Withdrawn => "withdrawn",
         }
     }

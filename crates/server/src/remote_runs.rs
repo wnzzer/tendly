@@ -1121,7 +1121,7 @@ pub(crate) async fn reconcile_after_restart(state: &AppState) -> std::result::Re
         store.fail_unfinished_remote_starts("That machine restarted before the run had started")?;
         for id in store.runs_with_queued_messages()? {
             if let Some(session) = store.remote_run(id)?.and_then(|run| run.session_id) {
-                fail_untaken(store, id, session)?;
+                settle_tried(store, id, session)?;
             }
         }
         Ok(())
@@ -1246,12 +1246,18 @@ async fn standing(state: &AppState, run: &RemoteRun) -> std::result::Result<Stan
         return Ok(Standing::is("running"));
     }
     // What it says of itself is from before a message it never got.
-    if !undelivered(&messages).is_empty() {
-        return Ok(Standing {
-            status: "delivery_failed",
-            reason: None,
-            last_turn: Some(ended),
-        });
+    let missed = [
+        (RemoteDelivery::Failed, "delivery_failed"),
+        (RemoteDelivery::Uncertain, "delivery_uncertain"),
+    ];
+    for (delivery, status) in missed {
+        if !undelivered(&messages, delivery).is_empty() {
+            return Ok(Standing {
+                status,
+                reason: None,
+                last_turn: Some(ended),
+            });
+        }
     }
     // A question is open until something was said after it, from there or by
     // the person here.
@@ -1276,9 +1282,9 @@ async fn standing(state: &AppState, run: &RemoteRun) -> std::result::Result<Stan
     })
 }
 
-/// The messages the worker could not be given and nobody has dealt with since:
-/// one sent after that failed, and delivered, is taken to stand in for it.
-fn undelivered(messages: &[RemoteMessage]) -> Vec<&RemoteMessage> {
+/// The messages with this unhappy `delivery` that nobody has dealt with since:
+/// one sent after that, and delivered, is taken to stand in for it.
+fn undelivered(messages: &[RemoteMessage], delivery: RemoteDelivery) -> Vec<&RemoteMessage> {
     let since = |failed: &RemoteMessage| {
         messages.iter().any(|message| {
             message.delivery == RemoteDelivery::Delivered && message.created_at > failed.updated_at
@@ -1286,7 +1292,7 @@ fn undelivered(messages: &[RemoteMessage]) -> Vec<&RemoteMessage> {
     };
     messages
         .iter()
-        .filter(|message| message.delivery == RemoteDelivery::Failed && !since(message))
+        .filter(|message| message.delivery == delivery && !since(message))
         .collect()
 }
 
@@ -1419,10 +1425,12 @@ async fn view(state: &AppState, run: &RemoteRun) -> Result<Value> {
         .iter()
         .filter(|message| message.delivery == RemoteDelivery::Queued)
         .count();
-    let failed: Vec<Value> = undelivered(&messages)
-        .into_iter()
-        .map(|message| json!({ "message_id": message.message_id, "error": message.error }))
-        .collect();
+    let missed = |delivery| -> Vec<Value> {
+        undelivered(&messages, delivery)
+            .into_iter()
+            .map(|message| json!({ "message_id": message.message_id, "error": message.error }))
+            .collect()
+    };
     let mut notes = run.notes.clone();
     notes["revision"] = json!(run.notes_revision);
     let mut view = json!({
@@ -1444,7 +1452,8 @@ async fn view(state: &AppState, run: &RemoteRun) -> Result<Value> {
         "phase": run.phase,
         "notes": notes,
         "queued_messages": queued,
-        "failed_messages": failed,
+        "failed_messages": missed(RemoteDelivery::Failed),
+        "uncertain_messages": missed(RemoteDelivery::Uncertain),
         "acknowledged": run.acknowledged_at.is_some(),
         "cleaned": run.cleaned_at.is_some(),
     });
@@ -1655,6 +1664,14 @@ struct MessageBody {
     resume: bool,
 }
 
+/// The worker may have a message already, so it is not sent again.
+fn uncertain() -> Refusal {
+    Refusal::conflict(
+        "delivery_uncertain",
+        "Tendly ended there while this message was handed over, and it is not known whether the worker got it. It is not sent again. Look at what the run did, and to go on send a message with a new message_id",
+    )
+}
+
 fn cancelled() -> Refusal {
     Refusal::conflict("cancelled", "This run was cancelled")
 }
@@ -1709,6 +1726,9 @@ async fn send(state: &AppState, run: &RemoteRun, input: MessageBody) -> Result<R
         if known.delivery == RemoteDelivery::Delivered {
             return Ok(known.clone());
         }
+        if known.delivery == RemoteDelivery::Uncertain {
+            return Err(uncertain());
+        }
     }
     match run.state {
         RemoteRunState::Starting | RemoteRunState::Running => {}
@@ -1758,6 +1778,9 @@ async fn send(state: &AppState, run: &RemoteRun, input: MessageBody) -> Result<R
     let sent = db(state, move |store| store.remote_message(id, message))
         .await?
         .ok_or_else(no_run)?;
+    if sent.delivery == RemoteDelivery::Uncertain {
+        return Err(uncertain());
+    }
     if sent.delivery == RemoteDelivery::Failed {
         return Err(Refusal::conflict(
             "delivery_failed",
@@ -1781,15 +1804,15 @@ async fn in_its_worktree(state: &AppState, run: &RemoteRun) -> std::result::Resu
     Ok(session.is_some_and(|session| session.checkout_path.as_deref() == worktree.to_str()))
 }
 
-/// Why a message that is still queued did not reach the client although the
-/// conversation has it: this process, or the one before, tried to hand it over
-/// and did not get to record what came of that. None when it was not tried yet,
-/// or the client went to work on it.
-fn untaken(
+/// What became of a message that is still queued although the conversation has
+/// it: this process, or the one before, tried to hand it over and did not get to
+/// record what came of that. None when it was not tried yet, or the client went
+/// to work on it.
+fn tried(
     store: &tendly_persistence::Store,
     session: SessionId,
     sent_as: Uuid,
-) -> std::result::Result<Option<&'static str>, tendly_persistence::DbError> {
+) -> std::result::Result<Option<(RemoteDelivery, &'static str)>, tendly_persistence::DbError> {
     let sent_as = sent_as.to_string();
     if !store.chat_submitted(session, &sent_as)? {
         return Ok(None);
@@ -1808,10 +1831,17 @@ fn untaken(
                     if event["id"] == sent_as.as_str() {
                         return Ok(match (worked, failed) {
                             (true, _) => None,
-                            (false, true) => Some("The client could not take it"),
-                            (false, false) => {
-                                Some("Tendly ended there before the client was known to have it")
+                            // Only one that was turned away fails without
+                            // having run.
+                            (false, true) => {
+                                Some((RemoteDelivery::Failed, "The client could not take it"))
                             }
+                            // The same is left by one the client never got and
+                            // by one whose first event was not kept in time.
+                            (false, false) => Some((
+                                RemoteDelivery::Uncertain,
+                                "Tendly ended there before it was known whether the client got it",
+                            )),
                         });
                     }
                     (worked, failed) = (false, false);
@@ -1826,20 +1856,19 @@ fn untaken(
     }
 }
 
-/// Record the queued messages of a run that were tried and never reached the
-/// client as failed, which gives them another id to be sent again under. With
-/// the one they have, the conversation would take them for sent.
-fn fail_untaken(
+/// Record what became of a run's queued messages that were tried. One that
+/// failed gets another id to be sent again under, as the conversation would take
+/// it for sent with the one it has. One that may have arrived keeps its id.
+fn settle_tried(
     store: &tendly_persistence::Store,
     run: Uuid,
     session: SessionId,
 ) -> std::result::Result<(), tendly_persistence::DbError> {
     for message in store.remote_messages(run)? {
         if message.delivery == RemoteDelivery::Queued
-            && let Some(why) = untaken(store, session, message.sent_as)?
+            && let Some((delivery, why)) = tried(store, session, message.sent_as)?
         {
-            let failed = RemoteDelivery::Failed;
-            store.set_remote_delivery(run, message.message_id, failed, Some(why))?;
+            store.set_remote_delivery(run, message.message_id, delivery, Some(why))?;
         }
     }
     Ok(())
@@ -1862,7 +1891,7 @@ async fn deliver_next(
         return Ok(());
     }
     let messages = db(state, move |store| {
-        fail_untaken(store, id, session)?;
+        settle_tried(store, id, session)?;
         store.remote_messages(id)
     })
     .await?;

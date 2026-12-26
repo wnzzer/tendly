@@ -1805,57 +1805,112 @@ async fn a_message_cut_off_on_its_way_to_the_client_is_not_taken_for_delivered()
     let mut rig = Rig::on(peers::Grant::Spawn, Some(database)).await;
     let (run, session, _) = rig.finished("result").await;
     let path = format!("runs/{run}/messages");
-    // It ended before the failure was recorded with the message, or before
-    // anything was known: what the conversation has after it, and how it stands.
-    for (turn, status) in [
-        (Some("failed"), "delivery_failed"),
-        (None, "interrupted"),
-        (Some("running"), "interrupted"),
-    ] {
-        let id = Uuid::new_v4();
-        let text = format!("SIMULATE_APPROVAL {turn:?}");
-        let state = &rig.there.state;
-        state.store.queue_remote_message(run, id, &text).unwrap();
+    let tried = |rig: &Rig, id: Uuid, text: &str| {
+        let store = &rig.there.state.store;
+        store.queue_remote_message(run, id, text).unwrap();
         let system = tendly_domain::Ref::system();
-        state
-            .store
-            .submit_chat_message_from(session, &id.to_string(), &text, false, &system)
+        store
+            .submit_chat_message_from(session, &id.to_string(), text, false, &system)
             .unwrap();
-        if let Some(turn) = turn {
-            let turn = json!({ "type": "turn", "id": id, "status": turn });
-            crate::conversations::persist(state, session, turn)
-                .await
+    };
+    let said = |rig: &Rig, text: &str| {
+        let events = rig.there.state.store.conversation(session).unwrap().events;
+        events.iter().filter(|event| event["text"] == text).count()
+    };
+
+    // It ended before the failure was recorded with the message.
+    let id = Uuid::new_v4();
+    let text = "SIMULATE_APPROVAL turned away";
+    tried(&rig, id, text);
+    let turn = json!({ "type": "turn", "id": id, "status": "failed" });
+    crate::conversations::persist(&rig.there.state, session, turn)
+        .await
+        .unwrap();
+    rig.restart(database, true).await;
+    // Nothing sends it by itself.
+    crate::remote_runs::deliver_queued(&rig.there.state).await;
+    let view = rig.view(run).await;
+    assert_eq!(view["status"], "delivery_failed", "{view}");
+    assert_eq!(view["failed_messages"][0]["message_id"], json!(id));
+    assert_eq!(view["queued_messages"], 0);
+    let again = json!({ "message_id": id, "text": text });
+    let sent = rig.ok("POST", &path, again).await;
+    assert_eq!(sent["delivery"], "delivered");
+    // Only a client that got it asks for this.
+    rig.status(run, "waiting_for_approval").await;
+    rig.approve(session).await;
+    let view = rig.status(run, "finished").await;
+    assert_eq!(view["failed_messages"], json!([]));
+    assert_eq!(said(&rig, text), 2, "the try that failed and the one after");
+
+    // It ended before anything of the outcome was kept. Whether the client got
+    // it, as the second time, cannot be told from what is left.
+    for got in [false, true] {
+        let id = Uuid::new_v4();
+        let text = format!("SIMULATE_APPROVAL got {got}");
+        let message = json!({ "message_id": id, "text": text, "resume": true });
+        if got {
+            let sent = rig.ok("POST", &path, message.clone()).await;
+            assert_eq!(sent["delivery"], "delivered");
+            rig.status(run, "waiting_for_approval").await;
+            rig.restart(database, true).await;
+            let file = rusqlite::Connection::open(rig.there.path.join(database)).unwrap();
+            let lost = file
+                .execute(
+                    "DELETE FROM conversation_events WHERE session_id=?1 AND seq>
+                     (SELECT max(seq) FROM conversation_events WHERE session_id=?1
+                      AND event_json->>'type'='message' AND event_json->>'text'=?2)",
+                    [&session.to_string(), &text],
+                )
                 .unwrap();
+            assert!(lost > 0, "the client had begun");
+            file.execute(
+                "UPDATE remote_run_messages SET delivery='queued' WHERE message_id=?1",
+                [id.to_string()],
+            )
+            .unwrap();
+        } else {
+            tried(&rig, id, &text);
         }
         rig.restart(database, true).await;
-        let view = rig.view(run).await;
-        assert_eq!(view["status"], status, "{view}");
-        if turn == Some("running") {
-            // The client had it: it is not to be sent again.
-            assert_eq!(view["failed_messages"], json!([]), "{view}");
-            assert_eq!(view["queued_messages"], 1);
-            continue;
-        }
-        assert_eq!(view["failed_messages"][0]["message_id"], json!(id));
-        assert_eq!(view["queued_messages"], 0);
-        // Nothing sends it by itself.
         crate::remote_runs::deliver_queued(&rig.there.state).await;
-        assert_eq!(rig.view(run).await["status"], status);
+        let view = rig.view(run).await;
+        assert_eq!(view["status"], "interrupted", "{view}");
+        assert_eq!(view["uncertain_messages"][0]["message_id"], json!(id));
+        assert_eq!(view["failed_messages"], json!([]));
+        assert_eq!(view["queued_messages"], 0);
 
-        let again = json!({ "message_id": id, "text": text, "resume": turn.is_none() });
-        let sent = rig.ok("POST", &path, again).await;
-        assert_eq!(sent["delivery"], "delivered");
-        // Only a client that got it asks for this.
+        // Told so, and not given it a second time, however often it is sent.
+        for _ in 0..2 {
+            let refused = (409, "delivery_uncertain");
+            rig.refused("POST", &path, message.clone(), refused).await;
+        }
+        let chats = &rig.there.state.chats;
+        assert!(!chats.get(session).is_some_and(|chat| chat.running()));
+        assert_eq!(said(&rig, &text), 1);
+
+        // Another message is how it goes on.
+        let next = json!({ "message_id": Uuid::new_v4(), "resume": true,
+            "text": format!("SIMULATE_APPROVAL after {got}") });
+        assert_eq!(rig.ok("POST", &path, next).await["delivery"], "delivered");
         rig.status(run, "waiting_for_approval").await;
         rig.approve(session).await;
         let view = rig.status(run, "finished").await;
-        assert_eq!(view["failed_messages"], json!([]));
-        let events = rig.there.state.store.conversation(session).unwrap().events;
-        let times = events.iter().filter(|event| event["text"] == text).count();
-        assert_eq!(
-            times, 2,
-            "the try that was cut off and the one that was not"
-        );
+        assert_eq!(view["uncertain_messages"], json!([]));
+        assert_eq!(said(&rig, &text), 1);
     }
+
+    // The client was at work on it: nothing is uncertain.
+    let id = Uuid::new_v4();
+    tried(&rig, id, "SIMULATE_APPROVAL begun");
+    let turn = json!({ "type": "turn", "id": id, "status": "running" });
+    crate::conversations::persist(&rig.there.state, session, turn)
+        .await
+        .unwrap();
+    rig.restart(database, true).await;
+    let view = rig.view(run).await;
+    assert_eq!(view["status"], "interrupted", "{view}");
+    assert_eq!(view["failed_messages"], json!([]));
+    assert_eq!(view["uncertain_messages"], json!([]));
     rig.end().await;
 }

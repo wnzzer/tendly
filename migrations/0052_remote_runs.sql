@@ -46,7 +46,9 @@ CREATE TABLE IF NOT EXISTS remote_run_messages (
     -- The id it goes into the conversation under. A new one after each try the
     -- client never got: the conversation takes an id once, sent or not.
     sent_as TEXT NOT NULL,
-    delivery TEXT NOT NULL CHECK (delivery IN ('queued', 'delivered', 'failed', 'withdrawn')),
+    -- 'uncertain': handed over as Tendly ended, so the client may have it. It is
+    -- never sent again; its `sent_as` stays, which the conversation knows.
+    delivery TEXT NOT NULL CHECK (delivery IN ('queued', 'delivered', 'failed', 'uncertain', 'withdrawn')),
     error TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
