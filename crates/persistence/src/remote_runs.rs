@@ -97,10 +97,13 @@ pub struct RemoteMessage {
     pub run_id: Uuid,
     pub message_id: Uuid,
     pub text: String,
-    pub resume: bool,
+    /// The id it goes into the conversation under.
+    pub sent_as: Uuid,
     pub delivery: RemoteDelivery,
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// When its delivery last changed.
+    pub updated_at: DateTime<Utc>,
 }
 
 /// A report with what it said of the run.
@@ -123,7 +126,7 @@ pub enum RemoteStart {
 }
 
 const RUN_COLUMNS: &str = "id,peer_id,workspace_id,base_commit,request_hash,title,endpoint_id,session_id,branch,worktree,state,error,phase,notes,notes_revision,report_cursor,created_at,updated_at,acknowledged_at,cleaned_at,cut_off_at";
-const MESSAGE_COLUMNS: &str = "run_id,message_id,text,resume,delivery,error,created_at";
+const MESSAGE_COLUMNS: &str = "run_id,message_id,text,sent_as,delivery,error,created_at,updated_at";
 
 fn time(text: String) -> rusqlite::Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(&text)
@@ -176,13 +179,14 @@ fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteMessage> {
         run_id: parse_uuid(row.get(0)?)?,
         message_id: parse_uuid(row.get(1)?)?,
         text: row.get(2)?,
-        resume: row.get(3)?,
+        sent_as: parse_uuid(row.get(3)?)?,
         delivery: RemoteDelivery::ALL
             .into_iter()
             .find(|known| known.as_str() == delivery)
             .ok_or_else(|| unknown("delivery", &delivery))?,
         error: row.get(5)?,
         created_at: time(row.get(6)?)?,
+        updated_at: time(row.get(7)?)?,
     })
 }
 
@@ -386,8 +390,10 @@ impl Store {
         Ok(())
     }
 
-    /// Record a worker's report on its run, with the note and phase it came
-    /// with, all or nothing: a reader never sees one without the other.
+    /// Record a worker's report on its run, with the note, the phase and what
+    /// its question offers, all or nothing: a reader whose cursor passes it has
+    /// seen all of it.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_remote_report(
         &self,
         run: Uuid,
@@ -396,6 +402,7 @@ impl Store {
         phase: Option<&str>,
         endpoint_failure: Option<&str>,
         notes: Option<&ProgressUpdate>,
+        ask: Option<&NewAsk<'_>>,
     ) -> Result<AgentReport> {
         let mut connection = self.connection.lock().expect("sqlite lock");
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -404,6 +411,9 @@ impl Store {
             "INSERT INTO remote_run_reports (report_id,phase,endpoint_failure) VALUES (?1,?2,?3)",
             params![stored.id, phase, endpoint_failure],
         )?;
+        if let Some(ask) = ask {
+            crate::asks::insert_ask(&tx, stored.id, session, ask)?;
+        }
         tx.execute(
             "UPDATE remote_runs SET phase=coalesce(?2,phase),updated_at=?3 WHERE id=?1",
             params![run.to_string(), phase, now()],
@@ -463,20 +473,14 @@ impl Store {
 
     /// Keep a message for a run until it is delivered. One that failed before
     /// is queued again; one delivered or withdrawn stays that way.
-    pub fn queue_remote_message(
-        &self,
-        run: Uuid,
-        message: Uuid,
-        text: &str,
-        resume: bool,
-    ) -> Result<()> {
+    pub fn queue_remote_message(&self, run: Uuid, message: Uuid, text: &str) -> Result<()> {
         self.connection.lock().expect("sqlite lock").execute(
-            "INSERT INTO remote_run_messages (run_id,message_id,text,resume,delivery,created_at,updated_at)
-             VALUES (?1,?2,?3,?4,'queued',?5,?5)
+            "INSERT INTO remote_run_messages (run_id,message_id,text,sent_as,delivery,created_at,updated_at)
+             VALUES (?1,?2,?3,?2,'queued',?4,?4)
              ON CONFLICT(run_id,message_id) DO UPDATE
-             SET delivery='queued',error=NULL,resume=max(resume,excluded.resume),updated_at=excluded.updated_at
+             SET delivery='queued',error=NULL,updated_at=excluded.updated_at
              WHERE delivery IN ('queued','failed')",
-            params![run.to_string(), message.to_string(), text, resume, now()],
+            params![run.to_string(), message.to_string(), text, now()],
         )?;
         Ok(())
     }
@@ -518,6 +522,8 @@ impl Store {
     }
 
     /// Keep what became of a message. Once one is delivered the run goes on.
+    /// One that failed never reached the client, though the conversation may
+    /// have its id already: it is tried again under another.
     pub fn set_remote_delivery(
         &self,
         run: Uuid,
@@ -531,6 +537,16 @@ impl Store {
             "UPDATE remote_run_messages SET delivery=?3,error=?4,updated_at=?5 WHERE run_id=?1 AND message_id=?2",
             params![run.to_string(), message.to_string(), delivery.as_str(), error, now()],
         )?;
+        if delivery == RemoteDelivery::Failed {
+            tx.execute(
+                "UPDATE remote_run_messages SET sent_as=?3 WHERE run_id=?1 AND message_id=?2",
+                params![
+                    run.to_string(),
+                    message.to_string(),
+                    Uuid::new_v4().to_string()
+                ],
+            )?;
+        }
         if delivery == RemoteDelivery::Delivered {
             tx.execute(
                 "UPDATE remote_runs SET cut_off_at=NULL WHERE id=?1",

@@ -1,6 +1,7 @@
 //! Who holds a slot. The scheduler, the reviewer dispatch, the settings view
 //! and `tendly_status` all count with [`holders`], so the number on screen is
-//! the number a start is decided by.
+//! the number a start is decided by. Tickets worked on for another machine take
+//! slots of the same limits and are counted beside them (crate::remote_runs).
 //!
 //! A slot is held by a session that works: a running ticket's worker, a
 //! reviewer judging a round, and a worker of a ticket in review that repairs
@@ -326,22 +327,31 @@ pub(crate) struct InUse {
     reviews: usize,
     /// Of `total`, workers of tickets in review that repair or answer.
     repairs: usize,
+    /// Of `total`, tickets of other machines.
+    #[serde(skip_serializing_if = "is_zero")]
+    remote_runs: usize,
     by_endpoint: HashMap<Uuid, usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tickets: Option<Vec<Holder>>,
 }
 
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
 impl InUse {
-    pub(crate) fn new(holders: Vec<Holder>, named: bool) -> Self {
+    pub(crate) fn new(holders: Vec<Holder>, remote: &[Option<Uuid>], named: bool) -> Self {
         let count = |work| holders.iter().filter(|holder| holder.work == work).count();
         let mut by_endpoint = HashMap::new();
-        for endpoint in holders.iter().filter_map(|holder| holder.endpoint_id) {
+        let local = holders.iter().map(|holder| holder.endpoint_id);
+        for endpoint in local.chain(remote.iter().copied()).flatten() {
             *by_endpoint.entry(endpoint).or_default() += 1;
         }
         Self {
-            total: holders.len(),
+            total: holders.len() + remote.len(),
             reviews: count(Work::Review),
             repairs: count(Work::Repair),
+            remote_runs: remote.len(),
             by_endpoint,
             tickets: named.then_some(holders),
         }

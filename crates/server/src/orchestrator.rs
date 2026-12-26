@@ -5828,7 +5828,7 @@ async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiE
     // One count for both, the one the scheduler decides by.
     let pool = crate::endpoint_routing::Pool::load(&state).await?;
     view["endpoint_load"] = json!(pool.telemetry(&crate::scheduler::settings(&state)));
-    view["slots_in_use"] = json!(crate::slots::InUse::new(pool.running, true));
+    view["slots_in_use"] = json!(crate::slots::InUse::new(pool.running, &pool.remote, true));
     Ok(Json(view))
 }
 

@@ -111,29 +111,39 @@ fn ask_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReportAsk> {
     })
 }
 
+pub(crate) fn insert_ask(
+    connection: &Connection,
+    report: i64,
+    session: SessionId,
+    ask: &NewAsk<'_>,
+) -> Result<()> {
+    let options = (!ask.options.is_empty())
+        .then(|| serde_json::to_string(ask.options).expect("options serialize"));
+    let check = ask.check.as_ref();
+    connection.execute(
+        "INSERT INTO report_asks (report_id,session_id,options,command,check_run,check_expect,check_every,check_until,check_status,check_next)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![
+            report,
+            session.to_string(),
+            options,
+            ask.command,
+            check.map(|check| check.run),
+            check.and_then(|check| check.expect),
+            check.map(|check| check.every_seconds),
+            check.map(|check| stamp(check.until)),
+            check.map(|_| "watching"),
+            check.map(|_| stamp(Utc::now())),
+        ],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// Keep what a waiting question offers. The first check is due at once.
     pub fn add_ask(&self, report: i64, session: SessionId, ask: &NewAsk<'_>) -> Result<()> {
-        let options = (!ask.options.is_empty())
-            .then(|| serde_json::to_string(ask.options).expect("options serialize"));
-        let check = ask.check.as_ref();
-        self.connection.lock().expect("sqlite lock").execute(
-            "INSERT INTO report_asks (report_id,session_id,options,command,check_run,check_expect,check_every,check_until,check_status,check_next)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            params![
-                report,
-                session.to_string(),
-                options,
-                ask.command,
-                check.map(|check| check.run),
-                check.and_then(|check| check.expect),
-                check.map(|check| check.every_seconds),
-                check.map(|check| stamp(check.until)),
-                check.map(|_| "watching"),
-                check.map(|_| stamp(Utc::now())),
-            ],
-        )?;
-        Ok(())
+        let connection = self.connection.lock().expect("sqlite lock");
+        insert_ask(&connection, report, session, ask)
     }
 
     pub fn report_ask(&self, report: i64) -> Result<Option<ReportAsk>> {

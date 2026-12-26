@@ -479,12 +479,18 @@ async fn report_on_run(
             phase.as_deref(),
             failure.as_deref(),
             notes.as_ref(),
+            // Its check was refused before this.
+            question
+                .is_some()
+                .then_some(tendly_persistence::NewAsk {
+                    options: &ask.options,
+                    command: ask.command.as_deref(),
+                    check: None,
+                })
+                .as_ref(),
         )
     })
     .await?;
-    if stored.question.is_some() {
-        crate::report_asks::store(state, stored.id, session, ask).await?;
-    }
     let mut result = json!({ "recorded": stored.id, "state": stored.state,
         "ref": tendly_domain::Ref::report(stored.id) });
     if noted {

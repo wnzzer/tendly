@@ -271,7 +271,7 @@ struct Facts {
     uncommitted: bool,
     untracked: bool,
     /// Changed files Git was told not to look at, or that it may be hiding.
-    hidden: bool,
+    hidden: Vec<String>,
     /// Rebuildable directories, relative.
     artifacts: Vec<String>,
     /// Other ignored files, by name only.
@@ -349,6 +349,12 @@ fn seal_path(seal: &mut Sha256, path: &Path) {
 /// identity, its branch and commit), with what is staged, and with every
 /// changed, untracked and ignored file in it, build output aside.
 async fn contents(tree: &Path) -> Result<Facts> {
+    look(tree, true).await
+}
+
+/// `contents`, without the seal unless `sealed`: that goes through every
+/// ignored file, which is too much for what is asked every few seconds.
+async fn look(tree: &Path, sealed: bool) -> Result<Facts> {
     let admin = PathBuf::from(said(tree, &["rev-parse", "--absolute-git-dir"]).await?);
     let mut facts = Facts {
         identity: identity(tree).map_err(ApiError::internal)?,
@@ -422,10 +428,13 @@ async fn contents(tree: &Path) -> Result<Facts> {
         if tag.starts_with(|c: char| c.is_ascii_lowercase())
             || (tag == "S" && std::fs::symlink_metadata(&place).is_ok())
         {
-            facts.hidden = true;
+            facts.hidden.push(name.to_owned());
             listed.push(entry.to_owned());
             places.push(place);
         }
+    }
+    if !sealed {
+        return Ok(facts);
     }
     // The mode and object each changed file has in the index, which the letters
     // above do not tell: staging another part of a file leaves them as they are.
@@ -754,7 +763,7 @@ fn holding(facts: &Facts, branch: Option<&str>) -> Vec<&'static str> {
         (facts.operation, "git_operation"),
         (facts.uncommitted, "uncommitted_changes"),
         (facts.untracked, "untracked_files"),
-        (facts.hidden, "hidden_changes"),
+        (!facts.hidden.is_empty(), "hidden_changes"),
         (!facts.ignored.is_empty(), "ignored_files"),
         (!on_branch, "branch_changed"),
         (on_branch && !facts.saved, "local_commits"),
@@ -1584,6 +1593,23 @@ pub(crate) async fn confirmation(path: &str) -> Result<String> {
     Ok(contents(tree).await?.seal)
 }
 
+/// What a worktree holds that Git's status does not tell and deleting it would
+/// lose, by name.
+pub(crate) struct Unseen {
+    /// Files Git was told not to look at.
+    pub(crate) hidden: Vec<String>,
+    /// Ignored files, but for what a build makes again.
+    pub(crate) ignored: Vec<String>,
+}
+
+pub(crate) async fn unseen(tree: &Path) -> Result<Unseen> {
+    let facts = look(tree, false).await?;
+    Ok(Unseen {
+        hidden: facts.hidden,
+        ignored: facts.ignored,
+    })
+}
+
 /// Refuse a worktree that is not on `branch`, or has any file the cleanup would
 /// keep it for: for one that goes without the person being shown what is in it.
 /// Answers what its deletion is bound to.
@@ -1597,7 +1623,7 @@ pub(crate) async fn holds_nothing(path: &str, branch: &str) -> Result<String> {
         "Its worktree is on another branch now.".to_owned()
     } else if facts.uncommitted || facts.untracked {
         "Its worktree has uncommitted changes.".to_owned()
-    } else if facts.hidden {
+    } else if !facts.hidden.is_empty() {
         "Its worktree has changes Git was told to hide.".to_owned()
     } else if !facts.ignored.is_empty() {
         let names = facts.ignored.iter().take(3).cloned().collect::<Vec<_>>();

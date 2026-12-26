@@ -101,6 +101,8 @@ pub(crate) enum BundleError {
     },
     /// Commits that are needed and not in this repository.
     MissingCommits(Vec<String>),
+    /// The code is another repository's: it has no commit in common.
+    Unrelated,
     /// The result does not build on the commit the work started from.
     NotDescendant {
         base: String,
@@ -185,6 +187,10 @@ impl fmt::Display for BundleError {
                 f,
                 "This repository lacks commits that are needed: {}",
                 listed(commits, String::clone)
+            ),
+            Self::Unrelated => write!(
+                f,
+                "The code has no commit in common with this repository, so it belongs to another one"
             ),
             Self::NotDescendant { base, head } => write!(
                 f,
@@ -1132,6 +1138,31 @@ async fn admit(real: &Repo, quarantine: &Quarantine) -> Result<()> {
     }
 }
 
+/// Whether the unpacked `commit` builds on anything `real` has. A bundle of a
+/// whole history has no prerequisite to tell by, and one may name commits that
+/// it does not build on.
+async fn related(
+    real: &Repo,
+    quarantine: &Quarantine,
+    commit: &str,
+    prerequisites: &[String],
+) -> Result<bool> {
+    let mut args = vec!["rev-list", "--boundary", commit, "--not"];
+    args.extend(prerequisites.iter().map(String::as_str));
+    let mut new = quarantine.repo.said(&args).await?.lines();
+    // What it builds on of the prerequisites, which are all here.
+    if new.iter().any(|line| line.starts_with('-')) {
+        return Ok(true);
+    }
+    new.push(commit.to_owned());
+    for some in new.chunks(4096) {
+        if !real.present(some).await?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Where a run's starting commit is kept on the machine that runs it.
 pub(crate) fn run_ref(run: Uuid) -> String {
     format!("refs/tendly/run/{run}")
@@ -1150,6 +1181,10 @@ pub(crate) async fn import_for_run(
     let repo = Repo::of(repo).await?;
     if let Some(bundle) = bundle {
         let quarantine = unpack(&repo, bundle, commit, LIMITS).await?;
+        let named = read_header(&bundle.path).await?.prerequisites;
+        if !related(&repo, &quarantine, commit, &named).await? {
+            return Err(BundleError::Unrelated);
+        }
         check_tree(&quarantine.repo, commit).await?;
         admit(&repo, &quarantine).await?;
     } else {

@@ -520,7 +520,6 @@ pub(super) async fn discard_session(
             .await
             .map_err(ApiError::internal)?;
     }
-    crate::remote_runs::left_behind(&state);
     Ok(Json(serde_json::json!({ "id": id })))
 }
 

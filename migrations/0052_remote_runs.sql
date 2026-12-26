@@ -43,8 +43,9 @@ CREATE TABLE IF NOT EXISTS remote_run_messages (
     run_id TEXT NOT NULL REFERENCES remote_runs(id) ON DELETE CASCADE,
     message_id TEXT NOT NULL,
     text TEXT NOT NULL,
-    -- Whether it may go on with a run that was interrupted.
-    resume INTEGER NOT NULL DEFAULT 0 CHECK (resume IN (0, 1)),
+    -- The id it goes into the conversation under. A new one after each try the
+    -- client never got: the conversation takes an id once, sent or not.
+    sent_as TEXT NOT NULL,
     delivery TEXT NOT NULL CHECK (delivery IN ('queued', 'delivered', 'failed', 'withdrawn')),
     error TEXT,
     created_at TEXT NOT NULL,

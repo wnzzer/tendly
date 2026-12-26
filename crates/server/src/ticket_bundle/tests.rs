@@ -1035,3 +1035,45 @@ fn only_what_a_killed_process_left_is_swept() {
     }
     assert!(link.symlink_metadata().is_ok());
 }
+
+#[tokio::test]
+async fn a_history_that_shares_nothing_is_refused_before_it_is_let_in() {
+    let pair = Pair::new();
+    let stranger = pair.path("stranger");
+    std::fs::create_dir(&stranger).unwrap();
+    git(&stranger, &["init", "--quiet", "--initial-branch=main"]);
+    configure(&stranger);
+    commit_file(&stranger, "other", b"another repository\n");
+    let foreign = commit_file(&stranger, "more", b"of it\n");
+    let packed = pack_for_peer(&stranger, &foreign, &[], MAX).await.unwrap();
+    let Outbound::Bundle(whole) = packed else {
+        panic!("expected a bundle");
+    };
+    let whole = std::fs::read(whole.path()).unwrap();
+    // The same, claiming to need a commit that is here.
+    let at = whole.iter().position(|b| *b == b'\n').unwrap() + 1;
+    let mut claiming = whole.clone();
+    claiming.splice(at..at, format!("-{} readme\n", pair.base).into_bytes());
+    for bytes in [&whole, &claiming] {
+        let error = import_for_run(
+            &pair.peer,
+            Uuid::new_v4(),
+            &foreign,
+            Some(&received(bytes).await),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, BundleError::Unrelated), "{error}");
+        assert_eq!(tendly_refs(&pair.peer), "");
+        assert!(!has_object(&pair.peer, &foreign));
+    }
+
+    // Sent whole, the history of this repository is as good as packed against it.
+    let packed = pack_for_peer(&pair.origin, &pair.tip, &[], MAX).await;
+    let Outbound::Bundle(bundle) = packed.unwrap() else {
+        panic!("expected a bundle");
+    };
+    import_for_run(&pair.peer, Uuid::new_v4(), &pair.tip, Some(&bundle))
+        .await
+        .unwrap();
+}

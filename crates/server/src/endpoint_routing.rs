@@ -104,6 +104,9 @@ pub(crate) struct Pool {
     pub(crate) profiles: Vec<EndpointProfile>,
     /// The slots taken, reviewers and repairs included (crate::slots).
     pub(crate) running: Vec<Holder>,
+    /// The endpoints of the runs of other machines' tickets, which take slots
+    /// too (crate::remote_runs).
+    pub(crate) remote: Vec<Option<Uuid>>,
     /// Reviews and repairs a new ticket leaves room for.
     pub(crate) due: Vec<Due>,
     pub(crate) health: HashMap<Uuid, Health>,
@@ -112,6 +115,7 @@ pub(crate) struct Pool {
 impl Pool {
     pub(crate) async fn load(state: &AppState) -> Result<Self, ApiError> {
         let running = crate::slots::holders(state).await?;
+        let remote = crate::remote_runs::working(state).await?;
         let due = crate::slots::due(state, &running).await?;
         let (profiles, outcomes) = db(state, |store| {
             Ok((
@@ -126,6 +130,7 @@ impl Pool {
         Ok(Self {
             profiles,
             running,
+            remote,
             due,
             health: health(outcomes),
         })
@@ -166,7 +171,9 @@ impl Pool {
             self.running
                 .iter()
                 .filter(|holder| Some(holder.id) != exclude)
-                .filter_map(|holder| holder.endpoint_id),
+                .map(|holder| holder.endpoint_id)
+                .chain(self.remote.iter().copied())
+                .flatten(),
         )
     }
 
@@ -178,7 +185,7 @@ impl Pool {
         requirement: Uuid,
         start: Start,
     ) -> Result<(), Box<Waiting>> {
-        let total = self.running.len();
+        let total = self.running.len() + self.remote.len();
         if total >= limits.slots {
             return Err(Waiting::slots(
                 "global_slots",

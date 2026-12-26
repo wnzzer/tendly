@@ -171,6 +171,9 @@ struct Inner {
     links_path: PathBuf,
     links: Mutex<Links>,
     peers: Mutex<Vec<Peer>>,
+    /// The file is there and could not be read: which machines are paired is
+    /// not known, which is not the same as none.
+    unread: std::sync::atomic::AtomicBool,
     invites: Mutex<Vec<Invite>>,
     failures: Mutex<u32>,
     tickets: Mutex<Vec<Ticket>>,
@@ -220,13 +223,33 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .and_then(|value| value.strip_prefix("Bearer "))
 }
 
+/// The machines a file says are paired; none when there is no file. What is
+/// wrong with it is told without its text, which has keys in it.
+fn saved_peers(path: &std::path::Path) -> std::result::Result<Vec<Peer>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    serde_json::from_str(&text).map_err(|error| {
+        format!(
+            "its content is damaged at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })
+}
+
 impl Peers {
     pub fn new(state_dir: &std::path::Path) -> Self {
         let path = state_dir.join(STATE_FILE);
-        let peers = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let (peers, unread) = match saved_peers(&path) {
+            Ok(peers) => (peers, false),
+            Err(why) => {
+                tracing::warn!(file = %path.display(), "the paired machines could not be read: {why}");
+                (Vec::new(), true)
+            }
+        };
         let links_path = state_dir.join(LINKS_FILE);
         let links = std::fs::read_to_string(&links_path)
             .ok()
@@ -235,6 +258,7 @@ impl Peers {
         Self(Arc::new(Inner {
             path,
             peers: Mutex::new(peers),
+            unread: unread.into(),
             links_path,
             links: Mutex::new(links),
             ..Inner::default()
@@ -274,15 +298,39 @@ impl Peers {
         self.0.peers.lock().expect("peers").clone()
     }
 
+    /// Whether it is not known which machines are paired.
+    pub(crate) fn unread(&self) -> bool {
+        self.0.unread.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub(crate) fn get(&self, id: Uuid) -> Option<Peer> {
         self.list().into_iter().find(|peer| peer.id == id)
     }
 
     /// Change the paired machines and keep the result, owner-only: the file
-    /// holds the keys this machine presents elsewhere.
+    /// holds the keys this machine presents elsewhere. One that could not be
+    /// read is tried again, and otherwise kept beside the new one.
     fn change<T>(&self, change: impl FnOnce(&mut Vec<Peer>) -> T) -> std::io::Result<T> {
+        use std::sync::atomic::Ordering;
         let mut peers = self.0.peers.lock().expect("peers");
+        if self.unread()
+            && let Ok(saved) = saved_peers(&self.0.path)
+        {
+            *peers = saved;
+            self.0.unread.store(false, Ordering::SeqCst);
+        }
         let outcome = change(&mut peers);
+        if self.unread() {
+            if peers.is_empty() {
+                return Ok(outcome);
+            }
+            let aside = format!("json.unreadable-{}", chrono::Utc::now().timestamp());
+            if let Err(error) = std::fs::rename(&self.0.path, self.0.path.with_extension(aside)) {
+                peers.clear();
+                return Err(error);
+            }
+            self.0.unread.store(false, Ordering::SeqCst);
+        }
         if let Some(parent) = self.0.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -1513,6 +1561,7 @@ async fn pair(
             peers.push(peer)
         })
         .map_err(ApiError::internal)?;
+    crate::remote_runs::left_behind(&state);
     state.activity.notify(
         json!({ "kind": "machine", "title": name }),
         "Paired with this machine",

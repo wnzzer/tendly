@@ -152,6 +152,7 @@ impl From<BundleError> for Refusal {
         let code = match &error {
             BundleError::TooLarge { .. } | BundleError::TooLargeUnpacked(_) => "too_large",
             BundleError::MissingCommits(_) => "missing_commits",
+            BundleError::Unrelated => "no_repository",
             BundleError::NotDescendant { .. } => "not_descendant",
             BundleError::RefTaken(_) => "run_conflict",
             BundleError::Invalid(_)
@@ -248,6 +249,39 @@ impl Drop for Starting {
     }
 }
 
+/// Runs that were given a place to go on and have not had their message yet.
+static RESUMING: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(Mutex::default);
+
+/// A place kept for a run until its worker works, which then counts itself.
+struct Place(Uuid);
+
+impl Place {
+    /// Taken with nobody else counting, by a run that has none. The caller has
+    /// the run's turn.
+    async fn take(state: &AppState, run: &RemoteRun) -> Result<Self> {
+        let _admission = ADMISSION.lock().await;
+        let _slots = state.slots.admission().await;
+        if !standing(state, run).await?.active() {
+            places(state, run.peer_id, run.endpoint_id).await?.admit()?;
+        }
+        RESUMING.lock().expect("resuming runs").insert(run.id);
+        Ok(Self(run.id))
+    }
+
+    /// Whether a run has a place: it is not done, or about to go on.
+    async fn held(state: &AppState, run: &RemoteRun) -> std::result::Result<bool, ApiError> {
+        // Asked first: a run lets go of this only once it is at work.
+        let resuming = RESUMING.lock().expect("resuming runs").contains(&run.id);
+        Ok(resuming || standing(state, run).await?.active())
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        RESUMING.lock().expect("resuming runs").remove(&self.0);
+    }
+}
+
 /// See a change through even when the other machine hangs up halfway: its
 /// request is dropped then, and what it began must not be.
 async fn through<T: Send + 'static>(
@@ -288,7 +322,7 @@ pub(crate) async fn running_for(
     let mut sessions = HashSet::new();
     for run in runs.iter().filter(|run| run.peer_id == peer) {
         sessions.extend(run.session_id);
-        taken += usize::from(standing(state, run).await?.active());
+        taken += usize::from(Place::held(state, run).await?);
     }
     let children = state.peers.children_of(peer);
     Ok(taken
@@ -297,6 +331,18 @@ pub(crate) async fn running_for(
             .filter(|id| !sessions.contains(id))
             .filter(|id| crate::agent::live(state, *id) || agent_sessions::starting(*id))
             .count())
+}
+
+/// The endpoint of every run that has a place, whichever machine made it. The
+/// scheduler and the settings view count these with the tickets here.
+pub(crate) async fn working(state: &AppState) -> std::result::Result<Vec<Option<Uuid>>, ApiError> {
+    let mut endpoints = Vec::new();
+    for run in db(state, |store| store.uncleaned_remote_runs()).await? {
+        if Place::held(state, &run).await? {
+            endpoints.push(run.endpoint_id);
+        }
+    }
+    Ok(endpoints)
 }
 
 struct Places {
@@ -332,18 +378,14 @@ impl Places {
 async fn places(state: &AppState, peer: Uuid, endpoint: Option<Uuid>) -> Result<Places> {
     let running = running_for(state, peer).await?;
     let settings = crate::scheduler::settings(state);
-    let mut working = 0;
-    let mut on_endpoint = 0;
-    for run in db(state, |store| store.uncleaned_remote_runs()).await? {
-        if standing(state, &run).await?.active() {
-            working += 1;
-            on_endpoint += usize::from(endpoint.is_some() && run.endpoint_id == endpoint);
-        }
-    }
-    for holder in crate::slots::holders(state).await? {
-        working += 1;
-        on_endpoint += usize::from(endpoint.is_some() && holder.endpoint_id == endpoint);
-    }
+    let mut taken = working(state).await?;
+    let holders = crate::slots::holders(state).await?;
+    taken.extend(holders.into_iter().map(|holder| holder.endpoint_id));
+    let working = taken.len();
+    let on_endpoint = taken
+        .iter()
+        .filter(|on| endpoint.is_some() && **on == endpoint)
+        .count();
     let endpoint_limit = endpoint.and_then(|id| settings.per_endpoint.get(&id).copied());
     let chats = crate::conversations::chat_load(state);
     let full = if settings.paused {
@@ -647,6 +689,7 @@ async fn upload(
     through(async move {
         let _turn = turn(id).await;
         let run = receive(&state, &peer, id, query.workspace, &commit).await?;
+        not_over(&run)?;
         // Sent again after the answer was lost: it is here already.
         if run.state == RemoteRunState::Received {
             ticket_bundle::import_for_run(&repo, id, &commit, Some(&bundle)).await?;
@@ -663,6 +706,18 @@ fn run_conflict() -> Refusal {
         "run_conflict",
         "This run id was already used for something else",
     )
+}
+
+/// Refuse to go on with a run that was confirmed before it was started: what
+/// it left was deleted, and nothing would be looked for under its id again.
+fn not_over(run: &RemoteRun) -> Result<()> {
+    if run.request_hash.is_none() && run.acknowledged_at.is_some() {
+        return Err(Refusal::conflict(
+            "acknowledged",
+            "This run was confirmed before it was started, which ended it; use a new run id",
+        ));
+    }
+    Ok(())
 }
 
 /// Record the run before anything of it is written, so that what is written
@@ -771,6 +826,7 @@ async fn begin(
         if known.state == RemoteRunState::Cancelled {
             return Err(cancelled());
         }
+        not_over(&known)?;
     }
     let repo = crate::root(state, input.workspace_id).await?;
     let here = ticket_bundle::common_commits(&repo, std::slice::from_ref(&input.commit)).await?;
@@ -928,6 +984,7 @@ async fn launch(
     let Some(worktree) = moved.checkout_path else {
         return Err(ApiError::conflict("The run got no worktree of its own"));
     };
+    mark(FsPath::new(&worktree), id).await?;
     let place = worktree.clone();
     db(state, move |store| {
         store.set_remote_run_worktree(id, &place)
@@ -955,6 +1012,32 @@ async fn launch(
         Some(json!({ "session_id": session })),
     );
     Ok(())
+}
+
+/// The file in a worktree's own Git directory that says which run it was made
+/// for. Another worktree has none, though it has the same path or branch.
+const MARKER: &str = "tendly-run";
+
+async fn marker_of(worktree: &FsPath) -> std::result::Result<PathBuf, ApiError> {
+    git_text(worktree, &["rev-parse", "--absolute-git-dir"])
+        .await?
+        .map(|admin| FsPath::new(&admin).join(MARKER))
+        .ok_or_else(|| ApiError::conflict("Git does not know the worktree"))
+}
+
+async fn mark(worktree: &FsPath, id: Uuid) -> std::result::Result<(), ApiError> {
+    tokio::fs::write(marker_of(worktree).await?, id.to_string())
+        .await
+        .map_err(ApiError::internal)
+}
+
+async fn is_marked(worktree: &FsPath, id: Uuid) -> bool {
+    let Ok(marker) = marker_of(worktree).await else {
+        return false;
+    };
+    tokio::fs::read_to_string(marker)
+        .await
+        .is_ok_and(|text| text == id.to_string())
 }
 
 /// Keep why a run did not start, for the other machine and in its session.
@@ -1156,6 +1239,14 @@ async fn standing(state: &AppState, run: &RemoteRun) -> std::result::Result<Stan
     if queued || (activity == "idle" && settling(state, id, turn.as_ref())) {
         return Ok(Standing::is("running"));
     }
+    // What it says of itself is from before a message it never got.
+    if !undelivered(&messages).is_empty() {
+        return Ok(Standing {
+            status: "delivery_failed",
+            reason: None,
+            last_turn: Some(ended),
+        });
+    }
     // A question is open until something was said after it, from there or by
     // the person here.
     let asks = report.is_some_and(|report| {
@@ -1177,6 +1268,20 @@ async fn standing(state: &AppState, run: &RemoteRun) -> std::result::Result<Stan
         reason: None,
         last_turn: Some(ended),
     })
+}
+
+/// The messages the worker could not be given and nobody has dealt with since:
+/// one sent after that failed, and delivered, is taken to stand in for it.
+fn undelivered(messages: &[RemoteMessage]) -> Vec<&RemoteMessage> {
+    let since = |failed: &RemoteMessage| {
+        messages.iter().any(|message| {
+            message.delivery == RemoteDelivery::Delivered && message.created_at > failed.updated_at
+        })
+    };
+    messages
+        .iter()
+        .filter(|message| message.delivery == RemoteDelivery::Failed && !since(message))
+        .collect()
 }
 
 /// Why a session with an unfinished turn has no client: Tendly ended here, in
@@ -1304,12 +1409,14 @@ async fn view(state: &AppState, run: &RemoteRun) -> Result<Value> {
     .into_iter()
     .flatten()
     .max();
-    let delivered = |wanted| {
-        messages
-            .iter()
-            .filter(|message| message.delivery == wanted)
-            .count()
-    };
+    let queued = messages
+        .iter()
+        .filter(|message| message.delivery == RemoteDelivery::Queued)
+        .count();
+    let failed: Vec<Value> = undelivered(&messages)
+        .into_iter()
+        .map(|message| json!({ "message_id": message.message_id, "error": message.error }))
+        .collect();
     let mut notes = run.notes.clone();
     notes["revision"] = json!(run.notes_revision);
     let mut view = json!({
@@ -1330,7 +1437,8 @@ async fn view(state: &AppState, run: &RemoteRun) -> Result<Value> {
         "report_cursor": run.report_cursor,
         "phase": run.phase,
         "notes": notes,
-        "queued_messages": delivered(RemoteDelivery::Queued),
+        "queued_messages": queued,
+        "failed_messages": failed,
         "acknowledged": run.acknowledged_at.is_some(),
         "cleaned": run.cleaned_at.is_some(),
     });
@@ -1363,7 +1471,19 @@ async fn view(state: &AppState, run: &RemoteRun) -> Result<Value> {
         && let Some(worktree) = existing_worktree(run)
     {
         view["head"] = json!(valid_rev(&worktree, "HEAD").await.ok());
-        view["uncommitted"] = json!(uncommitted(&worktree).await.ok().map(|files| files.len()));
+        let changed = uncommitted(&worktree).await.ok().map(|files| files.len());
+        let unseen = crate::worktree_cleanup::unseen(&worktree).await.ok();
+        let hidden = unseen.as_ref().map(|unseen| unseen.hidden.len());
+        let ignored = unseen.as_ref().map(|unseen| unseen.ignored.len());
+        view["hidden_changes"] = json!(hidden);
+        view["ignored_files"] = json!(ignored);
+        // Everything that is only in the worktree.
+        view["uncommitted"] = json!(
+            changed
+                .zip(hidden)
+                .zip(ignored)
+                .map(|((changed, hidden), ignored)| changed + hidden + ignored)
+        );
     }
     Ok(view)
 }
@@ -1556,7 +1676,7 @@ async fn message(
     through(async move {
         let _turn = turn(id).await;
         let run = own_run(&state, &peer, id).await?;
-        let sent = send(&state, &peer, &run, input).await?;
+        let sent = send(&state, &run, input).await?;
         let standing = standing(&state, &run).await?;
         Ok(Json(json!({
             "run_id": id,
@@ -1570,12 +1690,7 @@ async fn message(
 
 /// Take a message and deliver it if the worker can take it now. The caller
 /// has the run's turn.
-async fn send(
-    state: &AppState,
-    peer: &Peer,
-    run: &RemoteRun,
-    input: MessageBody,
-) -> Result<RemoteMessage> {
+async fn send(state: &AppState, run: &RemoteRun, input: MessageBody) -> Result<RemoteMessage> {
     let (id, message) = (run.id, input.message_id);
     let known = db(state, move |store| store.remote_message(id, message)).await?;
     if let Some(known) = &known {
@@ -1627,17 +1742,13 @@ async fn send(
     // Only a message sent to a run that is interrupted goes on with it. One
     // sent before must not undo a stop that came after it.
     let resume = input.resume && now.status == "interrupted";
-    let admission = ADMISSION.lock().await;
-    if !now.active() {
-        // It takes a place again.
-        places(state, peer.id, run.endpoint_id).await?.admit()?;
-    }
+    // It takes a place again if it has none, and keeps it until it works.
+    let _place = Place::take(state, run).await?;
     db(state, move |store| {
-        store.queue_remote_message(id, message, &input.text, resume)
+        store.queue_remote_message(id, message, &input.text)
     })
     .await?;
-    drop(admission);
-    deliver_next(state, run).await?;
+    deliver_next(state, run, resume).await?;
     let sent = db(state, move |store| store.remote_message(id, message))
         .await?
         .ok_or_else(no_run)?;
@@ -1665,8 +1776,14 @@ async fn in_its_worktree(state: &AppState, run: &RemoteRun) -> std::result::Resu
 }
 
 /// Give the worker the oldest message it has not had, if it can take one now.
-/// The caller has the run's turn.
-async fn deliver_next(state: &AppState, run: &RemoteRun) -> std::result::Result<(), ApiError> {
+/// `resume` goes on with a run that was interrupted. It is good for this call
+/// alone and kept nowhere, so nothing goes on again by it after the next
+/// interruption. The caller has the run's turn.
+async fn deliver_next(
+    state: &AppState,
+    run: &RemoteRun,
+    resume: bool,
+) -> std::result::Result<(), ApiError> {
     let (id, Some(session)) = (run.id, run.session_id) else {
         return Ok(());
     };
@@ -1674,29 +1791,27 @@ async fn deliver_next(state: &AppState, run: &RemoteRun) -> std::result::Result<
     if run.state != RemoteRunState::Running || !takes() {
         return Ok(());
     }
-    let queued: Vec<_> = db(state, move |store| store.remote_messages(id))
+    let Some(next) = db(state, move |store| store.remote_messages(id))
         .await?
         .into_iter()
-        .filter(|message| message.delivery == RemoteDelivery::Queued)
-        .collect();
-    let Some(next) = queued.first() else {
+        .find(|message| message.delivery == RemoteDelivery::Queued)
+    else {
         return Ok(());
     };
-    // Cut off since they were sent: they wait until one says to go on.
-    if standing(state, run).await?.status == "interrupted"
-        && !queued.iter().any(|message| message.resume)
-    {
+    // Cut off since they were sent: they wait until told to go on.
+    if !resume && standing(state, run).await?.status == "interrupted" {
         return Ok(());
     }
     if !in_its_worktree(state, run).await? {
         return Ok(());
     }
-    let (message, text) = (next.message_id, next.text.clone());
-    let said = crate::conversations::say_once(state, session, message, text.clone()).await;
+    let (message, text) = (next.message_id, next.text);
+    let said = crate::conversations::say_once(state, session, next.sent_as, text.clone()).await;
     let (delivery, error) = match said {
         Ok(()) => (RemoteDelivery::Delivered, None),
         // Something else was first; it is delivered after that.
         Err(_) if !takes() => return Ok(()),
+        // An error always means that the client did not get it.
         Err(error) => (RemoteDelivery::Failed, Some(error.message)),
     };
     db(state, move |store| {
@@ -1723,7 +1838,7 @@ pub(crate) async fn deliver_queued(state: &AppState) {
         let _turn = turn(id).await;
         let delivered = async {
             match db(state, move |store| store.remote_run(id)).await? {
-                Some(run) => deliver_next(state, &run).await,
+                Some(run) => deliver_next(state, &run, false).await,
                 None => Ok(()),
             }
         };
@@ -1767,13 +1882,19 @@ struct AcknowledgeInput {
     head: Option<String>,
 }
 
+/// Whether the machine a run belongs to can still confirm it, or it is not
+/// known that it cannot.
+fn awaited(state: &AppState, run: &RemoteRun) -> bool {
+    run.cleaned_at.is_none() && (state.peers.unread() || state.peers.get(run.peer_id).is_some())
+}
+
 /// Whether a run's worktree is to be left alone: the other machine has not
 /// confirmed the result, and still can.
 pub(crate) async fn keeps(state: &AppState, path: &str) -> std::result::Result<bool, ApiError> {
     let runs = db(state, |store| store.uncleaned_remote_runs()).await?;
     Ok(runs
         .iter()
-        .any(|run| run.worktree.as_deref() == Some(path) && state.peers.get(run.peer_id).is_some()))
+        .any(|run| run.worktree.as_deref() == Some(path) && awaited(state, run)))
 }
 
 /// Whether a session's run still waits to be confirmed by a machine that can.
@@ -1782,7 +1903,7 @@ pub(crate) async fn keeps_session(
     session: SessionId,
 ) -> std::result::Result<bool, ApiError> {
     let run = db(state, move |store| store.remote_run_of_session(session)).await?;
-    Ok(run.is_some_and(|run| run.cleaned_at.is_none() && state.peers.get(run.peer_id).is_some()))
+    Ok(run.is_some_and(|run| awaited(state, &run)))
 }
 
 /// The other machine has everything: delete what the run left here. What
@@ -1849,18 +1970,24 @@ async fn acknowledge(
     .await
 }
 
-/// Put away, on a task of its own, what machines no longer paired with this one
-/// left here: nobody can follow, confirm or cancel those runs any more. Their
-/// clients are ended and their worktrees deleted, except one with uncommitted
-/// changes, which is the person's to look at. A branch with new commits stays,
-/// so no commit is lost. Done when a pairing ends, when a session is deleted
-/// and after a restart; what stayed is looked at again each time.
+/// Stop, on a task of its own, what machines no longer paired with this one left
+/// running here: nobody can follow, confirm or cancel those runs any more. Their
+/// clients end, which withdraws what they ask and frees their places. Nothing is
+/// deleted, confirmed or not: that is the person's here to do, and nothing
+/// refuses it any more. Done when a pairing ends or is replaced, and after a
+/// restart.
 pub(crate) fn left_behind(state: &AppState) {
     let state = state.clone();
     tokio::spawn(async move { put_away_left_behind(&state).await });
 }
 
 async fn put_away_left_behind(state: &AppState) {
+    if state.peers.unread() {
+        tracing::warn!(
+            "the paired machines could not be read, so the runs of other machines stay as they are"
+        );
+        return;
+    }
     let runs = match db(state, |store| store.uncleaned_remote_runs()).await {
         Ok(runs) => runs,
         Err(error) => {
@@ -1872,42 +1999,29 @@ async fn put_away_left_behind(state: &AppState) {
         if state.peers.get(run.peer_id).is_none()
             && let Err(error) = put_away(state, run.id).await
         {
-            tracing::warn!(run = %run.id, "a run of an unpaired machine was not put away: {}", error.message);
+            tracing::warn!(run = %run.id, "a run of an unpaired machine was not stopped: {}", error.message);
         }
     }
 }
 
-async fn put_away(state: &AppState, id: Uuid) -> Result<()> {
+async fn put_away(state: &AppState, id: Uuid) -> std::result::Result<(), ApiError> {
     let _turn = turn(id).await;
-    db(state, move |store| store.cancel_remote_run(id)).await?;
-    let Some(run) = db(state, move |store| store.remote_run(id))
-        .await?
-        .filter(|run| run.cleaned_at.is_none())
-    else {
+    let run = db(state, move |store| store.remote_run(id)).await?;
+    // Once only: the person may go on with its session afterwards.
+    let Some(run) = run.filter(|run| {
+        matches!(
+            run.state,
+            RemoteRunState::Received | RemoteRunState::Starting | RemoteRunState::Running
+        )
+    }) else {
         return Ok(());
     };
+    db(state, move |store| store.cancel_remote_run(id)).await?;
     if let Some(session) = run.session_id {
         stop(state, session).await?;
     }
-    if Starting::has(id) {
-        // Its start notices that it was cancelled, and comes back here.
-        return Ok(());
-    }
-    let mut remains = Remains::of(state, &run).await?;
-    let head = remains.head().await?;
-    let tip = remains.branch.as_ref().map(|(_, tip)| tip);
-    if head.is_some() && head.as_ref() != tip && head.as_ref() != Some(&run.base_commit) {
-        tracing::info!(run = %id, "kept the worktree of a run of an unpaired machine: its commits are on no branch of the run");
-        return Ok(());
-    }
-    // The commits nobody fetched stay on their branch.
-    remains.branch = remains.branch.filter(|(_, tip)| *tip == run.base_commit);
-    match remains.clean(state, &run, head.as_deref()).await? {
-        Some(kept) => {
-            tracing::info!(run = %id, reason = kept.reason, "kept what a run of an unpaired machine left: {}", kept.message);
-        }
-        None => db(state, move |store| store.remote_run_cleaned(id)).await?,
-    }
+    tracing::info!(run = %id, "stopped a run of a machine that is not paired any more; its worktree and branch stay");
+    crate::scheduler::wake();
     Ok(())
 }
 
@@ -1945,6 +2059,9 @@ struct Remains {
     /// Absent when its workspace is gone.
     repo: Option<PathBuf>,
     worktree: Option<String>,
+    /// Another worktree is where the run's was, or on its branch, or it cannot
+    /// be told that it is the run's: the person's, then.
+    unclear: bool,
     /// Its branch and where that is.
     branch: Option<(String, String)>,
 }
@@ -1954,22 +2071,36 @@ impl Remains {
         let mut remains = Self {
             repo: crate::root(state, run.workspace_id).await.ok(),
             worktree: run.worktree.clone(),
+            unclear: false,
             branch: None,
         };
         let (Some(repo), Some(branch)) = (&remains.repo, &run.branch) else {
             return Ok(remains);
         };
-        // By its branch, as a restart may have come before the path was kept.
-        remains.worktree = workspace_io::git_branches(repo)
-            .await?
-            .worktrees
-            .into_iter()
-            .find(|tree| {
-                !tree.main
-                    && (Some(&tree.path) == run.worktree.as_ref()
-                        || tree.branch.as_ref() == Some(branch))
-            })
-            .map(|tree| tree.path);
+        // By its branch too, as a restart may have come before the path was kept.
+        // Neither makes it the run's own.
+        remains.worktree = None;
+        for tree in workspace_io::git_branches(repo).await?.worktrees {
+            let (here, on_it) = (
+                Some(&tree.path) == run.worktree.as_ref(),
+                tree.branch.as_ref() == Some(branch),
+            );
+            if !on_it && (tree.main || !here) {
+                continue;
+            }
+            let own = !tree.main
+                && if FsPath::new(&tree.path).exists() {
+                    is_marked(FsPath::new(&tree.path), run.id).await
+                } else {
+                    // Only Git's record of it is left.
+                    here && on_it
+                };
+            if own {
+                remains.worktree = Some(tree.path);
+            } else {
+                remains.unclear = true;
+            }
+        }
         remains.branch = valid_rev(repo, &format!("refs/heads/{branch}"))
             .await
             .ok()
@@ -2005,6 +2136,12 @@ impl Remains {
                 "The workspace this ran in was removed there or its directory cannot be read, so nothing was deleted",
             )));
         };
+        if self.unclear {
+            return Ok(Some(Kept::new(
+                "unknown_worktree",
+                "A worktree is in the place or on the branch of this run and is not known to be the run's own, so nothing was deleted. The person at that machine can remove it",
+            )));
+        }
         if let (Some((branch, tip)), Some(head)) = (&self.branch, head) {
             let within = ["merge-base", "--is-ancestor", tip, head];
             if tip != head && git_text(repo, &within).await?.is_none() {
@@ -2015,12 +2152,35 @@ impl Remains {
             }
         }
         if let Some(path) = &self.worktree {
-            // So that nothing starts to work in it meanwhile.
+            // So that nothing starts to work in it meanwhile: sessions start,
+            // and move to a worktree, with this lock held.
+            let guard = state.operations.lock().await;
             let Ok(_claim) = crate::worktree_cleanup::Claim::take(path) else {
                 return Ok(Some(Kept::new(
                     "busy",
                     "The worktree is being cleaned up already; try again in a moment",
                 )));
+            };
+            let others = db(state, |store| store.list_sessions(None))
+                .await?
+                .iter()
+                .filter(|session| {
+                    Some(session.id) != run.session_id
+                        && session.checkout_path.as_deref() == Some(path)
+                })
+                .count();
+            drop(guard);
+            if others > 0 {
+                return Ok(Some(Kept::new(
+                    "in_use",
+                    format!(
+                        "{others} other session(s) on that machine use the worktree, so it was not deleted. The person there can move them to another branch or delete them"
+                    ),
+                )));
+            }
+            let seal = match crate::worktree_cleanup::confirmation(path).await {
+                Ok(seal) => seal,
+                Err(error) => return Ok(Some(Kept::new("failed", error.message))),
             };
             if let Some(directory) = self.directory() {
                 let files = uncommitted(directory).await?;
@@ -2034,6 +2194,30 @@ impl Remains {
                         files: files.into_iter().take(FILES_NAMED).collect(),
                     }));
                 }
+                let unseen = crate::worktree_cleanup::unseen(directory).await?;
+                for (reason, what, files) in [
+                    (
+                        "hidden_changes",
+                        "files whose changes Git was told not to show",
+                        unseen.hidden,
+                    ),
+                    (
+                        "ignored_files",
+                        "files Git ignores, which are nowhere else",
+                        unseen.ignored,
+                    ),
+                ] {
+                    if !files.is_empty() {
+                        return Ok(Some(Kept {
+                            reason,
+                            message: format!(
+                                "The worktree has {what}, so it was not deleted: {}",
+                                named(&files)
+                            ),
+                            files: files.into_iter().take(FILES_NAMED).collect(),
+                        }));
+                    }
+                }
                 if let Err(error) = crate::worktree_cleanup::nothing_inside(state, repo, path).await
                 {
                     return Ok(Some(Kept::new("in_use", error.message)));
@@ -2045,7 +2229,10 @@ impl Remains {
                     )));
                 }
             }
-            if let Err(error) = workspace_io::git_worktree_remove(repo, path, false).await {
+            // Only as it was looked at above.
+            let removed =
+                crate::worktree_cleanup::remove(state, repo, path, false, Some(&seal)).await;
+            if let Err(error) = removed {
                 return Ok(Some(Kept::new("failed", error.message)));
             }
         }

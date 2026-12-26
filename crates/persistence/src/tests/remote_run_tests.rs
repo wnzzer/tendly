@@ -57,7 +57,7 @@ fn report(store: &Store, run: Uuid, session: SessionId, notes: Option<&ProgressU
         question: None,
     };
     store
-        .add_remote_report(run, session, report, Some("coding"), None, notes)
+        .add_remote_report(run, session, report, Some("coding"), None, notes, None)
         .unwrap()
         .id
 }
@@ -146,9 +146,7 @@ fn a_remote_run_its_messages_and_cursor_survive_reopening() {
         };
         last = report(&store, run, session, Some(&second));
         store.read_remote_reports_to(run, last).unwrap();
-        store
-            .queue_remote_message(run, message, "Go on", true)
-            .unwrap();
+        store.queue_remote_message(run, message, "Go on").unwrap();
         store.cut_off_remote_run(run).unwrap();
     }
     let store = Store::open(&fixture.path).unwrap();
@@ -168,7 +166,7 @@ fn a_remote_run_its_messages_and_cursor_survive_reopening() {
     );
     assert_eq!(store.runs_with_queued_messages().unwrap(), [run]);
     let queued = store.remote_message(run, message).unwrap().unwrap();
-    assert!(queued.resume);
+    assert_eq!(queued.sent_as, message);
     assert_eq!(queued.delivery, RemoteDelivery::Queued);
 
     // Told to go on, it is no longer cut off.
@@ -217,13 +215,50 @@ fn remote_reports_are_read_from_a_cursor_that_never_goes_back() {
 }
 
 #[test]
+fn a_remote_question_is_recorded_with_what_it_offers_or_not_at_all() {
+    let store = Store::open(":memory:").unwrap();
+    let (run, session) = begun(&store);
+    let options = ["A".to_owned(), "B".to_owned()];
+    let asked = || {
+        let report = NewReport {
+            state: ReportState::Waiting,
+            summary: "Stuck",
+            detail: None,
+            question: Some("A or B?"),
+        };
+        let ask = NewAsk {
+            options: &options,
+            command: Some("git status"),
+            check: None,
+        };
+        store.add_remote_report(run, session, report, Some("coding"), None, None, Some(&ask))
+    };
+    let id = asked().unwrap().id;
+    let ask = store.report_ask(id).unwrap().unwrap();
+    assert_eq!(ask.options, options);
+    assert_eq!(ask.command.as_deref(), Some("git status"));
+
+    // Without a place for the options the report is not there to be read
+    // either, so no cursor can pass it.
+    store
+        .connection
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TABLE report_asks")
+        .unwrap();
+    assert!(asked().is_err());
+    let read = store.remote_reports(session, 0, 10).unwrap();
+    assert_eq!(read.len(), 1);
+}
+
+#[test]
 fn a_remote_message_is_kept_once_and_withdrawn_when_the_run_is_cancelled() {
     let store = Store::open(":memory:").unwrap();
     let (run, _) = begun(&store);
     let [first, second, third] = [(); 3].map(|()| Uuid::new_v4());
     let delivery = |id| store.remote_message(run, id).unwrap().unwrap().delivery;
     for id in [first, second, first, third] {
-        store.queue_remote_message(run, id, "Text", false).unwrap();
+        store.queue_remote_message(run, id, "Text").unwrap();
     }
     let order: Vec<Uuid> = store
         .remote_messages(run)
@@ -236,17 +271,17 @@ fn a_remote_message_is_kept_once_and_withdrawn_when_the_run_is_cancelled() {
     store
         .set_remote_delivery(run, first, RemoteDelivery::Delivered, None)
         .unwrap();
-    store
-        .queue_remote_message(run, first, "Text", true)
-        .unwrap();
+    store.queue_remote_message(run, first, "Text").unwrap();
     assert_eq!(delivery(first), RemoteDelivery::Delivered, "not again");
     store
         .set_remote_delivery(run, second, RemoteDelivery::Failed, Some("no client"))
         .unwrap();
-    store
-        .queue_remote_message(run, second, "Text", false)
-        .unwrap();
+    let tried = || store.remote_message(run, second).unwrap().unwrap().sent_as;
+    let again = tried();
+    assert_ne!(again, second, "the conversation may know the first id");
+    store.queue_remote_message(run, second, "Text").unwrap();
     assert_eq!(delivery(second), RemoteDelivery::Queued, "tried again");
+    assert_eq!(tried(), again);
 
     for _ in 0..2 {
         store.cancel_remote_run(run).unwrap();

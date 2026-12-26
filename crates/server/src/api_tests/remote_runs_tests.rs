@@ -1115,16 +1115,22 @@ async fn the_person_there_can_always_stop_it() {
 }
 
 #[tokio::test]
-async fn unpairing_puts_away_what_that_machine_left_but_not_uncommitted_work() {
+async fn unpairing_stops_what_that_machine_left_and_leaves_the_rest_to_the_person() {
     let rig = Rig::new(peers::Grant::Spawn).await;
     let repo = rig.there.path.join("repo");
+    let (confirmed, _, head) = rig.finished("confirmed").await;
+    fs::write(rig.worktree(confirmed).join("scratch"), "mine\n").unwrap();
+    assert_eq!(rig.acknowledge(confirmed, &head).await["cleaned"], false);
     let (done, done_session, head) = rig.finished("result").await;
     let (idle, view) = rig.start("SIMULATE_STALL").await;
     let idle_session = Rig::session(&view);
     let (dirty, view) = rig.start("SIMULATE_STALL").await;
     let dirty_session = Rig::session(&view);
-    let trees = [done, idle, dirty].map(|run| rig.worktree(run));
+    let runs = [done, idle, dirty, confirmed];
+    let trees = runs.map(|run| rig.worktree(run));
     fs::write(trees[2].join("draft"), "not committed\n").unwrap();
+    let held = rig.cleanup_reasons(&trees[0]).await;
+    assert!(held.contains(&"ticket_active".to_owned()), "{held:?}");
 
     let peer = rig.there.state.peers.list()[0].id;
     let (status, _) = rig
@@ -1132,69 +1138,637 @@ async fn unpairing_puts_away_what_that_machine_left_but_not_uncommitted_work() {
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let state = &rig.there.state;
-    let put_away = async |run: Uuid| {
+    let record = |run: Uuid| state.store.remote_run(run).unwrap().unwrap();
+    let settled = async |holds: &dyn Fn() -> bool| {
         for _ in 0..1000 {
-            let run = state.store.remote_run(run).unwrap().unwrap();
-            if run.cleaned_at.is_some() {
+            if holds() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("{run} was not put away");
+        panic!("it did not settle");
     };
-    put_away(done).await;
-    put_away(idle).await;
-    // Its turn is the last: wait until its client was stopped.
-    for _ in 0..500 {
-        if !state
-            .chats
-            .get(dirty_session)
-            .is_some_and(|chat| chat.running())
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    for session in [done_session, idle_session, dirty_session] {
-        assert!(!state.chats.get(session).is_some_and(|chat| chat.running()));
-    }
-    assert!(!trees[0].exists() && !trees[1].exists());
-    // Commits nobody fetched are on their branch still.
-    let branch = |run: Uuid| format!("refs/heads/tendly/run-{run}");
-    assert_eq!(git(&repo, &["rev-parse", &branch(done)]), head);
-    assert_eq!(git(&repo, &["for-each-ref", &branch(idle)]), "");
-    assert_eq!(
-        fs::read_to_string(trees[2].join("draft")).unwrap(),
-        "not committed\n"
-    );
-    assert!(
-        state
-            .store
-            .remote_run(dirty)
-            .unwrap()
-            .unwrap()
-            .cleaned_at
-            .is_none()
-    );
+    let sessions = [done_session, idle_session, dirty_session];
+    settled(&|| {
+        runs.iter()
+            .all(|run| record(*run).state == tendly_persistence::RemoteRunState::Cancelled)
+            && !sessions
+                .iter()
+                .any(|id| state.chats.get(*id).is_some_and(|chat| chat.running()))
+    })
+    .await;
 
-    // The sessions can be deleted now. The one with a draft leaves it where it
-    // is, and goes with the rest once the person has dealt with that.
-    let delete = async |session: Uuid| {
+    // Neither this nor a start without that machine deletes any of it, though
+    // it was confirmed and nothing keeps it any more.
+    let branch = |run: Uuid| format!("refs/heads/tendly/run-{run}");
+    let all_there = || {
+        for (run, tree) in runs.iter().zip(&trees) {
+            assert!(tree.exists(), "{run}");
+            assert_ne!(git(&repo, &["for-each-ref", &branch(*run)]), "");
+            let reference = format!("refs/tendly/run/{run}");
+            assert_ne!(git(&repo, &["for-each-ref", &reference]), "");
+            assert!(record(*run).cleaned_at.is_none());
+        }
+    };
+    fs::remove_file(trees[3].join("scratch")).unwrap();
+    crate::remote_runs::reconcile_after_restart(state)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let later = chrono::Utc::now() + chrono::Duration::days(30);
+    crate::worktree_cleanup::sweep(state, later).await.unwrap();
+    all_there();
+
+    // It was stopped once. What the person goes on with here is theirs.
+    let mine = "SIMULATE_STALL mine".to_owned();
+    crate::conversations::say_once(state, dirty_session, Uuid::new_v4(), mine)
+        .await
+        .unwrap();
+    crate::remote_runs::left_behind(state);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(state.chats.get(dirty_session).unwrap().running());
+    state.chats.stop(dirty_session).await.unwrap();
+
+    // The person sees them all among the worktrees to clean up.
+    for tree in &trees {
+        let reasons = rig.cleanup_reasons(tree).await;
+        assert_eq!(reasons, ["not_managed"], "{tree:?}");
+    }
+    // The person can delete the sessions and worktrees now, one with
+    // uncommitted work only after dealing with that.
+    for session in sessions {
         let path = format!("/api/sessions/{session}");
         let archive = json!({ "archived": true });
         rig.local("PATCH", &format!("{path}/archive"), archive)
             .await;
         let (status, answer) = rig.local("DELETE", &path, Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+    assert!(!trees[1].exists(), "nothing was in it");
+    assert!(trees[0].exists() && trees[2].join("draft").exists());
+    let delete = async |tree: &PathBuf| {
+        let path = tree.to_str().unwrap();
+        let confirm = crate::worktree_cleanup::confirmation(path).await.unwrap();
+        let path = json!({ "path": path, "confirm": confirm });
+        let url = format!(
+            "/api/workspaces/{}/git/worktrees/remove",
+            record(done).workspace_id
+        );
+        rig.local("POST", &url, path).await.0
     };
-    delete(dirty_session).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_ne!(delete(&trees[2]).await, StatusCode::OK);
     assert!(trees[2].join("draft").exists());
     fs::remove_file(trees[2].join("draft")).unwrap();
-    delete(idle_session).await;
-    put_away(dirty).await;
-    assert!(!trees[2].exists());
-    assert_eq!(git(&repo, &["for-each-ref", "refs/tendly"]), "");
-    delete(done_session).await;
+    for tree in [&trees[0], &trees[2], &trees[3]] {
+        assert_eq!(delete(tree).await, StatusCode::OK);
+        assert!(!tree.exists());
+    }
+    assert_eq!(git(&repo, &["rev-parse", &branch(done)]), head);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn a_worktree_that_is_not_the_runs_own_is_never_deleted() {
+    let rig = Rig::new(peers::Grant::Spawn).await;
+    let repo = rig.there.path.join("repo");
+    // The person took the branch over: once elsewhere, once at the same path.
+    for same_place in [false, true] {
+        let (run, _, head) = rig.finished(&format!("result-{same_place}")).await;
+        let branch = format!("tendly/run-{run}");
+        let first = rig.worktree(run);
+        let place = if same_place {
+            first.clone()
+        } else {
+            rig.there.path.join("mine")
+        };
+        let session = rig.view(run).await["session_id"].clone();
+        rig.there
+            .state
+            .chats
+            .stop(session.as_str().unwrap().parse().unwrap())
+            .await
+            .unwrap();
+        git(&repo, &["worktree", "remove", first.to_str().unwrap()]);
+        git(
+            &repo,
+            &["worktree", "add", "-q", place.to_str().unwrap(), &branch],
+        );
+        let ended = rig.acknowledge(run, &head).await;
+        assert_eq!(ended["cleaned"], false, "{ended}");
+        assert_eq!(ended["kept"]["reason"], "unknown_worktree", "{ended}");
+        assert!(place.join(".git").exists());
+        assert_eq!(git(&repo, &["rev-parse", &branch]), head);
+
+        // Gone, the rest of the run can go too.
+        git(&repo, &["worktree", "remove", place.to_str().unwrap()]);
+        assert_eq!(rig.acknowledge(run, &head).await["cleaned"], true);
+        rig.assert_gone(run);
+    }
+    rig.end().await;
+}
+
+/// A pairing asked for by a machine reached at `url`.
+async fn pair_again(rig: &Rig, url: &str) {
+    let code = rig.there.state.peers.invite(peers::Grant::Spawn);
+    let key = "k".repeat(40);
+    let asked = json!({ "name": "again", "url": url, "token": key, "grant": "view",
+        "peer_api": 1, "code": code });
+    let (status, answer) = rig.ask_as("", "POST", "pair", asked).await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+#[tokio::test]
+async fn pairing_again_stops_the_runs_of_the_pairing_it_replaces() {
+    let rig = Rig::new(peers::Grant::Spawn).await;
+    let state = &rig.there.state;
+    let url = "http://192.0.2.7:8787/";
+    let before = state.peers.list()[0].id;
+    state
+        .peers
+        .amend(before, |peer| peer.url = Some(url.to_owned()));
+    let (run, view) = rig.start("SIMULATE_APPROVAL").await;
+    let session = Rig::session(&view);
+    rig.status(run, "waiting_for_approval").await;
+    let work = rig.worktree(run);
+
+    pair_again(&rig, url).await;
+    let machines = state.peers.list();
+    assert!(machines.len() == 1 && machines[0].id != before);
+    let started = std::time::Instant::now();
+    while state.chats.get(session).is_some_and(|chat| chat.running()) {
+        assert!(started.elapsed() < Duration::from_secs(10), "still running");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let record = state.store.remote_run(run).unwrap().unwrap();
+    assert_eq!(record.state, tendly_persistence::RemoteRunState::Cancelled);
+    assert!(crate::conversations::pending_permissions(state, session).is_empty());
+    let working = crate::remote_runs::working(state).await.unwrap();
+    assert!(working.is_empty(), "its place is free");
+    // What it did stays, and is the person's to delete.
+    assert!(work.exists() && record.cleaned_at.is_none());
+    let repo = rig.there.path.join("repo");
+    git(&repo, &["rev-parse", &format!("tendly/run-{run}")]);
+    git(&repo, &["rev-parse", &format!("refs/tendly/run/{run}")]);
+    assert_eq!(rig.cleanup_reasons(&work).await, ["not_managed"]);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn pairings_that_cannot_be_read_are_not_taken_for_none() {
+    let mut rig = Rig::new(peers::Grant::Spawn).await;
+    let (run, session, head) = rig.finished("result").await;
+    let work = rig.worktree(run);
+    let file = rig.there.state.peers.file().to_owned();
+    let saved = fs::read_to_string(&file).unwrap();
+    let folder = file.parent().unwrap().to_owned();
+    fs::write(&file, &saved[..saved.len() / 2]).unwrap();
+    rig.there.state.peers = peers::Peers::new(&folder);
+    let state = &rig.there.state;
+    assert!(state.peers.unread() && state.peers.list().is_empty());
+    crate::remote_runs::reconcile_after_restart(state)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let record = || state.store.remote_run(run).unwrap().unwrap();
+    assert_eq!(record().state, tendly_persistence::RemoteRunState::Running);
+    assert!(
+        crate::remote_runs::keeps_session(state, session)
+            .await
+            .unwrap()
+    );
+    let held = rig.cleanup_reasons(&work).await;
+    assert!(held.contains(&"ticket_active".to_owned()), "{held:?}");
+    // Nothing that adds no machine writes over it.
+    state.peers.amend(Uuid::new_v4(), |_| {});
+    assert_eq!(fs::read_to_string(&file).unwrap().len(), saved.len() / 2);
+
+    // Readable again, it is as it was.
+    fs::write(&file, &saved).unwrap();
+    state.peers.amend(Uuid::new_v4(), |_| {});
+    assert!(!state.peers.unread());
+    assert_eq!(state.peers.list().len(), 1);
+
+    // Pairing with it damaged keeps the damaged one, and settles who is paired.
+    fs::write(&file, "[{").unwrap();
+    rig.there.state.peers = peers::Peers::new(&folder);
+    let state = &rig.there.state;
+    let server = std::mem::replace(&mut rig.server, tokio::spawn(async {}));
+    stop(server).await;
+    (_, rig.server) = serve_at(&rig.there, rig.address.port()).await;
+    pair_again(&rig, "http://192.0.2.7:8787/").await;
+    assert!(!state.peers.unread());
+    let aside = fs::read_dir(&folder).unwrap().flatten().find(|entry| {
+        let name = entry.file_name();
+        name.to_string_lossy().starts_with("peers.json.unreadable-")
+    });
+    assert_eq!(fs::read_to_string(aside.unwrap().path()).unwrap(), "[{");
+    assert!(
+        !crate::remote_runs::keeps_session(state, session)
+            .await
+            .unwrap()
+    );
+    assert!(work.exists());
+    assert_eq!(git(&work, &["rev-parse", "HEAD"]), head);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn what_git_does_not_show_is_told_and_kept() {
+    let rig = Rig::new(peers::Grant::Spawn).await;
+    let (run, _, _) = rig.finished("result").await;
+    let work = rig.worktree(run);
+    let head = commit(
+        &work,
+        ".gitignore",
+        b".env.local\ndist/\ntarget/\nnode_modules/\n",
+    );
+    // What a build makes again is no reason to keep it.
+    for built in ["target", "web/node_modules"] {
+        fs::create_dir_all(work.join(built)).unwrap();
+        fs::write(work.join(built).join("made"), "again\n").unwrap();
+    }
+    let view = rig.view(run).await;
+    assert_eq!(view["uncommitted"], 0, "{view}");
+    fs::write(work.join(".env.local"), "ONLY=here\n").unwrap();
+    fs::create_dir(work.join("dist")).unwrap();
+    fs::write(work.join("dist/report"), "found\n").unwrap();
+    git(&work, &["update-index", "--assume-unchanged", "readme"]);
+    fs::write(work.join("readme"), "changed\n").unwrap();
+    let view = rig.view(run).await;
+    assert_eq!(view["ignored_files"], 2, "{view}");
+    assert_eq!(view["hidden_changes"], 1, "{view}");
+    assert_eq!(view["uncommitted"], 3, "{view}");
+
+    let kept = async |reason: &str, files: Value| {
+        let ended = rig.acknowledge(run, &head).await;
+        assert_eq!(ended["cleaned"], false, "{ended}");
+        assert_eq!(ended["kept"]["reason"], reason, "{ended}");
+        assert_eq!(ended["kept"]["files"], files, "{ended}");
+        assert!(work.join("target/made").exists());
+    };
+    kept("hidden_changes", json!(["readme"])).await;
+    assert_eq!(
+        fs::read_to_string(work.join("readme")).unwrap(),
+        "changed\n"
+    );
+    git(&work, &["update-index", "--no-assume-unchanged", "readme"]);
+    git(&work, &["checkout", "-q", "readme"]);
+    git(&work, &["update-index", "--skip-worktree", "readme"]);
+    kept("hidden_changes", json!(["readme"])).await;
+    git(&work, &["update-index", "--no-skip-worktree", "readme"]);
+    kept("ignored_files", json!([".env.local", "dist/"])).await;
+    fs::remove_dir_all(work.join("dist")).unwrap();
+    kept("ignored_files", json!([".env.local"])).await;
+    assert_eq!(
+        fs::read_to_string(work.join(".env.local")).unwrap(),
+        "ONLY=here\n"
+    );
+    fs::remove_file(work.join(".env.local")).unwrap();
+    assert_eq!(rig.acknowledge(run, &head).await["cleaned"], true);
+    assert!(!work.exists());
+    rig.assert_gone(run);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn a_worktree_another_session_uses_is_kept() {
+    let rig = Rig::new(peers::Grant::Spawn).await;
+    let (run, _, head) = rig.finished("result").await;
+    let work = rig.worktree(run);
+    let store = &rig.there.state.store;
+    let other = store
+        .create_session(rig.workspace, ProviderKind::Codex, "mine")
+        .unwrap();
+    let path = work.to_str();
+    store
+        .set_session_checkout(other.id, path, None, None, "there")
+        .unwrap();
+    let ended = rig.acknowledge(run, &head).await;
+    assert_eq!(ended["cleaned"], false, "{ended}");
+    assert_eq!(ended["kept"]["reason"], "in_use", "{ended}");
+    assert!(work.exists());
+    store
+        .set_session_checkout(other.id, None, None, None, "home")
+        .unwrap();
+    assert_eq!(rig.acknowledge(run, &head).await["cleaned"], true);
+    rig.assert_gone(run);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn a_message_that_failed_while_nobody_waited_is_not_passed_over() {
+    let rig = Rig::new(peers::Grant::Spawn).await;
+    let (run, session, _) = rig.finished("result").await;
+    let store = &rig.there.state.store;
+    let first = Uuid::new_v4();
+    let text = "SIMULATE_APPROVAL rework";
+    store.queue_remote_message(run, first, text).unwrap();
+    let failed = tendly_persistence::RemoteDelivery::Failed;
+    store
+        .set_remote_delivery(run, first, failed, Some("no client"))
+        .unwrap();
+    let view = rig.view(run).await;
+    assert_eq!(view["status"], "delivery_failed", "{view}");
+    assert_eq!(view["last_report_state"], "ready");
+    let expected = json!([{ "message_id": first, "error": "no client" }]);
+    assert_eq!(view["failed_messages"], expected);
+    assert_eq!(view["queued_messages"], 0);
+
+    // Another sent since stands in for it.
+    let path = format!("runs/{run}/messages");
+    let second = json!({ "message_id": Uuid::new_v4(), "text": text });
+    assert_eq!(rig.ok("POST", &path, second).await["delivery"], "delivered");
+    let view = rig.status(run, "waiting_for_approval").await;
+    assert_eq!(view["failed_messages"], json!([]));
+    rig.approve(session).await;
+
+    // The same one sent again does too.
+    rig.status(run, "finished").await;
+    let third = Uuid::new_v4();
+    store.queue_remote_message(run, third, text).unwrap();
+    store
+        .set_remote_delivery(run, third, failed, Some("no client"))
+        .unwrap();
+    rig.status(run, "delivery_failed").await;
+    let again = json!({ "message_id": third, "text": text });
+    assert_eq!(rig.ok("POST", &path, again).await["delivery"], "delivered");
+    let view = rig.status(run, "waiting_for_approval").await;
+    assert_eq!(view["failed_messages"], json!([]));
+    rig.end().await;
+}
+
+impl Rig {
+    /// Why the list of worktrees to clean up says that one stays.
+    async fn cleanup_reasons(&self, tree: &std::path::Path) -> Vec<String> {
+        let url = format!("/api/workspaces/{}/worktrees/cleanup", self.workspace);
+        let (status, listed) = self.local("GET", &url, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let all = listed["worktrees"].as_array().unwrap();
+        let one = all.iter().find(|one| one["path"] == tree.to_str().unwrap());
+        serde_json::from_value(one.unwrap()["reasons"].clone()).unwrap()
+    }
+
+    async fn upload(&self, run: Uuid, commit: &str, bytes: Vec<u8>) -> (u16, Value) {
+        let url = format!(
+            "http://{}/api/peer/runs/{run}/bundle?workspace={}&commit={commit}",
+            self.address, self.workspace
+        );
+        let sent = client(&self.key)(reqwest::Method::PUT, url)
+            .body(bytes)
+            .send()
+            .await
+            .unwrap();
+        (sent.status().as_u16(), sent.json().await.unwrap())
+    }
+
+    async fn limits(&self, slots: usize) {
+        let mut settings = crate::scheduler::settings(&self.there.state);
+        settings.slots = slots;
+        crate::scheduler::save_settings(&self.there.state, &settings)
+            .await
+            .unwrap();
+    }
+
+    /// The person there ends a run's client in the middle of its turn.
+    async fn interrupt(&self, run: Uuid) {
+        let session = Self::session(&self.view(run).await);
+        let path = format!("/api/sessions/{session}/stop");
+        let (status, stopped) = self.local("POST", &path, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{stopped}");
+        self.status(run, "interrupted").await;
+    }
+}
+
+async fn packed(repo: &std::path::Path, commit: &str, have: &[String]) -> Vec<u8> {
+    let packed = ticket_bundle::pack_for_peer(repo, commit, have, MAX_BUNDLE_BYTES);
+    let Outbound::Bundle(bundle) = packed.await.unwrap() else {
+        panic!("a bundle is needed");
+    };
+    fs::read(bundle.path()).unwrap()
+}
+
+#[tokio::test]
+async fn a_run_confirmed_before_it_started_is_over() {
+    let rig = Rig::new(peers::Grant::Spawn).await;
+    let mine = rig.here.path.join("repo");
+    let from = commit(&mine, "ticket.txt", b"to do\n");
+    let bytes = packed(&mine, &from, std::slice::from_ref(&rig.base)).await;
+    let run = Uuid::new_v4();
+    assert_eq!(rig.upload(run, &from, bytes.clone()).await.0, 200);
+    assert_eq!(rig.view(run).await["status"], "received");
+    assert_eq!(rig.acknowledge(run, &from).await["cleaned"], true);
+    rig.assert_gone(run);
+
+    let (status, answer) = rig.upload(run, &from, bytes.clone()).await;
+    assert_eq!((status, &answer["code"]), (409, &json!("acknowledged")));
+    let mut body = rig.start_body("SIMULATE_STALL");
+    body["commit"] = json!(from);
+    let path = format!("runs/{run}/start");
+    rig.refused("POST", &path, body.clone(), (409, "acknowledged"))
+        .await;
+    rig.assert_gone(run);
+    assert_eq!(rig.sessions(), 0);
+
+    // Under an id of its own the same work can start.
+    let run = Uuid::new_v4();
+    assert_eq!(rig.upload(run, &from, bytes).await.0, 200);
+    rig.ok("POST", &format!("runs/{run}/start"), body).await;
+    rig.status(run, "running").await;
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn code_of_another_repository_is_not_taken() {
+    let rig = Rig::new(peers::Grant::Spawn).await;
+    let stranger = rig.here.path.join("stranger");
+    fs::create_dir(&stranger).unwrap();
+    git(&stranger, &["init", "-q"]);
+    git(&stranger, &["config", "user.name", "Test"]);
+    git(&stranger, &["config", "user.email", "test@example.invalid"]);
+    let foreign = commit(&stranger, "other", b"another repository\n");
+    let run = Uuid::new_v4();
+    let whole = packed(&stranger, &foreign, &[]).await;
+    let (status, answer) = rig.upload(run, &foreign, whole).await;
+    assert_eq!((status, &answer["code"]), (409, &json!("no_repository")));
+    let repo = rig.there.path.join("repo");
+    let known = Command::new("git")
+        .args(["cat-file", "-e", &foreign])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(!known.status.success(), "nothing of it was let in");
+    let mut body = rig.start_body("Work");
+    body["commit"] = json!(foreign);
+    rig.refused(
+        "POST",
+        &format!("runs/{run}/start"),
+        body,
+        (409, "missing_commits"),
+    )
+    .await;
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn tickets_here_leave_the_places_that_runs_have() {
+    use crate::endpoint_routing::{Pool, Start};
+    let rig = Rig::new(peers::Grant::Spawn).await;
+    rig.limits(2).await;
+    let state = &rig.there.state;
+    let requirement = Uuid::new_v4();
+    let asked = async || {
+        let pool = Pool::load(state).await.unwrap();
+        let limits = crate::scheduler::settings(state);
+        let profile = pool
+            .profiles
+            .iter()
+            .find(|profile| profile.id == rig.endpoint)
+            .unwrap();
+        (
+            pool.room(&limits, requirement, Start::New)
+                .map_err(|wait| wait.kind),
+            pool.capacity(profile, &limits, None, Start::New)
+                .map_err(|wait| wait.kind),
+        )
+    };
+    assert_eq!(asked().await, (Ok(()), Ok(())));
+    let (first, _) = rig.start("SIMULATE_STALL").await;
+    assert_eq!(asked().await, (Ok(()), Ok(())));
+
+    let mut settings = crate::scheduler::settings(state);
+    settings.per_endpoint.insert(rig.endpoint, 1);
+    crate::scheduler::save_settings(state, &settings)
+        .await
+        .unwrap();
+    assert_eq!(asked().await, (Ok(()), Err("endpoint_slots")));
+    rig.limits(1).await;
+    assert_eq!(asked().await.0, Err("global_slots"));
+    let (_, shown) = rig
+        .local("GET", "/api/orchestrator/settings", Value::Null)
+        .await;
+    let shown = &shown["slots_in_use"];
+    assert_eq!(
+        (&shown["total"], &shown["remote_runs"]),
+        (&json!(1), &json!(1))
+    );
+    assert_eq!(shown["by_endpoint"][rig.endpoint.to_string()], 1);
+
+    let path = format!("runs/{first}/cancel");
+    rig.ok("POST", &path, json!({})).await;
+    assert_eq!(asked().await, (Ok(()), Ok(())));
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn runs_told_to_go_on_at_once_do_not_share_a_place() {
+    let rig = Rig::new(peers::Grant::Spawn).await;
+    rig.limits(16).await;
+    let mut cut_off = Vec::new();
+    for _ in 0..4 {
+        cut_off.push(rig.start("SIMULATE_STALL").await.0);
+    }
+    for run in &cut_off {
+        rig.interrupt(*run).await;
+    }
+    for _ in 0..3 {
+        rig.start("SIMULATE_STALL").await;
+    }
+    let asks = cut_off.iter().map(async |run| {
+        let go_on = json!({ "message_id": Uuid::new_v4(), "text": "SIMULATE_STALL",
+            "resume": true });
+        rig.ask("POST", &format!("runs/{run}/messages"), go_on)
+            .await
+    });
+    let answers = futures_util::future::join_all(asks).await;
+    let went_on = answers.iter().filter(|(status, _)| *status == 200).count();
+    assert_eq!(went_on, 1, "{answers:?}");
+    for (status, answer) in &answers {
+        assert!(
+            *status == 200 || answer["reason"] == "machine_limit",
+            "{answer}"
+        );
+    }
+    // What was refused was not kept to be delivered later.
+    crate::remote_runs::deliver_queued(&rig.there.state).await;
+    let peer = rig.there.state.peers.list()[0].id;
+    let running = crate::remote_runs::running_for(&rig.there.state, peer);
+    assert_eq!(running.await.unwrap(), 4);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn being_told_to_go_on_counts_for_one_interruption() {
+    let database = "resumed.sqlite";
+    let mut rig = Rig::on(peers::Grant::Spawn, Some(database)).await;
+    let (run, _) = rig.start("SIMULATE_STALL").await;
+    rig.status(run, "running").await;
+    let path = format!("runs/{run}/messages");
+    let earlier = json!({ "message_id": Uuid::new_v4(), "text": "SIMULATE_STALL earlier" });
+    let sent = rig.ok("POST", &path, earlier).await;
+    assert_eq!(sent["delivery"], "queued");
+    rig.interrupt(run).await;
+    // The earlier message is the first to go, so this one waits.
+    let go_on = json!({ "message_id": Uuid::new_v4(), "text": "SIMULATE_STALL go on",
+        "resume": true });
+    let sent = rig.ok("POST", &path, go_on.clone()).await;
+    assert_eq!(sent["delivery"], "queued");
+    rig.status(run, "running").await;
+
+    rig.interrupt(run).await;
+    let still = async |rig: &Rig| {
+        crate::scheduler::pass(&rig.there.state).await;
+        crate::remote_runs::deliver_queued(&rig.there.state).await;
+        let view = rig.view(run).await;
+        assert_eq!(view["status"], "interrupted", "{view}");
+        assert_eq!(view["queued_messages"], 1);
+    };
+    still(&rig).await;
+    rig.restart(database, true).await;
+    still(&rig).await;
+    // The person says so again.
+    assert_eq!(rig.ok("POST", &path, go_on).await["delivery"], "delivered");
+    rig.status(run, "running").await;
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn a_message_the_client_never_got_is_really_sent_again() {
+    let rig = Rig::new(peers::Grant::Spawn).await;
+    let (run, session, _) = rig.finished("result").await;
+    let state = &rig.there.state;
+    // As it is left when the client is gone just as it is handed the message:
+    // the conversation has it, with its id, and the client does not.
+    let id = Uuid::new_v4();
+    let text = "SIMULATE_APPROVAL again";
+    state.store.queue_remote_message(run, id, text).unwrap();
+    let system = tendly_domain::Ref::system();
+    state
+        .store
+        .submit_chat_message_from(session, &id.to_string(), text, false, &system)
+        .unwrap();
+    crate::conversations::persist(
+        state,
+        session,
+        json!({ "type": "turn", "id": id, "status": "failed" }),
+    )
+    .await
+    .unwrap();
+    let failed = tendly_persistence::RemoteDelivery::Failed;
+    state
+        .store
+        .set_remote_delivery(run, id, failed, Some("no client"))
+        .unwrap();
+
+    let path = format!("runs/{run}/messages");
+    let again = json!({ "message_id": id, "text": text });
+    let sent = rig.ok("POST", &path, again.clone()).await;
+    assert_eq!(sent["delivery"], "delivered");
+    // Only a client that got it asks for this.
+    rig.status(run, "waiting_for_approval").await;
+    let sent = rig.ok("POST", &path, again).await;
+    assert_eq!(sent["delivery"], "delivered");
+    let events = state.store.conversation(session).unwrap().events;
+    let times = events.iter().filter(|event| event["text"] == text).count();
+    assert_eq!(times, 2, "the try that failed and the one that did not");
     rig.end().await;
 }
