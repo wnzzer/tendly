@@ -214,10 +214,19 @@ for await(const line of createInterface({input:process.stdin})){
     if(process.env.FIXTURE_NAMED)log({event:'received',endpoint:process.env.FIXTURE_NAMED,text});
     const replay=()=>send({type:'user',isReplay:true,uuid:message.uuid,message:message.message});
     // Written while `hold` runs: `join` is read inside that turn, `late` only
-    // after it ended, so it runs as a turn of its own.
-    if(holding&&(text==='join'||text==='late')){
+    // after it ended, so it runs as a turn of its own. `join-steps` works on for
+    // more than a page of history before it answers; `join-updates` also says
+    // something now and then.
+    if(holding&&/^(join(-steps|-updates)?|late)$/.test(text)){
       holding=false;
-      if(text==='join'){replay();done();}
+      if(text!=='late'){
+        replay();
+        if(text!=='join')for(let step=0;step<1030;step++){
+          if(text==='join-updates'&&step%12===0)send({type:'assistant',message:{id:'update-'+turn+'-'+step,content:[{type:'text',text:'Update '+step}]}});
+          else send({type:'tool_progress',tool_use_id:'step-'+turn+'-'+step,tool_name:'Step '+step});
+        }
+        done();
+      }
       else{done();turn++;replay();done();}
       continue;
     }

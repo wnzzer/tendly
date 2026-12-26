@@ -58,7 +58,7 @@ test("typing writes once in a while, and leaving the page writes the rest", t =>
 
 test("whom a draft is for is kept with it, at once and before its first word", async () => {
   store();
-  const recipient = { value: "ticket:t1", brainTurn: "a1", label: "Plan › T-1" },
+  const recipient = { value: "ticket:t1", at: 7, label: "Plan › T-1" },
     before = createChatDraftStore(true).get("addressed");
   before.recipient = recipient;
   await Promise.resolve();
