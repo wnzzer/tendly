@@ -515,10 +515,12 @@ pub(super) async fn discard_session(
     drop(guard);
     if let Some(claim) = claim {
         // On its own task: a page that closes must not stop Git halfway.
+        let state = state.clone();
         tokio::spawn(async move { crate::tasks::forget(&state, &session, claim).await })
             .await
             .map_err(ApiError::internal)?;
     }
+    crate::remote_runs::left_behind(&state);
     Ok(Json(serde_json::json!({ "id": id })))
 }
 

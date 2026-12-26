@@ -446,6 +446,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     stall::reconcile_after_restart(&state)
         .await
         .map_err(|e| e.message)?;
+    ticket_bundle::sweep_scratches();
     remote_runs::reconcile_after_restart(&state)
         .await
         .map_err(|e| e.message)?;

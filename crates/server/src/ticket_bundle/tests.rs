@@ -660,8 +660,8 @@ async fn a_damaged_or_cut_off_bundle_leaves_nothing_behind() {
         &flipped[..],
         b"not a bundle\n\n".as_slice(),
     ] {
-        let bundle = received(damaged).await;
         forget_scratches();
+        let bundle = received(damaged).await;
         let error = import_for_run(&pair.peer, Uuid::new_v4(), &pair.tip, Some(&bundle))
             .await
             .unwrap_err();
@@ -672,6 +672,9 @@ async fn a_damaged_or_cut_off_bundle_leaves_nothing_behind() {
         );
         assert_eq!(tendly_refs(&pair.peer), "");
         assert!(!has_object(&pair.peer, &pair.tip));
+        // The bundle's own directory and the one it was unpacked in.
+        drop(bundle);
+        assert_no_scratch_left();
     }
 }
 
@@ -830,4 +833,205 @@ async fn repositories_are_matched_by_the_commits_they_share() {
         .await
         .unwrap_err();
     assert!(matches!(error, BundleError::Invalid(_)), "{error}");
+}
+
+#[tokio::test]
+async fn a_run_hands_in_one_result_after_another() {
+    let pair = Pair::new();
+    let ticket = pair.ticket_worktree();
+    let (run, work) = pair.start_run().await;
+    let kept = format!("refs/tendly/in/{run}");
+    let mut heads = Vec::new();
+    for round in ["first", "second", "third"] {
+        commit_file(&work, round, b"done\n");
+        let (head, bundle) = pair.result(&work).await;
+        let name = import_result(&pair.origin, run, &pair.tip, &head, &bundle, "ticket")
+            .await
+            .unwrap();
+        assert_eq!(name, kept);
+        assert_eq!(git(&pair.origin, &["rev-parse", &kept]), head);
+        assert_eq!(git(&pair.origin, &["rev-parse", "ticket"]), head);
+        assert!(ticket.join(round).exists());
+        heads.push((head, bundle));
+    }
+
+    // One before the last, which arrives late, moves nothing back.
+    let (last, _) = heads.last().unwrap();
+    let (early, bundle) = &heads[0];
+    let error = import_result(&pair.origin, run, &pair.tip, early, bundle, "ticket")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, BundleError::RefTaken(_)), "{error}");
+
+    // Nor does one that left the last result out.
+    git(&work, &["reset", "--quiet", "--hard", &pair.tip]);
+    commit_file(&work, "rewritten", b"other\n");
+    let (other, bundle) = pair.result(&work).await;
+    let error = import_result(&pair.origin, run, &pair.tip, &other, &bundle, "ticket")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, BundleError::RefTaken(_)), "{error}");
+    assert!(!has_object(&pair.origin, &other), "nothing of it is let in");
+    assert_eq!(git(&pair.origin, &["rev-parse", &kept]), *last);
+    assert_eq!(git(&pair.origin, &["rev-parse", "ticket"]), *last);
+}
+
+#[tokio::test]
+async fn a_worktree_that_moved_on_meanwhile_is_left_alone() {
+    for elsewhere in [true, false] {
+        let pair = Pair::new();
+        let ticket = pair.ticket_worktree();
+        let (run, work) = pair.start_run().await;
+        commit_file(&work, "result", b"result\n");
+        let (head, bundle) = pair.result(&work).await;
+        // As someone would, just between the look and the merge. The branch
+        // they go to could be fast-forwarded as well.
+        let place = ticket.clone();
+        let base = pair.base.clone();
+        let step = move || {
+            if elsewhere {
+                git(&place, &["switch", "--quiet", "-c", "mine", &base]);
+            } else {
+                git(&place, &["reset", "--quiet", "--hard", &base]);
+            }
+        };
+        let listed = git(&ticket, &["rev-parse", "--show-toplevel"]);
+        crate::worktree_cleanup::STEPS
+            .lock()
+            .unwrap()
+            .insert((listed, "fast-forwarding"), Box::new(step));
+        let error = import_result(&pair.origin, run, &pair.tip, &head, &bundle, "ticket")
+            .await
+            .unwrap_err();
+        let expected = if elsewhere {
+            "is on mine now"
+        } else {
+            "moved from"
+        };
+        assert!(
+            matches!(&error, BundleError::BranchBlocked { reason, .. } if reason.contains(expected)),
+            "{error}"
+        );
+        assert_eq!(git(&ticket, &["rev-parse", "HEAD"]), pair.base);
+        assert!(!ticket.join("result").exists());
+        let kept = format!("refs/tendly/in/{run}");
+        assert_eq!(git(&pair.origin, &["rev-parse", &kept]), head);
+    }
+}
+
+#[tokio::test]
+async fn a_small_bundle_that_unpacks_to_too_much_is_refused_before_git_sees_it() {
+    let pair = Pair::new();
+    let small = |unpacked, object, objects| Limits {
+        unpacked,
+        object,
+        objects,
+    };
+    // Zeros by the megabyte: next to nothing packed.
+    let head = {
+        git(&pair.origin, &["switch", "--quiet", "ticket"]);
+        for (name, byte) in [("one", 0u8), ("two", 1), ("three", 2)] {
+            write(&pair.origin, name, &vec![byte; 1024 * 1024]);
+        }
+        commit(&pair.origin, "zeros")
+    };
+    let bundle = pair.outbound(&head).await;
+    assert!(bundle.size() < 64 * 1024, "{} bytes", bundle.size());
+    let repo = Repo::of(&pair.peer).await.unwrap();
+    for (limits, why) in [
+        (small(2 << 20, 4 << 20, 100), "come to more than"),
+        (small(8 << 20, 1 << 19, 100), "one object is"),
+        (small(8 << 20, 4 << 20, 3), "objects; the limit is 3"),
+    ] {
+        forget_scratches();
+        let refused = unpack(&repo, &bundle, &head, limits).await;
+        let error = refused.err().expect("refused");
+        assert!(
+            matches!(&error, BundleError::TooLargeUnpacked(text) if text.contains(why)),
+            "{error}"
+        );
+        let made = SCRATCHES.with(|all| all.borrow().len());
+        assert_eq!(made, 0, "not even unpacked aside");
+    }
+    let fits = small(8 << 20, 4 << 20, 100);
+    drop(unpack(&repo, &bundle, &head, fits).await.unwrap());
+
+    // One object, named over and over.
+    let one = blob(&pair.origin, &vec![7; 1024 * 1024]);
+    let names: Vec<String> = (0..12).map(|n| format!("copy-{n}")).collect();
+    let entries: Vec<_> = names
+        .iter()
+        .map(|name| ("100644", "blob", one.as_str(), name.as_str()))
+        .collect();
+    let copies = tree_commit(&pair.origin, &pair.tip, &entries);
+    let bundle = pair.outbound(&copies).await;
+    let error = unpack(&repo, &bundle, &copies, fits)
+        .await
+        .err()
+        .expect("refused");
+    assert!(
+        matches!(&error, BundleError::TooLargeUnpacked(text) if text.contains("than before")),
+        "{error}"
+    );
+    assert!(!has_object(&pair.peer, &copies));
+}
+
+#[tokio::test]
+async fn deltas_are_weighed_by_what_they_make() {
+    let pair = Pair::new();
+    git(&pair.origin, &["switch", "--quiet", "ticket"]);
+    // Nothing that packs well on its own, so that the next one is a delta.
+    let mut noise = Vec::new();
+    let mut seed = 1u64;
+    while noise.len() < 1024 * 1024 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        noise.extend_from_slice(&(seed >> 16).to_le_bytes()[..4]);
+    }
+    let mut head = String::new();
+    for round in 0..4u8 {
+        noise[round as usize] ^= 0xff;
+        head = commit_file(&pair.origin, "noise", &noise);
+    }
+    git(&pair.origin, &["repack", "-adq"]);
+    let bundle = pair.outbound(&head).await;
+    assert!(bundle.size() < 2 * 1024 * 1024, "{} bytes", bundle.size());
+    let header = read_header(bundle.path()).await.unwrap();
+    let total = weigh(bundle.path(), &header, LIMITS).unwrap();
+    assert!((4 << 20..5 << 20).contains(&total), "{total}");
+}
+
+#[test]
+fn only_what_a_killed_process_left_is_swept() {
+    let parent = Scratch::new().unwrap();
+    let id = Uuid::new_v4;
+    let in_use = Scratch::within(&parent.0).unwrap();
+    // As if its process had been killed: still there, locked by no one.
+    let left = parent.0.join(format!("{SCRATCH_PREFIX}{}", id()));
+    let make = |path: &Path, mark: Option<&str>| {
+        std::fs::create_dir(path).unwrap();
+        std::fs::write(path.join("in.bundle"), b"part").unwrap();
+        if let Some(mark) = mark {
+            std::fs::write(path.join(SCRATCH_OWNER), mark).unwrap();
+        }
+    };
+    make(&left, Some(SCRATCH_MARK));
+    let unmarked = parent.0.join(format!("{SCRATCH_PREFIX}{}", id()));
+    make(&unmarked, None);
+    let others_mark = parent.0.join(format!("{SCRATCH_PREFIX}{}", id()));
+    make(&others_mark, Some("something else\n"));
+    let other_name = parent.0.join(format!("{SCRATCH_PREFIX}notes"));
+    make(&other_name, Some(SCRATCH_MARK));
+    let elsewhere = parent.0.join("elsewhere");
+    make(&elsewhere, Some(SCRATCH_MARK));
+    let link = parent.0.join(format!("{SCRATCH_PREFIX}{}", id()));
+    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+
+    assert_eq!(sweep_scratches_in(&parent.0).unwrap(), 1);
+    assert!(!left.exists());
+    for kept in [&in_use.0, &unmarked, &others_mark, &other_name, &elsewhere] {
+        assert!(kept.exists(), "{}", kept.display());
+    }
+    assert!(link.symlink_metadata().is_ok());
 }

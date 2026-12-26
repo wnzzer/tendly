@@ -273,7 +273,7 @@ pub(crate) async fn resume_hanging(
 /// the dangling turn left by a client which shut down without ending it.
 pub(crate) async fn record_worker_manual_stop(state: &AppState, id: SessionId) -> Result<()> {
     let page = db(state, move |store| {
-        if store.ticket_of_session(id)?.is_some() {
+        if store.ticket_of_session(id)?.is_some() || store.remote_run_of_session(id)?.is_some() {
             return store.conversation_page(id, None, 1).map(Some);
         }
         Ok(None)

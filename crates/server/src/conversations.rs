@@ -290,12 +290,12 @@ impl ChatRuntime {
     pub(crate) fn last_turn_ended(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         *self.last_turn_ended.lock().unwrap()
     }
-    /// When the turn now running began, if one is.
     /// When its client last said anything.
     pub(crate) fn heard_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         chrono::DateTime::from_timestamp_millis(self.heard.load(Ordering::Acquire))
             .filter(|at| at.timestamp_millis() > 0)
     }
+    /// When the turn now running began, if one is.
     pub(crate) fn turn_started_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         if !self.running() || !self.busy.load(Ordering::Acquire) {
             return None;

@@ -3,16 +3,24 @@
 //! only then let it into a repository.
 //!
 //! Everything read out of a bundle, and every commit id the other machine
-//! names, is untrusted. A bundle is unpacked into a throwaway bare repository
-//! that borrows the real one's objects; its tree is checked there, and only
-//! then fetched into the real one with Git's object checks on. A bundle that is
-//! refused leaves no ref and no object behind.
+//! names, is untrusted. How large its objects are is read off the bundle before
+//! Git sees it, so a small one cannot fill the disk or the memory. It is then
+//! unpacked into a throwaway bare repository that borrows the real one's
+//! objects; its tree is checked there, and only then fetched into the real one
+//! with Git's object checks on. A bundle that is refused leaves no ref and no
+//! object behind. A result that was accepted but whose branch could not be
+//! fast-forwarded is kept at `refs/tendly/in/<run>`.
 //!
-//! The network side and the scheduler that call this come with later tickets.
+//! A run may hand in results any number of times, each building on the one
+//! before: its ref then moves forward with them, and never any other way.
+//!
+//! The machine that runs tickets calls this from `remote_runs`; the one that
+//! owns them, from its dispatch.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt,
+    io::{BufRead, Read, Seek},
     path::{Path, PathBuf},
 };
 
@@ -30,6 +38,13 @@ use crate::{
 
 /// The largest bundle that is sent or taken in.
 pub(crate) const MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The most a bundle may come to once unpacked: all its objects at full size,
+/// and also how much larger it may make a checkout.
+pub(crate) const MAX_UNPACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// The largest single object, which Git may have to hold in memory whole.
+pub(crate) const MAX_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_OBJECTS: u32 = 1_000_000;
 
 /// The one ref a bundle carries. Fixed, so that no name the other machine
 /// chose ever reaches Git.
@@ -71,6 +86,8 @@ pub(crate) enum BundleError {
         limit: u64,
         whole: bool,
     },
+    /// Too much once unpacked, whatever the size of the bundle.
+    TooLargeUnpacked(String),
     /// A commit id, ref name, branch or bundle header that is not acceptable.
     Invalid(String),
     /// The bundle is damaged or cut short.
@@ -109,7 +126,7 @@ pub(crate) enum BundleError {
         reason: String,
         kept: String,
     },
-    /// The run's ref already names another commit.
+    /// The run's ref already names a commit this one does not build on.
     RefTaken(String),
     /// Git or the file system failed here.
     Git(String),
@@ -152,6 +169,9 @@ impl fmt::Display for BundleError {
                 *size as f64 / MIB,
                 *limit as f64 / MIB,
             ),
+            Self::TooLargeUnpacked(why) => {
+                write!(f, "The code bundle is too large once unpacked: {why}")
+            }
             Self::Invalid(what) => write!(f, "{what}"),
             Self::Corrupt(why) => write!(f, "The code bundle is damaged or incomplete: {why}"),
             Self::Integrity(why) => {
@@ -210,7 +230,10 @@ impl fmt::Display for BundleError {
                 f,
                 "Branch {branch} could not be fast-forwarded: {reason}. The result is kept at {kept}"
             ),
-            Self::RefTaken(name) => write!(f, "{name} already names another commit"),
+            Self::RefTaken(name) => write!(
+                f,
+                "{name} already names a commit that this one does not build on"
+            ),
             Self::Git(why) => write!(f, "{why}"),
         }
     }
@@ -233,7 +256,9 @@ impl From<std::io::Error> for BundleError {
 impl From<BundleError> for ApiError {
     fn from(error: BundleError) -> Self {
         let status = match error {
-            BundleError::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            BundleError::TooLarge { .. } | BundleError::TooLargeUnpacked(_) => {
+                StatusCode::PAYLOAD_TOO_LARGE
+            }
             BundleError::Invalid(_)
             | BundleError::Corrupt(_)
             | BundleError::Integrity(_)
@@ -247,8 +272,14 @@ impl From<BundleError> for ApiError {
     }
 }
 
-/// A private temporary directory, removed with all it holds when dropped.
-struct Scratch(PathBuf);
+/// A private temporary directory, removed with all it holds when dropped. The
+/// file in it that says whose it is stays locked for as long as this process
+/// lives, which tells one in use from one a killed process left.
+struct Scratch(PathBuf, #[allow(dead_code)] std::fs::File);
+
+const SCRATCH_PREFIX: &str = "tendly-bundle-";
+const SCRATCH_OWNER: &str = "owner";
+const SCRATCH_MARK: &str = "Temporary directory of a Tendly code bundle\n";
 
 #[cfg(test)]
 thread_local! {
@@ -257,7 +288,11 @@ thread_local! {
 
 impl Scratch {
     fn new() -> std::io::Result<Self> {
-        let path = std::env::temp_dir().join(format!("tendly-bundle-{}", Uuid::new_v4()));
+        Self::within(&std::env::temp_dir())
+    }
+
+    fn within(parent: &Path) -> std::io::Result<Self> {
+        let path = parent.join(format!("{SCRATCH_PREFIX}{}", Uuid::new_v4()));
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -265,8 +300,80 @@ impl Scratch {
         builder.create(&path)?;
         #[cfg(test)]
         SCRATCHES.with(|all| all.borrow_mut().push(path.clone()));
-        Ok(Self(path))
+        // Locked before it has its name, so it is never seen unlocked.
+        let marked = || {
+            let unnamed = path.join("owner.new");
+            let mut owner = std::fs::File::create_new(&unnamed)?;
+            std::io::Write::write_all(&mut owner, SCRATCH_MARK.as_bytes())?;
+            owner.lock()?;
+            std::fs::rename(&unnamed, path.join(SCRATCH_OWNER))?;
+            Ok(owner)
+        };
+        match marked() {
+            Ok(owner) => Ok(Self(path, owner)),
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&path);
+                Err(error)
+            }
+        }
     }
+}
+
+/// Delete the temporary directories that processes killed meanwhile left. Only
+/// those that are surely this module's: by name, by the mark inside, a real
+/// directory of this user, and with no live process holding it. Called when
+/// the server starts.
+pub(crate) fn sweep_scratches() {
+    match sweep_scratches_in(&std::env::temp_dir()) {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(count, "deleted temporary directories of code bundles"),
+        Err(error) => tracing::warn!(%error, "could not look for temporary directories"),
+    }
+}
+
+fn sweep_scratches_in(parent: &Path) -> std::io::Result<usize> {
+    let mut count = 0;
+    for entry in std::fs::read_dir(parent)?.flatten() {
+        let ours = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(SCRATCH_PREFIX))
+            .is_some_and(|id| Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id));
+        // The file type of an entry is that of a link itself, not its target's.
+        if !ours || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        if let Some(_owner) = abandoned(&entry.path())
+            && std::fs::remove_dir_all(entry.path()).is_ok()
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// The mark of a directory whose process is gone, locked meanwhile.
+fn abandoned(directory: &Path) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        let meta = std::fs::symlink_metadata(directory).ok()?;
+        // SAFETY: geteuid has no arguments and cannot fail.
+        if std::os::unix::fs::MetadataExt::uid(&meta) != unsafe { libc::geteuid() } {
+            return None;
+        }
+    }
+    let path = directory.join(SCRATCH_OWNER);
+    if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let mut owner = std::fs::File::open(&path).ok()?;
+    owner.try_lock().ok()?;
+    let mut mark = String::new();
+    (&mut owner)
+        .take(SCRATCH_MARK.len() as u64 + 1)
+        .read_to_string(&mut mark)
+        .ok()?;
+    (mark == SCRATCH_MARK).then_some(owner)
 }
 
 impl Drop for Scratch {
@@ -460,15 +567,40 @@ impl Repo {
         if made.ok {
             return Ok(());
         }
+        match self.at(name).await? {
+            None => Err(BundleError::Git(made.error())),
+            Some(now) if now == oid => Ok(()),
+            Some(_) => Err(BundleError::RefTaken(name.to_owned())),
+        }
+    }
+
+    /// The commit a ref names, if there is such a ref.
+    async fn at(&self, name: &str) -> Result<Option<String>> {
         let now = self
             .run(&["rev-parse", "--verify", "--quiet", name])
             .await?;
-        if !now.ok {
-            Err(BundleError::Git(made.error()))
-        } else if now.text() == oid {
+        Ok(now.ok.then(|| now.text()))
+    }
+
+    /// Point a run's ref at its newest result: made if absent, moved only
+    /// forward, and only from where it was found.
+    async fn advance_ref(&self, name: &str, oid: &str) -> Result<()> {
+        let Some(before) = self.at(name).await? else {
+            return self.create_ref(name, oid).await;
+        };
+        if before == oid {
+            return Ok(());
+        }
+        if !self.is_ancestor(&before, oid).await? {
+            return Err(BundleError::RefTaken(name.to_owned()));
+        }
+        let moved = self
+            .run(&["update-ref", "--no-deref", name, oid, &before])
+            .await?;
+        if moved.ok {
             Ok(())
         } else {
-            Err(BundleError::RefTaken(name.to_owned()))
+            Err(BundleError::Git(moved.error()))
         }
     }
 }
@@ -642,6 +774,8 @@ struct Header {
     format: &'static str,
     prerequisites: Vec<String>,
     tip: String,
+    /// Where the pack begins in the file.
+    pack: u64,
 }
 
 async fn read_header(path: &Path) -> Result<Header> {
@@ -652,9 +786,10 @@ async fn read_header(path: &Path) -> Result<Header> {
     let mut format = "sha1";
     let mut prerequisites = Vec::new();
     let mut refs = Vec::new();
+    let mut pack = 0;
     loop {
         line.clear();
-        reader.read_until(b'\n', &mut line).await?;
+        pack += reader.read_until(b'\n', &mut line).await? as u64;
         if line.pop() != Some(b'\n') {
             return Err(BundleError::Corrupt("its header does not end".into()));
         }
@@ -714,12 +849,154 @@ async fn read_header(path: &Path) -> Result<Header> {
         format,
         prerequisites,
         tip,
+        pack,
     })
+}
+
+/// How much a bundle may hold.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// All objects at full size, and the growth of a checkout.
+    unpacked: u64,
+    object: u64,
+    objects: u32,
+}
+
+const LIMITS: Limits = Limits {
+    unpacked: MAX_UNPACKED_BYTES,
+    object: MAX_OBJECT_BYTES,
+    objects: MAX_OBJECTS,
+};
+
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// A number as packs write one, seven bits a byte. `value` and `shift` are what
+/// was read of it already.
+fn number(reader: &mut impl Read, mut value: u64, mut shift: u32) -> std::io::Result<u64> {
+    loop {
+        let mut byte = [0];
+        reader.read_exact(&mut byte)?;
+        let bits = u64::from(byte[0] & 0x7f);
+        if shift > 63 || (bits << shift) >> shift != bits {
+            return Err(std::io::Error::other("a size in it is not a number"));
+        }
+        value |= bits << shift;
+        shift += 7;
+        if byte[0] & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+}
+
+/// Add up how large the objects of a pack are, each at full size, reading it
+/// piece by piece: nothing of it is written, and only a small part is ever in
+/// memory. A delta says how large what it makes is. Stops at the first limit
+/// passed, so that a pack made to be endless costs no more than an honest one.
+fn weigh(path: &Path, header: &Header, limits: Limits) -> Result<u64> {
+    let damaged = |error: std::io::Error| BundleError::Corrupt(error.to_string());
+    let mut file = std::fs::File::open(path)?;
+    file.seek(std::io::SeekFrom::Start(header.pack))?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut start = [0; 12];
+    reader.read_exact(&mut start).map_err(damaged)?;
+    if &start[..4] != b"PACK" {
+        return Err(BundleError::Corrupt("it holds no pack".into()));
+    }
+    let count = u32::from_be_bytes([start[8], start[9], start[10], start[11]]);
+    if count > limits.objects {
+        return Err(BundleError::TooLargeUnpacked(format!(
+            "it holds {count} objects; the limit is {}",
+            limits.objects
+        )));
+    }
+    let id = if header.format == "sha256" { 32 } else { 20 };
+    let within = |size: u64, total: u64| {
+        if size > limits.object {
+            Err(BundleError::TooLargeUnpacked(format!(
+                "one object is {}; the limit is {}",
+                mib(size),
+                mib(limits.object)
+            )))
+        } else if total.saturating_add(size) > limits.unpacked {
+            Err(BundleError::TooLargeUnpacked(format!(
+                "its objects come to more than {}",
+                mib(limits.unpacked)
+            )))
+        } else {
+            Ok(())
+        }
+    };
+    let mut total = 0;
+    let mut piece = vec![0; 64 * 1024];
+    for _ in 0..count {
+        let mut first = [0];
+        reader.read_exact(&mut first).map_err(damaged)?;
+        let mut stored = u64::from(first[0] & 0x0f);
+        if first[0] & 0x80 != 0 {
+            stored = number(&mut reader, stored, 4).map_err(damaged)?;
+        }
+        // Git takes this size at its word when it makes room.
+        within(stored, total)?;
+        let delta = match first[0] >> 4 & 7 {
+            1..=4 => false,
+            6 => {
+                // Where its base is, which only Git needs.
+                loop {
+                    let mut byte = [0];
+                    reader.read_exact(&mut byte).map_err(damaged)?;
+                    if byte[0] & 0x80 == 0 {
+                        break;
+                    }
+                }
+                true
+            }
+            7 => {
+                reader.read_exact(&mut piece[..id]).map_err(damaged)?;
+                true
+            }
+            _ => return Err(BundleError::Corrupt("it has an unknown object".into())),
+        };
+        let mut inflated = flate2::bufread::ZlibDecoder::new(&mut reader);
+        let size = if delta {
+            number(&mut inflated, 0, 0).map_err(damaged)?;
+            number(&mut inflated, 0, 0).map_err(damaged)?
+        } else {
+            stored
+        };
+        within(size, total)?;
+        loop {
+            if inflated.read(&mut piece).map_err(damaged)? == 0 {
+                break;
+            }
+            if inflated.total_out() > stored {
+                return Err(BundleError::Corrupt(
+                    "an object is larger than it says".into(),
+                ));
+            }
+        }
+        if inflated.total_out() != stored {
+            return Err(BundleError::Corrupt(
+                "an object is smaller than it says".into(),
+            ));
+        }
+        total += size;
+    }
+    if reader.fill_buf().map_err(damaged)?.is_empty() {
+        return Err(BundleError::Corrupt("it ends too early".into()));
+    }
+    Ok(total)
 }
 
 /// Unpack a received bundle where it can do no harm, and see that it is what
 /// it was said to be.
-async fn unpack(real: &Repo, bundle: &BundleFile, declared: &str) -> Result<Quarantine> {
+async fn unpack(
+    real: &Repo,
+    bundle: &BundleFile,
+    declared: &str,
+    limits: Limits,
+) -> Result<Quarantine> {
     let header = read_header(&bundle.path).await?;
     let format = real.object_format().await?;
     if header.format != format {
@@ -748,6 +1025,14 @@ async fn unpack(real: &Repo, bundle: &BundleFile, declared: &str) -> Result<Quar
     if !missing.is_empty() {
         return Err(BundleError::MissingCommits(missing));
     }
+    // Before Git reads any of it.
+    let path = bundle.path.clone();
+    let header = tokio::task::spawn_blocking(move || {
+        weigh(&path, &header, limits)?;
+        Ok::<_, BundleError>(header)
+    })
+    .await
+    .map_err(|error| BundleError::Git(error.to_string()))??;
     let quarantine = Quarantine::new(real).await?;
     // Git wants a bundle's prerequisites reachable from a ref.
     let refs: String = header
@@ -779,7 +1064,44 @@ async fn unpack(real: &Repo, bundle: &BundleFile, declared: &str) -> Result<Quar
         .repo
         .said(&["update-ref", BUNDLE_REF, declared])
         .await?;
+    growth_within(&quarantine.repo, declared, &header.prerequisites, limits).await?;
     Ok(quarantine)
+}
+
+/// How large a commit's files are, checked out. One file named many times is
+/// that many files.
+async fn checkout_size(repo: &Repo, commit: &str) -> Result<u64> {
+    let listing = repo
+        .said(&["ls-tree", "-r", "-l", "-z", "--full-tree", commit])
+        .await?;
+    let sizes = listing.stdout.split(|b| *b == 0).filter_map(|entry| {
+        let about = entry.split(|b| *b == b'\t').next()?;
+        let size = about.rsplit(|b| *b == b' ').next()?;
+        std::str::from_utf8(size).ok()?.parse::<u64>().ok()
+    });
+    Ok(sizes.fold(0, u64::saturating_add))
+}
+
+/// Refuse a commit whose checkout is far larger than the ones it builds on,
+/// which small objects used over and over can make it. A repository that is
+/// large to begin with is no reason to refuse.
+async fn growth_within(repo: &Repo, commit: &str, before: &[String], limits: Limits) -> Result<()> {
+    let size = checkout_size(repo, commit).await?;
+    if size <= limits.unpacked {
+        return Ok(());
+    }
+    let mut known = 0;
+    for commit in before.iter().take(16) {
+        known = known.max(checkout_size(repo, commit).await?);
+    }
+    if size - known.min(size) > limits.unpacked {
+        return Err(BundleError::TooLargeUnpacked(format!(
+            "its files come to {} more than before; the limit is {}",
+            mib(size - known.min(size)),
+            mib(limits.unpacked)
+        )));
+    }
+    Ok(())
 }
 
 /// Bring the unpacked commit into the real repository, every new object going
@@ -827,7 +1149,7 @@ pub(crate) async fn import_for_run(
     let commit = checked_oid(commit)?;
     let repo = Repo::of(repo).await?;
     if let Some(bundle) = bundle {
-        let quarantine = unpack(&repo, bundle, commit).await?;
+        let quarantine = unpack(&repo, bundle, commit, LIMITS).await?;
         check_tree(&quarantine.repo, commit).await?;
         admit(&repo, &quarantine).await?;
     } else {
@@ -844,6 +1166,10 @@ pub(crate) async fn import_for_run(
 /// On the machine that owns the ticket: check the result `head`, keep it at
 /// `refs/tendly/in/<run>` (returned) and fast-forward `branch` to it. When the
 /// branch cannot be fast-forwarded it is left alone and the ref stays.
+///
+/// A run that went on after its result was taken hands in the next one the same
+/// way, under the same id and `base`. That must build on the one before;
+/// otherwise it is refused as [`BundleError::RefTaken`] and nothing changes.
 #[allow(dead_code)] // For the dispatch ticket.
 pub(crate) async fn import_result(
     repo: &Path,
@@ -876,17 +1202,23 @@ pub(crate) async fn import_result(
     }
     let tip = tip.text();
 
-    let quarantine = unpack(&real, bundle, head).await?;
+    let quarantine = unpack(&real, bundle, head, LIMITS).await?;
     if !quarantine.repo.is_ancestor(base, head).await? {
         return Err(BundleError::NotDescendant {
             base: base.to_owned(),
             head: head.to_owned(),
         });
     }
+    let kept = format!("refs/tendly/in/{run}");
+    // Asked before anything of it is let in.
+    if let Some(before) = real.at(&kept).await?
+        && !quarantine.repo.is_ancestor(&before, head).await?
+    {
+        return Err(BundleError::RefTaken(kept));
+    }
     check_tree(&quarantine.repo, head).await?;
     admit(&real, &quarantine).await?;
-    let kept = format!("refs/tendly/in/{run}");
-    real.create_ref(&kept, head).await?;
+    real.advance_ref(&kept, head).await?;
 
     if tip == head {
         return Ok(kept);
@@ -904,6 +1236,16 @@ pub(crate) async fn import_result(
         .into_iter()
         .find(|tree| tree.branch.as_deref() == Some(branch));
     let moved = if let Some(checkout) = checkout {
+        crate::worktree_cleanup::reached("fast-forwarding", &checkout.path);
+        // A merge moves whatever is checked out there, so what was found is
+        // looked at once more right before it.
+        if let Some(reason) = moved_on(Path::new(&checkout.path), branch, &tip).await? {
+            return Err(BundleError::BranchBlocked {
+                branch: branch.to_owned(),
+                reason,
+                kept,
+            });
+        }
         // Merging there moves the files with the branch, and refuses to write
         // over anything uncommitted, untracked or ignored.
         run_in(
@@ -929,6 +1271,8 @@ pub(crate) async fn import_result(
             "--no-tags",
             "--no-recurse-submodules",
             "--no-write-fetch-head",
+            // Told not to look for forced updates, Git lets them through.
+            "--show-forced-updates",
             ".",
             &update,
         ])
@@ -942,6 +1286,28 @@ pub(crate) async fn import_result(
         });
     }
     Ok(kept)
+}
+
+/// What a worktree is at, if not at `tip` on `branch` any more.
+async fn moved_on(worktree: &Path, branch: &str, tip: &str) -> Result<Option<String>> {
+    let on = run_in(worktree, &["symbolic-ref", "--quiet", "HEAD"]).await?;
+    if !on.ok || on.text() != format!("refs/heads/{branch}") {
+        let on = on.text();
+        let now = on.strip_prefix("refs/heads/").unwrap_or("no branch");
+        return Ok(Some(format!(
+            "its worktree {} is on {now} now",
+            worktree.display()
+        )));
+    }
+    let head = run_in(worktree, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
+    if !head.ok || head.text() != tip {
+        return Ok(Some(format!(
+            "its worktree {} moved from {tip} to {} meanwhile",
+            worktree.display(),
+            head.text()
+        )));
+    }
+    Ok(None)
 }
 
 /// How a case- and normalization-insensitive file system compares a name.

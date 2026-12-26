@@ -925,6 +925,8 @@ async fn glance(state: &AppState, peer: Peer) -> Value {
                     .is_some_and(|url| state.peers.via(&peer, url) == "lan");
             out["back_by_tailnet"] = json!(near && peer_route::only_by_tailnet(state));
             out["version"] = hello["version"].clone();
+            // Which of the calls for tickets it has; 0 for one too old for them.
+            out["ticket_runs"] = json!(hello["ticket_runs"].as_u64().unwrap_or(0));
             let granted = serde_json::from_value::<Grant>(hello["grant"].clone()).ok();
             let name = hello["name"].as_str().map(str::to_owned);
             if granted != peer.granted || name.as_ref().is_some_and(|name| *name != peer.name) {
@@ -1217,6 +1219,7 @@ async fn remove(State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<S
     )
     .await;
     state.peers.lines().forget(id);
+    crate::remote_runs::left_behind(&state);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1565,6 +1568,7 @@ async fn unpair(State(state): State<AppState>, headers: HeaderMap) -> Result<Sta
         .peers
         .change(|peers| peers.retain(|saved| saved.id != peer.id))
         .map_err(ApiError::internal)?;
+    crate::remote_runs::left_behind(&state);
     state.activity.notify(
         json!({ "kind": "machine", "title": peer.name }),
         "Unpaired from this machine",

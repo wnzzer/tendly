@@ -150,7 +150,7 @@ impl From<workspace_io::IoError> for Refusal {
 impl From<BundleError> for Refusal {
     fn from(error: BundleError) -> Self {
         let code = match &error {
-            BundleError::TooLarge { .. } => "too_large",
+            BundleError::TooLarge { .. } | BundleError::TooLargeUnpacked(_) => "too_large",
             BundleError::MissingCommits(_) => "missing_commits",
             BundleError::NotDescendant { .. } => "not_descendant",
             BundleError::RefTaken(_) => "run_conflict",
@@ -536,6 +536,7 @@ async fn prepare(
         "endpoints": list,
         "slot": places.view(),
         "max_bundle_bytes": MAX_BUNDLE_BYTES,
+        "max_unpacked_bytes": ticket_bundle::MAX_UNPACKED_BYTES,
         "max_task_bytes": MAX_TASK_BYTES,
     })))
 }
@@ -835,9 +836,12 @@ async fn begin(
     let starting = Starting::new(id);
     let (state, peer) = (state.clone(), peer.clone());
     tokio::spawn(async move {
-        let _starting = starting;
         if let Err(error) = launch(&state, &peer, &run, provider, input).await {
             failed(&state, id, &error.message).await;
+        }
+        drop(starting);
+        if state.peers.get(peer.id).is_none() {
+            left_behind(&state);
         }
     });
     Ok(true)
@@ -1009,6 +1013,7 @@ pub(crate) async fn reconcile_after_restart(state: &AppState) -> std::result::Re
         store.fail_unfinished_remote_starts("That machine restarted before the run had started")
     })
     .await?;
+    left_behind(state);
     Ok(())
 }
 
@@ -1582,13 +1587,22 @@ async fn send(
             .with(json!({ "reason": now.reason })));
         }
     }
+    if run.state == RemoteRunState::Running && !in_its_worktree(state, run).await? {
+        return Err(Refusal::conflict(
+            "no_worktree",
+            "The worktree of this run was removed on that machine",
+        ));
+    }
+    // Only a message sent to a run that is interrupted goes on with it. One
+    // sent before must not undo a stop that came after it.
+    let resume = input.resume && now.status == "interrupted";
     let admission = ADMISSION.lock().await;
     if !now.active() {
         // It takes a place again.
         places(state, peer.id, run.endpoint_id).await?.admit()?;
     }
     db(state, move |store| {
-        store.queue_remote_message(id, message, &input.text, input.resume)
+        store.queue_remote_message(id, message, &input.text, resume)
     })
     .await?;
     drop(admission);
@@ -1606,6 +1620,17 @@ async fn send(
         ));
     }
     Ok(sent)
+}
+
+/// Whether a run's session still is where its work is. Once a person here
+/// threw that away the session is back in the workspace's own directory, where
+/// another machine's ticket has no business.
+async fn in_its_worktree(state: &AppState, run: &RemoteRun) -> std::result::Result<bool, ApiError> {
+    let (Some(session), Some(worktree)) = (run.session_id, existing_worktree(run)) else {
+        return Ok(false);
+    };
+    let session = db(state, move |store| store.get_session(session)).await?;
+    Ok(session.is_some_and(|session| session.checkout_path.as_deref() == worktree.to_str()))
 }
 
 /// Give the worker the oldest message it has not had, if it can take one now.
@@ -1630,6 +1655,9 @@ async fn deliver_next(state: &AppState, run: &RemoteRun) -> std::result::Result<
     if standing(state, run).await?.status == "interrupted"
         && !queued.iter().any(|message| message.resume)
     {
+        return Ok(());
+    }
+    if !in_its_worktree(state, run).await? {
         return Ok(());
     }
     let (message, text) = (next.message_id, next.text.clone());
@@ -1788,6 +1816,68 @@ async fn acknowledge(
         Ok(Json(cleaned(id, None)))
     })
     .await
+}
+
+/// Put away, on a task of its own, what machines no longer paired with this one
+/// left here: nobody can follow, confirm or cancel those runs any more. Their
+/// clients are ended and their worktrees deleted, except one with uncommitted
+/// changes, which is the person's to look at. A branch with new commits stays,
+/// so no commit is lost. Done when a pairing ends, when a session is deleted
+/// and after a restart; what stayed is looked at again each time.
+pub(crate) fn left_behind(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move { put_away_left_behind(&state).await });
+}
+
+async fn put_away_left_behind(state: &AppState) {
+    let runs = match db(state, |store| store.uncleaned_remote_runs()).await {
+        Ok(runs) => runs,
+        Err(error) => {
+            tracing::warn!("could not read what runs are left: {}", error.message);
+            return;
+        }
+    };
+    for run in runs {
+        if state.peers.get(run.peer_id).is_none()
+            && let Err(error) = put_away(state, run.id).await
+        {
+            tracing::warn!(run = %run.id, "a run of an unpaired machine was not put away: {}", error.message);
+        }
+    }
+}
+
+async fn put_away(state: &AppState, id: Uuid) -> Result<()> {
+    let _turn = turn(id).await;
+    db(state, move |store| store.cancel_remote_run(id)).await?;
+    let Some(run) = db(state, move |store| store.remote_run(id))
+        .await?
+        .filter(|run| run.cleaned_at.is_none())
+    else {
+        return Ok(());
+    };
+    if let Some(session) = run.session_id {
+        stop(state, session).await?;
+    }
+    if Starting::has(id) {
+        // Its start notices that it was cancelled, and comes back here.
+        return Ok(());
+    }
+    let mut remains = Remains::of(state, &run).await?;
+    let head = remains.head().await?;
+    let tip = remains.branch.as_ref().map(|(_, tip)| tip);
+    if head.is_some() && head.as_ref() != tip && head.as_ref() != Some(&run.base_commit) {
+        tracing::info!(run = %id, "kept the worktree of a run of an unpaired machine: its commits are on no branch of the run");
+        return Ok(());
+    }
+    // The commits nobody fetched stay on their branch.
+    remains.branch = remains.branch.filter(|(_, tip)| *tip == run.base_commit);
+    match remains.clean(state, &run, head.as_deref()).await? {
+        Some(kept) => {
+            tracing::info!(run = %id, reason = kept.reason, "kept what a run of an unpaired machine left: {}", kept.message);
+        }
+        None => db(state, move |store| store.remote_run_cleaned(id)).await?,
+    }
+    Ok(())
 }
 
 fn cleaned(id: Uuid, kept: Option<Kept>) -> Value {
