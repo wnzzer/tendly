@@ -1438,5 +1438,9 @@ const insights = computed(() => (report.value ? usageInsights(report.value, t, w
   .filter-row {
     gap: 12px 6px;
   }
+  /* As wide as a finger takes (styles.css), however short its word: they touch, and there is no room between them. */
+  .segmented button {
+    min-width: 40px;
+  }
 }
 </style>
