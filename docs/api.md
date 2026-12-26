@@ -573,11 +573,65 @@ POST   /api/peers/back                 { address } whether the machine there cou
 GET    /api/peers/discover             machines on the tailnet, whether they run Tendly and whether they are this account's (mine)
 ```
 
-Requires `peers`. `grant` is `view`, `spawn` or `control`; `granted` in a listing is what the other machine allows this one. Machines call each other under `/api/peer/` (`pair`, `channel`, `hello`, `granted`, `unpair`, `sessions`, `ticket`, `call`) with `X-Tendly-Client: peer` and the key the called machine issued; nothing else accepts that key. `POST /api/auth` takes `{ ticket }` as well as `{ token }`. See [Security → Paired machines](security.md#paired-machines).
+Requires `peers`. `grant` is `view`, `spawn` or `control`; `granted` in a listing is what the other machine allows this one. Machines call each other under `/api/peer/` (`pair`, `channel`, `hello`, `granted`, `unpair`, `sessions`, `ticket`, `call`, `runs/…`) with `X-Tendly-Client: peer` and the key the called machine issued; nothing else accepts that key. `POST /api/auth` takes `{ ticket }` as well as `{ token }`. See [Security → Paired machines](security.md#paired-machines).
 
 An invite answers with `code`, `expires_in` (seconds), `links`, one `{ kind, url, link }` for each address (`public`, `lan`, `tailnet`, or `page` for the one the page is open at when it is none of these), all with the same code, and `loopback_only`, whether this machine listens on loopback only and so has no LAN link. `url` and `link` are the preferred one of them.
 
 In a listing, `url` is the address in use just now and `via` what it is (`lan`, `tailnet` or `other`); while the machine does not answer, `via` is absent and `url` is the one it is known by. `loopback_only` is true when it is reached over the tailnet and said itself that it listens on loopback only; `back_by_tailnet` when the address in use, or the one it was paired at, is on a LAN, this machine listens on loopback only with no `TENDLY_PUBLIC_URL`, and its tailnet address is published. The tailnet is then the only way back there may be; it does not say that the other machine can use it. `PUT` answers with both, or with neither when the machine was not reached. `hello` and `sessions` answer with the called machine's `url` and `lan`, and `set` when `url` is its `TENDLY_PUBLIC_URL`; a caller says with `X-Tendly-Channel` that it takes channels, as `channel` in the answer to `pair` does, and names its own LAN address in `X-Tendly-Lan` (empty for none); older versions ignore all of these, and `peer_api` stays 1.
+
+### Tickets run for another machine
+
+A paired machine can have a ticket of its own worked on here: it sends the code, starts a **run**, and fetches the reports and the new commits. It asks, this machine only answers, so only this one has to be reachable. How the parts fit together is in [架构 → 替另一台机器执行工单](architecture.md#替另一台机器执行工单).
+
+```text
+POST /api/peer/runs/prepare                { commit, commits, workspace?, provider, endpoint_id?, model? }
+PUT  /api/peer/runs/{run}/bundle           ?workspace=<id>&commit=<oid>, the code bundle as the body
+POST /api/peer/runs/{run}/start            { workspace_id, commit, title, task, provider, endpoint_id, model?, effort? }
+GET  /api/peer/runs/{run}                  how it stands
+GET  /api/peer/runs/{run}/reports          ?after=<report id>&limit=<1–100, 20 by default>
+GET  /api/peer/runs/{run}/bundle           the new commits
+POST /api/peer/runs/{run}/messages         { message_id, text, resume? }
+POST /api/peer/runs/{run}/cancel           no body needed
+POST /api/peer/runs/{run}/acknowledge      { report_cursor?, head? }
+```
+
+All of them need `X-Tendly-Client: peer`, the key this machine issued and the `spawn` grant, and work through the encrypted channel as well as over HTTPS or the tailnet. `{run}` is a UUID the calling machine makes. `hello` says `"ticket_runs": 1` when a machine has these calls; without the field it is too old for them (`GET /api/peers` shows it as `ticket_runs: 0`). Commits are always full lowercase ids. Unknown fields are refused.
+
+- **prepare** finds the workspace that shares history with `commits` (at most 1024 the caller has) or already has `commit`, only among those named `workspace` (name or id) if that is given. It answers with `workspace` and `other_workspaces` (`id`, `name`), `have` (which of `commits` are here, to pack against), `has_commit` (nothing needs to be sent), `endpoint` and `endpoints` (`id`, `name`, `model`, `usable`, `reason`, `message`), `slot` (`available`, `reason`, `message`, `running`, `limit`), `max_bundle_bytes`, `max_unpacked_bytes` and `max_task_bytes`. No key or account is ever in it. Without `endpoint_id`, the only usable endpoint is chosen; with several, `endpoint.reason` is `choose_one`. An endpoint that cannot be used and a full machine are answers here, not errors. It reserves nothing.
+- **bundle (PUT)** takes at most 64 MiB, written to disk as it arrives; every other call keeps the 3 MiB limit. It answers `{ run_id, commit, bytes }`, and may be repeated. The bundle must unpack to at most 2 GiB in at most 1,000,000 objects of at most 256 MiB each, and may not make a checkout more than 2 GiB larger. Submodules, LFS pointers and names that collide are refused. Skip this call when `has_commit` is true.
+- **start** answers with the run's view and `created`, false when this very request had started it already: repeat it freely when an answer is lost. `title` is one line of at most 120 characters, `task` at most 30 KiB. Starting goes on after the answer; watch `status`. A refusal (`busy`, `endpoint_unavailable`, `missing_commits`) starts nothing and leaves the id usable for the same request.
+- **The view** has `run_id`, `status`, `reason`, `error`, `title`, `workspace_id`, `session_id`, `branch`, `base`, `created_at`, `last_activity_at`, `last_turn`, `last_report_id`, `last_report_state`, `report_cursor`, `phase`, `notes` (the worker's progress note, with its `revision`), `queued_messages`, `acknowledged` and `cleaned`. While it waits for an approval, `approval` has the `kind` and `count`; it is decided on this machine. After a turn, `failure` (`kind`, `message`, `resets_in_seconds`) says what went wrong with the client or endpoint, and `reported` whether the worker reported; if not, `last_reply` has the end of what it said. When it is not at work, `head` and `uncommitted` (a count) describe its worktree.
+
+| `status` | Meaning |
+| --- | --- |
+| `received` | the code is here; not started |
+| `starting` | the session and worktree are being made |
+| `running` | the worker works, or has a message to take |
+| `waiting_for_approval` | a native approval or question is open on this machine |
+| `waiting_for_answer` | the last report asked something; answer with a message |
+| `finished` | the last turn ended by itself. Whether the work is done is what the reports say |
+| `interrupted` | the last turn was cut off. `reason`: `restarted` (Tendly here), `client_exited` (the client ended or was stopped by the person here), `turn_interrupted` (only the turn was) or `session_deleted` |
+| `start_failed` | `error` says why |
+| `cancelled` | by the other machine, or because the pairing ended |
+
+- **reports** come oldest first as `reports`, with `cursor` to pass as `after` next time and `more`. Each has `id` (it only grows), `state`, `summary`, `detail`, `question`, `options`, `command`, `phase`, `endpoint_failure` and `created_at`. Reading them again changes nothing, and they stay readable after the clean-up.
+- **bundle (GET)** answers with the bundle of `base..HEAD` (`application/octet-stream`, the commit in `X-Tendly-Head`, the base in `X-Tendly-Base`), or with JSON `{ "changes": false, base, head, message }` when there is no new commit. It may be asked for at any time and any number of times until the clean-up. Uncommitted changes are never in it; `ready` is refused while there are any.
+- **messages** answers `{ run_id, message_id, delivery, status }`. The same `message_id` is delivered once however often it is sent. `delivery` is `delivered`, or `queued` while the worker is busy: it then gets the message when the turn ends, in the order they came. An interrupted run takes a message only with `resume: true`, which is for the person to decide. `text` is at most 32 KiB.
+- **cancel** stops the client, withdraws open approvals and undelivered messages, and answers with the view. It may be repeated, also for a run that ended. The worktree and commits stay until they are confirmed.
+- **acknowledge** says that the caller has everything: `report_cursor`, the last report it has, and `head`, the commit. Only then are the worktree, the branch and `refs/tendly/run/{run}` deleted; the session stays. It answers `{ run_id, acknowledged, cleaned, kept }`. When something is not deleted, `cleaned` is false and `kept` has the `reason` (`uncommitted_changes`, `other_commits`, `in_use`, `busy`, `changed`, `workspace_gone` or `failed`), `message` and `files`; the same call may be made again. A run that is at work or interrupted has to be cancelled first.
+
+A refusal is `{ error, code }`, sometimes with `reason` or another field:
+
+| Status | `code` |
+| --- | --- |
+| 400 | `invalid` (also 415 and 422 for a body that is not the JSON expected), `bad_bundle` |
+| 401, 403 | `unknown_machine`, `not_allowed` |
+| 404 | `not_found`: no such run of this machine's, or no such workspace |
+| 409 | `no_repository`, `endpoint_unavailable` (`reason`), `busy` (`reason`: `paused`, `machine_limit`, `slots`, `endpoint_limit`, `chat_limit`, `uploads`), `missing_commits`, `unsupported_code`, `run_conflict`, `message_conflict`, `not_started`, `interrupted`, `session_deleted`, `no_worktree`, `delivery_failed`, `cancelled`, `acknowledged`, `not_finished` (`status`), `not_final` (`last_report_id` or `head`), `cleaned`, `conflict` |
+| 413 | `too_large` |
+| 500 | `failed` |
+
+**Places.** One machine may have four things at work here: its unfinished runs (`starting`, `running` and both kinds of waiting) and the sessions it started with `tendly_spawn` that still have a client, together. Besides that, a run needs one of this machine's own slots, which it shares with the tickets here, a place on its endpoint if that has a limit, and a native client; and nothing starts while dispatch is paused. A finished, interrupted or cancelled run holds no place, and takes one again when a message sets it to work.
 
 ## Updates
 

@@ -38,6 +38,7 @@ sessions
 session_agent_tools / agent_children     会话的工具开关与子会话关系
 layouts / shared_canvas                  每个 workspace 的画布与共享画布
 conversation_meta / conversation_events / conversation_submissions
+remote_runs / remote_run_messages / remote_run_reports   替另一台机器执行的工单
 preferences
 ```
 
@@ -84,3 +85,37 @@ PaneKind (packages/protocol/src/layout.ts)
 ```
 
 Git Changes 是工作区的一等入口，不应只作为某个编辑器 tab 的附属功能。Git service 需要返回文件级和 hunk 级 diff，并支持 stage、unstage、discard、commit 前检查；UI 可以把 Changes 固定为导航项，也可以把它编排成 pane。
+
+## 替另一台机器执行工单
+
+一张工单可以交给另一台已配对的机器执行。**派单方**保管工单、验收和复审；**执行方**只负责跑，代码在 `crates/server/src/remote_runs.rs`，接口见 [API](api.md#tickets-run-for-another-machine)。执行方从不主动联系派单方，全部由派单方来问，所以只要求派单方能访问执行方。
+
+```text
+派单方                                   执行方
+prepare ───────────────────────────────▶ 找到有共同历史的工作区，检查 endpoint 和名额
+PUT bundle（缺提交时）─────────────────▶ 检查后导入为 refs/tendly/run/<run>
+start ─────────────────────────────────▶ 新会话 + 隔离工作树，分支 tendly/run-<run>，禁止推送
+GET 状态 / reports ────────────────────▶ 按游标交回 tendly_report
+messages ──────────────────────────────▶ 回答提问，或在中断后继续
+GET bundle ────────────────────────────▶ base..HEAD 的提交包
+acknowledge ───────────────────────────▶ 核对后删除工作树、分支和 ref
+```
+
+- **幂等。** `run_id` 和 `message_id` 都由派单方生成并先写进数据库，应答丢失后照原样重发即可：同一次启动只有一份会话，同一条消息只送达一次。编号相同但内容不同会报冲突。任务本身也以 `run_id` 作为消息编号，所以不会发两遍。
+- **状态是算出来的。** 数据库只记“收到、启动中、已启动、启动失败、已取消”；运行中、等待、结束还是被中断，根据会话当时的情况推出，两边不会各记一份而对不上。最后一轮没有正常结束就是 `interrupted`，不会拿上一轮的回复当结果。正常关停前会记下哪些 run 正在干活（`cut_off_at`），重启后才分得清是重启打断的，还是客户端自己退出的。
+- **被中断后不自动继续。** 重启前已排队的消息也不会让它继续，要等一条带 `resume: true` 的消息，由派单方的用户决定。
+- **只有提交会被带走。** 工作树里有未提交的改动时，`ready` 会被退回给 worker。
+- **返工沿用同一个 `run_id`。** 用 `messages` 让它接着做，再取一次代码；每次取到的都是从最初的 `base` 到当时 `HEAD` 的全部提交。派单方把结果记在 `refs/tendly/in/<run>`，新结果包含上一次的提交才会快进，否则拒绝，所以 worker 不能改写已交出的提交。确认之后就不能再继续，验收通过前不要确认。
+- **没有确认就不删。** 派单方要说出它拿到的最后一条报告和最终提交，两样都对得上才清理，而且只清理这个 run 自己登记过的东西。`worktree_cleanup.rs` 和手动清理都会跳过还没确认的工作树。
+- **执行方的用户始终能停掉会话。** 停掉后，之前排队的消息和调度器都不会再启动它。要让对方不能再继续，把授权降到“查看”或解除配对。
+- **解除配对后**，对方留下的 run 会被取消，会话停止，工作树删除。有未提交改动的工作树保留；还没被取走的提交留在 `tendly/run-<run>` 分支上。启动时和删除会话后会再检查一遍。会话记录不会自动删除。
+- **名额**的算法见 API 文档的 *Places*。计数和占位在同一把锁里完成，`tendly_spawn` 也走这把锁。
+
+目前的限制：
+
+- 第一期只用于 R0/R1 工单。执行方不知道风险等级，由派单方把关。
+- 不支持子模块、LFS、附件、推送和经第三台机器转发；没有对应仓库时不会自动克隆。
+- worker 的 `check` 和 `operation` 依赖本机工单，在这里会被拒绝。
+- 重新配对会得到新的机器编号，旧编号下的 run 按解除配对处理。
+- 执行方的用户手动停掉会话时，对方看到的原因也是 `client_exited`。
+- 已结束的 run 的空闲客户端不会被 `idle_stop` 自动停掉，要等确认、取消或手动停止。
