@@ -16,6 +16,9 @@ struct There {
     id: Uuid,
     address: SocketAddr,
     runs: Arc<std::sync::Mutex<Value>>,
+    /// Requests it was sent, and the status its `hello` answers with instead.
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+    hello: Arc<std::sync::Mutex<Option<StatusCode>>>,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -24,13 +27,21 @@ async fn there(here: &Fixture, grant: peers::Grant) -> There {
     stop(server).await;
     let runs = Arc::new(std::sync::Mutex::new(json!(1)));
     let says = runs.clone();
+    let asked = Arc::<std::sync::atomic::AtomicUsize>::default();
+    let hello = Arc::<std::sync::Mutex<Option<StatusCode>>>::default();
+    let (count, status) = (asked.clone(), hello.clone());
     let app = f.app().layer(axum::middleware::from_fn(
         move |mut request: Request<Body>, next: axum::middleware::Next| {
             let says = says.lock().unwrap().clone();
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let status = *status.lock().unwrap();
             async move {
                 let path = request.uri().path().to_owned();
                 if path == "/api/peer/channel" {
                     return axum::response::IntoResponse::into_response(StatusCode::NOT_FOUND);
+                }
+                if let Some(status) = status.filter(|_| path == "/api/peer/hello") {
+                    return axum::response::IntoResponse::into_response(status);
                 }
                 request.headers_mut().remove("x-tendly-channel");
                 let response = next.run(request).await;
@@ -62,6 +73,8 @@ async fn there(here: &Fixture, grant: peers::Grant) -> There {
         id,
         address,
         runs,
+        asked,
+        hello,
         server,
     }
 }
@@ -706,4 +719,186 @@ async fn ticket_machine_support_is_not_declared_by_this_version() {
     let problem = peer["tickets_problem"].as_str().unwrap();
     assert!(problem.contains("Update Tendly there"), "{problem}");
     stop(server).await;
+}
+
+/// The address `here` has for `other`: one where nothing listens, or its own.
+fn away(here: &Fixture, other: &There, away: bool) {
+    let port = if away { 1 } else { other.address.port() };
+    let url = Some(format!("http://127.0.0.1:{port}/"));
+    here.state.peers.amend(other.id, |peer| peer.url = url);
+}
+
+#[tokio::test]
+async fn ticket_machine_named_again_is_checked_once_it_answers() {
+    let f = here();
+    let (_, token) = brain_with_token(&f).await;
+    let other = there(&f, peers::Grant::View).await;
+    let endpoint = other.f.endpoint("codex");
+    away(&f, &other, true);
+    let input = with(
+        remote(&f, &other, "A"),
+        json!({ "model": "some-model", "effort": "high" }),
+    );
+    let planned = tool_text(&plan(&f, &token, json!([input])).await);
+    assert_eq!(
+        planned["warnings"].as_array().unwrap().len(),
+        1,
+        "{planned}"
+    );
+    let id = &planned["tickets"][0]["id"];
+    let before = record(&f, id);
+
+    let same = [
+        json!({ "machine": other.id, "endpoint_id": endpoint }),
+        json!({ "machine": other.id }),
+        json!({ "endpoint_id": endpoint }),
+        json!({ "provider": "codex", "endpoint_id": endpoint }),
+        json!({ "model": "some-model" }),
+        json!({ "effort": "high" }),
+    ];
+    // Still away: that is said again, and the same values reset nothing.
+    for changes in &same {
+        let updated = tool_text(&update(&f, &token, id, changes.clone()).await);
+        assert!(updated["warning"].is_string(), "{changes}: {updated}");
+        let now = record(&f, id);
+        assert_eq!(
+            (now.machine, now.endpoint_id),
+            (before.machine, before.endpoint_id)
+        );
+        assert_eq!((&now.model, &now.effort), (&before.model, &before.effort));
+    }
+    away(&f, &other, false);
+    for changes in &same {
+        refused(
+            &update(&f, &token, id, changes.clone()).await,
+            "start sessions too",
+        );
+    }
+    // What has nothing to do with where it runs asks nothing there.
+    let asked = || other.asked.load(std::sync::atomic::Ordering::SeqCst);
+    let calls = asked();
+    let titled = update(
+        &f,
+        &token,
+        id,
+        json!({ "title": "Clearer", "task": "Do it well" }),
+    )
+    .await;
+    assert_eq!(titled["isError"], false, "{titled}");
+    assert_eq!(asked(), calls);
+    stop(other.server).await;
+}
+
+/// What `tendly_machines` and the page say of the one paired machine.
+async fn seen(f: &Fixture, token: &str) -> (Value, Value) {
+    let machines = agent_call(f, token, "tendly_machines", json!({})).await;
+    let (_, listed) = call(f.app(), "GET", "/api/peers", Value::Null).await;
+    (
+        tool_text(&machines)["machines"][0].clone(),
+        listed["peers"][0].clone(),
+    )
+}
+
+/// It says why no ticket can be planned for it, and planning says the same.
+async fn turned_away(f: &Fixture, token: &str, input: &Value) {
+    let (machine, listed) = seen(f, token).await;
+    assert_eq!(machine["can_run_tickets"], false, "{machine}");
+    let problem = machine["tickets_problem"].as_str().unwrap();
+    assert!(problem.contains("pair again"), "{problem}");
+    assert_eq!(listed["online"], false);
+    assert_eq!(listed["tickets_problem"], problem);
+    refused(&plan(f, token, json!([input])).await, problem);
+}
+
+/// It is only away: a ticket for it can be planned.
+async fn only_away(f: &Fixture, token: &str, input: &Value) {
+    let (machine, listed) = seen(f, token).await;
+    assert_eq!(machine["can_run_tickets"], false, "{machine}");
+    let problem = machine["tickets_problem"].as_str().unwrap();
+    assert!(problem.contains("can be planned"), "{problem}");
+    assert_eq!(listed["online"], false);
+    assert!(listed.get("tickets_problem").is_none(), "{listed}");
+    let planned = plan(f, token, json!([input])).await;
+    assert_eq!(planned["isError"], false, "{planned}");
+    let planned = tool_text(&planned);
+    assert_eq!(planned["warnings"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn ticket_machine_that_refuses_this_one_is_not_called_away() {
+    let f = here();
+    let (_, token) = brain_with_token(&f).await;
+    let other = there(&f, peers::Grant::Spawn).await;
+    let input = remote(&f, &other, "A");
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+        *other.hello.lock().unwrap() = Some(status);
+        turned_away(&f, &token, &input).await;
+    }
+    *other.hello.lock().unwrap() = Some(StatusCode::BAD_GATEWAY);
+    only_away(&f, &token, &input).await;
+    *other.hello.lock().unwrap() = None;
+    away(&f, &other, true);
+    only_away(&f, &token, &input).await;
+    stop(other.server).await;
+}
+
+#[tokio::test]
+async fn ticket_machine_unpaired_there_is_told_from_away_over_a_channel_too() {
+    let f = here();
+    let (_, token) = brain_with_token(&f).await;
+    let (other, address, server) = proving().await;
+    let (id, _) = paired(&f, &other, address, peers::Grant::Spawn).await;
+    let input = with(
+        ticket(&f, "A", &[], "conclusion"),
+        json!({ "machine": id, "endpoint_id": other.endpoint("codex") }),
+    );
+    // Its key opens no handshake there any more, so none is sent to be refused.
+    other.state.peers.forget_all();
+    turned_away(&f, &token, &input).await;
+    stop(server).await;
+    only_away(&f, &token, &input).await;
+
+    // A proxy that answers for a Tendly that is not running.
+    let listener = listen(address).await;
+    let down = axum::Router::new().fallback(|| async { StatusCode::BAD_GATEWAY });
+    let server = tokio::spawn(async move { axum::serve(listener, down).await.unwrap() });
+    only_away(&f, &token, &input).await;
+    stop(server).await;
+}
+
+#[tokio::test]
+async fn ticket_machine_code_needs_a_worktree_of_its_own() {
+    let f = here();
+    let (_, token) = brain_with_token(&f).await;
+    let other = there(&f, peers::Grant::Spawn).await;
+    let shared = json!({ "deliverable": "code", "isolated": false });
+    let code = |key: &str| with(remote(&f, &other, key), shared.clone());
+    let words = "set isolated to true";
+    refused(&plan(&f, &token, json!([code("A")])).await, words);
+
+    // A conclusion needs none, and code here may still go without.
+    let conclusion = with(remote(&f, &other, "A"), json!({ "isolated": false }));
+    let own = with(ticket(&f, "B", &[], "code"), json!({ "isolated": false }));
+    let isolated = with(remote(&f, &other, "C"), json!({ "deliverable": "code" }));
+    let planned = plan(&f, &token, json!([conclusion, own, isolated])).await;
+    assert_eq!(planned["isError"], false, "{planned}");
+    let planned = tool_text(&planned);
+    let add = json!({ "action": "add", "requirement_id": planned["requirement_id"], "ticket": code("D") });
+    refused(&agent_call(&f, &token, "tendly_ticket", add).await, words);
+
+    let id = |index: usize| &planned["tickets"][index]["id"];
+    refused(
+        &update(&f, &token, id(0), json!({ "deliverable": "code" })).await,
+        words,
+    );
+    let go = json!({ "machine": other.id, "endpoint_id": other.f.endpoint("codex") });
+    refused(&update(&f, &token, id(1), go).await, words);
+    refused(
+        &update(&f, &token, id(2), json!({ "isolated": false })).await,
+        words,
+    );
+    let both = json!({ "deliverable": "code", "isolated": true });
+    let both = update(&f, &token, id(0), both).await;
+    assert_eq!(both["isError"], false, "{both}");
+    stop(other.server).await;
 }

@@ -871,6 +871,8 @@ pub(crate) fn machine_refusal(ticket: &Ticket) -> Option<String> {
         "cannot be an integration ticket".to_owned()
     } else if ticket.routing.fallback_endpoints.is_some() || ticket.routing.providers.is_some() {
         "takes no fallback_endpoints or providers: leave them out (update: fallback_endpoints null, providers [])".to_owned()
+    } else if ticket.deliverable == Deliverable::Code && !ticket.isolated {
+        "needs a worktree and branch of its own to hand over code: set isolated to true".to_owned()
     } else if ticket.tier() >= RiskTier::R2 {
         format!(
             "must be R0 or R1, and this one is {}",
@@ -2578,6 +2580,9 @@ async fn revise(
     }
     let before = ticket.clone();
     let previous_executor = (ticket.provider, ticket.endpoint_id);
+    // Named again, even as it was: that machine may answer now.
+    let executor_named =
+        changes.machine.is_some() || changes.provider.is_some() || changes.endpoint_id.is_some();
     if let Some(named) = changes.machine {
         ticket.machine = crate::app::optional(Some(named))
             .map(|named| crate::peers::ticket_machine(state, &named))
@@ -2726,7 +2731,7 @@ async fn revise(
         ));
     }
     machine_change(&before, &ticket)?;
-    let unchecked = if executor_asked {
+    let unchecked = if executor_asked || executor_named {
         check_machine(state, &ticket, &mut Hosts::new()).await?
     } else {
         None

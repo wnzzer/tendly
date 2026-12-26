@@ -668,13 +668,16 @@ fn client() -> reqwest::Client {
 }
 
 /// Why a call to another machine came to nothing.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Failure {
     /// This machine has no address or key for it.
     NoAddress,
     /// It could not be reached, or did not answer in time. `sent` when the
     /// call may have arrived all the same.
     Unreachable { why: String, sent: bool },
+    /// Something answered at its address and could not show that it is the
+    /// paired machine: one that has unpaired this one cannot either.
+    Unproven(String),
     /// It answered that it does not know this machine.
     Unknown,
     /// It answered with an error of its own.
@@ -682,12 +685,38 @@ enum Failure {
 }
 
 impl Failure {
+    /// Why it may only be away for now. `None` when it answered with a refusal,
+    /// or cannot be asked at all. A proxy in front of a Tendly that is not
+    /// running answers 5xx.
+    fn away(&self) -> Option<&str> {
+        match self {
+            Failure::Unreachable { why, .. } => Some(why),
+            Failure::Refused(status, message) if status.is_server_error() => Some(message),
+            _ => None,
+        }
+    }
+
+    /// Why no ticket can be planned for a machine whose `hello` came to this,
+    /// when it is not only away.
+    fn refusal(self, name: &str) -> ApiError {
+        match self {
+            Failure::Unproven(why) => {
+                ApiError::conflict(format!("{name} could not be verified: {why}"))
+            }
+            Failure::Refused(StatusCode::FORBIDDEN, message) => ApiError::conflict(format!(
+                "{name} does not accept this machine: {}. Remove it here and pair again.",
+                message.trim_end_matches('.')
+            )),
+            failure => failure.into_api(name),
+        }
+    }
+
     fn into_api(self, name: &str) -> ApiError {
         match self {
             Failure::NoAddress => ApiError::conflict(format!(
                 "{name} has no address this machine can reach. It can reach this one; set up Remote access there to reach it from here."
             )),
-            Failure::Unreachable { why, .. } => unreachable(name, &why),
+            Failure::Unreachable { why, .. } | Failure::Unproven(why) => unreachable(name, &why),
             Failure::Unknown => ApiError::conflict(format!(
                 "{name} no longer recognises this machine. Remove it here and pair again."
             )),
@@ -893,6 +922,9 @@ async fn try_call(
             Err(failure) => return Err(failure),
         }
     }
+    if walk.refused() {
+        return Err(Failure::Unproven(walk.why));
+    }
     Err(Failure::Unreachable {
         why: walk.why,
         sent: false,
@@ -950,12 +982,6 @@ pub(crate) async fn ticket_host(state: &AppState, id: Uuid) -> Result<TicketHost
         ApiError::bad("The ticket's machine is no longer paired with this one. Choose another from tendly_machines, or set machine to an empty string to run it here.")
     })?;
     let name = peer.name.clone();
-    // A proxy in front of a Tendly that is not running answers 5xx.
-    let away = |failure: &Failure| match failure {
-        Failure::Unreachable { why, .. } => Some(why.clone()),
-        Failure::Refused(status, message) if status.is_server_error() => Some(message.clone()),
-        _ => None,
-    };
     let hello = try_call(
         state,
         &peer,
@@ -968,7 +994,7 @@ pub(crate) async fn ticket_host(state: &AppState, id: Uuid) -> Result<TicketHost
     let hello = match hello {
         Ok((hello, _)) => hello,
         Err(failure) => {
-            return match away(&failure) {
+            return match failure.away() {
                 Some(why) => Ok(TicketHost {
                     endpoints: Err(format!(
                         "{name} did not answer: {}. Nothing about it was checked: whether it lets this machine start sessions, whether it runs tickets, and the endpoint. It is checked before the ticket is sent there.",
@@ -976,7 +1002,7 @@ pub(crate) async fn ticket_host(state: &AppState, id: Uuid) -> Result<TicketHost
                     )),
                     name,
                 }),
-                None => Err(failure.into_api(&name)),
+                None => Err(failure.refusal(&name)),
             };
         }
     };
@@ -1001,7 +1027,7 @@ pub(crate) async fn ticket_host(state: &AppState, id: Uuid) -> Result<TicketHost
             }
             Ok(answer["ok"].as_array().cloned().unwrap_or_default())
         }
-        Err(failure) => match away(&failure) {
+        Err(failure) => match failure.away() {
             Some(why) => Err(format!(
                 "{name} did not list its endpoints ({why}), so the endpoint was not checked. It is checked before the ticket is sent there."
             )),
@@ -1091,7 +1117,7 @@ async fn glance(state: &AppState, peer: Peer) -> Value {
         out["online"] = json!(null);
         return out;
     }
-    let hello = call_by(
+    let hello = try_call(
         state,
         &peer,
         reqwest::Method::GET,
@@ -1140,9 +1166,13 @@ async fn glance(state: &AppState, peer: Peer) -> Value {
                 out["problem"] = json!("It runs a different version of Tendly. Update both.");
             }
         }
-        Err(error) => {
+        Err(failure) => {
             out["online"] = json!(false);
-            out["problem"] = json!(error.message);
+            // Not away: a ticket for it is refused with the same words.
+            if failure.away().is_none() {
+                out["tickets_problem"] = json!(failure.clone().refusal(&peer.name).message);
+            }
+            out["problem"] = json!(failure.into_api(&peer.name).message);
         }
     }
     out
@@ -1967,6 +1997,7 @@ pub async fn machines(state: &AppState) -> Result<Value> {
             "can_run_tickets": peer["online"] == true && peer["tickets_problem"].is_null(),
             "tickets_problem": match peer["online"].as_bool() {
                 Some(true) => peer["tickets_problem"].clone(),
+                Some(false) if peer["tickets_problem"].is_string() => peer["tickets_problem"].clone(),
                 Some(false) => json!("It does not answer now. A ticket for it can be planned; it is checked before the ticket is sent."),
                 None => json!("This machine has no address for it. Set up Remote access there and pair again."),
             },
@@ -2014,7 +2045,8 @@ fn only_in(peers: &[Peer], named: &str) -> Result<Uuid> {
 }
 
 /// The paired machine a name means: its id, its name, or its host name or
-/// the first label of it (`box` for `box.tail1.ts.net`), ignoring case.
+/// the first label of it (`box` for `box.tail1.ts.net`), ignoring case. An id
+/// is looked for in all of them first: a name is whatever its machine says.
 fn named_in<'a>(peers: &'a [Peer], named: &str) -> Option<&'a Peer> {
     let hosts_of = |peer: &Peer| {
         peer.addresses()
@@ -2023,7 +2055,12 @@ fn named_in<'a>(peers: &'a [Peer], named: &str) -> Option<&'a Peer> {
     };
     peers
         .iter()
-        .find(|peer| peer.id.to_string() == named || peer.name.eq_ignore_ascii_case(named))
+        .find(|peer| peer.id.to_string() == named)
+        .or_else(|| {
+            peers
+                .iter()
+                .find(|peer| peer.name.eq_ignore_ascii_case(named))
+        })
         .or_else(|| {
             peers.iter().find(|peer| {
                 hosts_of(peer).any(|host| {
@@ -2373,6 +2410,17 @@ mod tests {
         );
         assert_eq!(named(&peers[1].id.to_string()).unwrap(), peers[1].id);
         assert!(named("nowhere").is_err());
+
+        // A machine that calls itself by another's id is not that one, whichever
+        // of them was paired first.
+        let id = peers[2].id;
+        let mut posing = peers[..3].to_vec();
+        posing[0].name = id.to_string();
+        for _ in 0..2 {
+            assert_eq!(only_in(&posing, &id.to_string()).unwrap(), id);
+            assert_eq!(named_in(&posing, &id.to_string()).unwrap().id, id);
+            posing.reverse();
+        }
     }
 
     #[test]

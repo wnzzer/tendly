@@ -152,11 +152,11 @@ The brain finds machines with `tendly_machines`, and their endpoints and workspa
 Planning refuses, and says how to fix it:
 
 - a machine that is not paired, or a name that several have (give the id);
-- a risk above R1, any `push_to`, an `external` or `release` deliverable, and `integration`;
+- a risk above R1, any `push_to`, an `external` or `release` deliverable, `integration`, and code with `isolated: false`;
 - a missing `endpoint_id`, which must be one of that machine's, and any `fallback_endpoints` or `providers`. Changing the machine needs the new endpoint in the same call;
 - when the machine answers: a grant below `spawn`, a version that cannot run tickets, and an endpoint that is missing, unusable or for another client, or does not have the model or effort.
 
-When the machine does not answer, the ticket is still saved and the result says what was not checked: `warnings` (`key`, `message`) from `plan`, `warning` from `add` and `update`. If the person raises the ticket to R2 or above later, it is held until its machine is changed.
+A machine that no longer accepts this one is not away: planning is refused until the two are paired again. When it cannot be reached or answers 5xx, the ticket is still saved and the result says what was not checked: `warnings` (`key`, `message`) from `plan`, `warning` from `add` and `update`. If the person raises the ticket to R2 or above later, it is held until its machine is changed.
 
 Acceptance commands and reviews still run on this machine. Files on the other machine's disk cannot be read here, so conclusions belong in the report or in commits on the branch.
 
