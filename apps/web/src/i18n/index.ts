@@ -108,7 +108,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   "The worker already read it and it cannot be taken back; send the same words to the super agent":
     "worker 已经收到，无法撤回；把同样的话再发给超级 Agent",
   "The worker already has this message, so it cannot be withdrawn.": "worker 已经收到这条消息，无法撤回。",
-  "Send or clear the draft in the box first.": "请先发送或清空输入框里的草稿。",
   "Did you mean": "可能是指",
   "Possible targets": "候选目标",
   "Tab to bind · Esc to close · binding sends nothing": "Tab 绑定 · Esc 关闭 · 绑定不会发送",

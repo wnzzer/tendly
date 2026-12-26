@@ -187,3 +187,135 @@ test('a draft kept by an earlier version is still read', async () => {
   });
   await holds('from before', /超级 Agent/, 'the old draft');
 });
+
+// A message is taken back, or sent to the super agent instead, while the next
+// one is being written: that one stays as it is.
+const REDIRECT = '改发给超级 Agent', WITHDRAW = '撤回';
+/** What is written in the box, without the hint an empty one shows. */
+const boxText = input => input.evaluate(box => { const copy = box.cloneNode(true); copy.querySelectorAll('.cm-placeholder').forEach(hint => hint.remove()); return copy.innerText.trim(); });
+const attach = async (view, name) => {
+  const choose = view.page.waitForEvent('filechooser');
+  await view.pane.locator('.chat-attach').click();
+  await (await choose).setFiles({ name, mimeType: 'text/plain', buffer: Buffer.from(name) });
+  await view.pane.locator('.chat-attachments li').filter({ hasText: name.split('.')[0] }).waitFor();
+};
+/** A message left with a ticket that has no worker yet; the answers after it are the server's own again, when `real`. */
+async function parked(text, { file } = {}) {
+  const view = await open(), { page, pane, input, sends, answers, pick, write } = view;
+  answers(route => route.continue());
+  await pick('First ticket');
+  if (file) await attach(view, file);
+  await write(text);
+  await page.keyboard.press('Enter');
+  const row = pane.locator('.chat-message.user').filter({ hasText: text });
+  await row.getByRole('button', { name: REDIRECT }).waitFor();
+  await until(async () => await boxText(input) === '', 3000, 'the box to be empty');
+  sends.length = 0;
+  // The answer to a withdrawal is held until `gate` opens.
+  const gate = Promise.withResolvers();
+  let asked = 0;
+  const holding = () => page.route(/\/withdraw$/, async route => { asked++; const response = await route.fetch(); await gate.promise; await route.fulfill({ response }); });
+  return { ...view, row, gate, holding, asked: () => asked, files: pane.locator('.chat-attachments li') };
+}
+const inConversation = async text => (await browser.api(`/sessions/${brain.id}/conversation`)).events.filter(event => event.type === 'message' && event.role === 'user' && event.text.includes(text));
+
+test('sent to the super agent instead, a message takes nothing of the next one with it', async () => {
+  const view = await parked('meant for the super agent', { file: 'its-own.txt' });
+  const { pane, sends, row, pick, holds, write, files, shot } = view;
+  await pick('Second ticket');
+  await attach(view, 'next-one.txt');
+  await row.getByRole('button', { name: REDIRECT }).click();
+  await until(() => sends.length === 1, 5000, 'the message to go');
+  await until(async () => (await inConversation('meant for the super agent')).length === 1, 10000, 'the super agent to have it');
+  assert.equal(sends[0].to, '');
+  assert.match(sends[0].content, /^Attached file in this working directory:\n- \S*its-own\S*\n\nmeant for the super agent$/);
+  assert.equal(await files.count(), 1, 'the next message keeps its file');
+  assert.match(await files.innerText(), /next-one/);
+  await write('and its words');
+  await holds('and its words', /Second ticket/, 'the next message, after the redirect');
+  await shot('redirected');
+  await pane.locator('.chat-stop').waitFor({ state: 'detached' });
+  assert.equal(sends.length, 1);
+  // Gone, the choice made for it ends as any other once the super agent speaks.
+  view.answers(route => route.fulfill({ json: { accepted: true, delivery: 'queued' } }));
+  await view.input.click();
+  await view.page.keyboard.press('Enter');
+  await until(() => sends.length === 2, 5000, 'the next message to go');
+  assert.equal(sends[1].to, `ticket:${(await ticketOf('TWO')).id}`);
+  assert.match(sends[1].content, /next-one[^]*and its words$/);
+  await browser.api(`/sessions/${brain.id}/conversation/message`, { id: randomUUID(), target_ref: { kind: 'session', id: brain.id }, content: 'Say something' });
+  await until(async () => /超级 Agent/.test(await view.chip.innerText()), 10000, 'the choice to lapse');
+});
+
+test('what is typed while a message is being taken back stays in the box', async () => {
+  const { page, input, sends, row, gate, holding, asked, holds, pick, write } = await parked('slow to come back');
+  await holding();
+  await pick('Second ticket');
+  await write('already here, ');
+  await row.getByRole('button', { name: REDIRECT }).click();
+  await until(() => asked() === 1, 5000, 'the withdrawal');
+  await input.click();
+  await page.keyboard.press('End');
+  await page.keyboard.type('and typed meanwhile');
+  // Not while the other one is on its way.
+  await page.keyboard.press('Enter');
+  assert.deepEqual(sends, []);
+  gate.resolve();
+  await until(() => sends.length === 1, 5000, 'the message to go');
+  assert.deepEqual(sends, [{ content: 'slow to come back', to: '' }]);
+  await holds('already here, and typed meanwhile', /Second ticket/, 'after the answer');
+  await until(async () => (await inConversation('slow to come back')).length === 1, 10000, 'the super agent to have it');
+  assert.equal(sends.length, 1);
+});
+
+test('taken back, a message is put in the box only when nothing is there', async () => {
+  const first = await parked('back with its file', { file: 'its-own.txt' });
+  await first.row.getByRole('button', { name: WITHDRAW }).click();
+  await first.holds('back with its file', /First ticket/, 'taken back');
+  assert.doesNotMatch(await first.input.innerText(), /Attached file/);
+  assert.match(await first.files.innerText(), /its-own/);
+  await browser.reset();
+
+  const second = await parked('stays where it is');
+  await second.holding();
+  await second.pick('Second ticket');
+  await second.row.getByRole('button', { name: WITHDRAW }).click();
+  await until(() => second.asked() === 1, 5000, 'the withdrawal');
+  await attach(second, 'next-one.txt');
+  second.gate.resolve();
+  await second.row.getByText('已撤回').waitFor();
+  await second.page.waitForTimeout(300);
+  assert.equal(await boxText(second.input), '', 'nothing joins the next message');
+  assert.equal(await second.files.count(), 1);
+  assert.match(await second.chip.innerText(), /Second ticket/);
+});
+
+test('a redirect that does not go through leaves the box alone and can be tried again', async () => {
+  const { page, input, sends, row, answers, holds, pick, write } = await parked('refused on the way');
+  await pick('Second ticket');
+  await write('the next one');
+  // The worker had it by then: nothing is sent on.
+  await page.route(/\/withdraw$/, route => route.fulfill({ json: { withdrawn: false, delivery: 'uncertain' } }), { times: 1 });
+  await row.getByRole('button', { name: REDIRECT }).click();
+  await page.getByText('worker 已经收到').first().waitFor();
+  assert.deepEqual(sends, []);
+  await holds('the next one', /Second ticket/, 'not taken back');
+  await browser.reset();
+
+  const again = await parked('refused once');
+  await again.pick('Second ticket');
+  await again.write('the next one');
+  again.answers(route => route.fulfill({ status: 400, json: { error: 'Refused by the test' } }));
+  await again.row.getByRole('button', { name: REDIRECT }).click();
+  await until(() => again.sends.length === 1, 5000, 'the refused try');
+  await again.page.getByText('Refused by the test').first().waitFor();
+  await again.holds('the next one', /Second ticket/, 'refused');
+  assert.doesNotMatch(await again.input.innerText(), /refused once/);
+  assert.equal(again.sends.length, 1, 'not sent again by itself');
+  again.answers(route => route.continue());
+  await again.row.getByRole('button', { name: REDIRECT }).click();
+  await until(async () => (await inConversation('refused once')).length === 1, 10000, 'the super agent to have it');
+  await again.holds('the next one', /Second ticket/, 'sent on');
+  assert.deepEqual(again.sends.map(({ to }) => to), ['', '']);
+  assert.equal(await again.row.getByRole('button', { name: REDIRECT }).count(), 0, 'nothing left to send on');
+});

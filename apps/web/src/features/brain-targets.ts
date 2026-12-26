@@ -89,6 +89,8 @@ export interface ComposerChoice {
   brainTurn?: string;
   /** What it was called, to name it when it cannot be found any more. */
   label?: string;
+  /** The words for it were there before another message went to the brain from the conversation: a reply to that one does not end it. */
+  held?: boolean;
 }
 /** Whom the draft was written for, when that is not where it goes now, and why. */
 export interface PassedOver {
@@ -106,6 +108,7 @@ export interface PassedOver {
  */
 export function choiceStands(choice: ComposerChoice | undefined, brainTurn: string | undefined) {
   if (!choice) return false;
+  if (choice.held) return true;
   // Before its conversation is read, nothing says that the brain replied.
   return choice.value === "" || !brainTurn || choice.brainTurn === undefined || choice.brainTurn === brainTurn;
 }
@@ -115,8 +118,9 @@ const isTarget = (value: unknown): value is string =>
   typeof value === "string" && /^$|^(?:ticket|requirement):./.test(value);
 /** A choice read back from storage; anything else is none. */
 export function keptChoice(kept: unknown): ComposerChoice | undefined {
-  const { value, brainTurn, label } = (kept ?? {}) as Record<string, unknown>;
-  return isTarget(value) ? { value, brainTurn: text(brainTurn), label: text(label) } : undefined;
+  const { value, brainTurn, label, held } = (kept ?? {}) as Record<string, unknown>;
+  if (!isTarget(value)) return undefined;
+  return { value, brainTurn: text(brainTurn), label: text(label), ...(held === true ? { held } : {}) };
 }
 export function keptPassedOver(kept: unknown): PassedOver | undefined {
   const { value, label, why } = (kept ?? {}) as Record<string, unknown>;

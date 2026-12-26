@@ -27,6 +27,8 @@ export interface BrainReceipt {
   after?: string;
   /** What it referenced, as the composer named it, until the transcript's own row shows it. */
   mentions?: MessageMention[];
+  /** Taken back for the super agent, which then turned it down: it can be sent on once more. */
+  resend?: boolean;
 }
 
 /** The status shown beside a message. */
@@ -124,6 +126,7 @@ export function withBrainReceipts(items: ChatItem[], records: ReadonlyMap<string
     delivery: receipt.delivery,
     ...(receipt.target ? { target: receipt.target } : {}),
     ...(receipt.targetRef?.kind === "ticket" ? { ticket: true } : {}),
+    ...(receipt.resend ? { resend: true } : {}),
   });
   const native = new Set(items.filter(item => item.type === "message").map(item => item.id));
   const after = new Map<string | undefined, ChatItem[]>();

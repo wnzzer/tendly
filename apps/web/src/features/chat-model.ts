@@ -142,6 +142,8 @@ export type ChatItem =
         target?: string;
         /** Sent to a ticket: it can be withdrawn while waiting, or sent to the super agent instead. */
         ticket?: boolean;
+        /** Withdrawn for the super agent, which turned it down: it can be sent on once more. */
+        resend?: boolean;
       };
       /** One just sent, shown before the conversation has it (message-delivery.ts). */
       outgoing?: Omit<SentMessage, "id" | "content" | "mentions">;

@@ -132,6 +132,7 @@ import {
   composeMessage,
   formatBytes,
   MAX_ATTACHMENTS_PER_MESSAGE,
+  parseMessage,
   pastedFile,
   type Attachment,
 } from "./attachment-state";
@@ -462,6 +463,14 @@ function address(target: ChatDraft, value: string, known?: string) {
 }
 const isEmptyDraft = (target: ChatDraft) =>
   !target.text.trim() && !target.references?.length && !target.attachments?.length;
+// Sent or cleared, what is written next is another message: the choice lapses as any other.
+watch(
+  () => isEmptyDraft(draft.value),
+  empty => {
+    const choice = draft.value.recipient;
+    if (empty && choice?.held) draft.value.recipient = { ...choice, held: undefined, brainTurn: brainTurn.value };
+  },
+);
 /**
  * A message's words are back in the composer. Alone there, they go where they
  * went before, be it closed by now: that is said above the composer, and
@@ -639,7 +648,7 @@ onBeforeUnmount(() => {
 // holds it (queued or parked), or sent to the super agent instead. One the
 // worker already has cannot be taken back; it can only be sent on as well.
 const withdrawing = ref("");
-async function withdrawSent(id: string, restore = true): Promise<boolean> {
+async function takeBack(id: string): Promise<boolean> {
   const receipt = sentReceipts.value.get(id);
   if (!receipt || !withdrawable(receipt.delivery) || withdrawing.value) return false;
   withdrawing.value = id;
@@ -647,16 +656,8 @@ async function withdrawSent(id: string, restore = true): Promise<boolean> {
   try {
     const result = await withdrawBrainMessage(props.session.id, id);
     receipt.delivery = result.delivery;
-    if (!result.withdrawn) {
-      error.value = t("The worker already has this message, so it cannot be withdrawn.");
-      return false;
-    }
-    if (restore && !draft.value.text.trim() && !draft.value.pending) {
-      const alone = isEmptyDraft(draft.value);
-      draft.value.text = receipt.text;
-      readdress(draft.value, receipt.targetRef, alone);
-    }
-    return true;
+    if (!result.withdrawn) error.value = t("The worker already has this message, so it cannot be withdrawn.");
+    return result.withdrawn;
   } catch (cause) {
     error.value = t(errorMessage(cause));
     return false;
@@ -664,17 +665,45 @@ async function withdrawSent(id: string, restore = true): Promise<boolean> {
     withdrawing.value = "";
   }
 }
+/** Taken back, its words go in the box, but never among those of the next message: then they stay in the conversation. */
+async function withdrawSent(id: string) {
+  const receipt = sentReceipts.value.get(id),
+    target = draft.value;
+  if (!receipt || !(await takeBack(id))) return;
+  await compositionOver(props.session.id);
+  if (target.pending || !isEmptyDraft(target)) return;
+  const { text, attachments } = parseMessage(receipt.text);
+  const references = receipt.mentions?.map(({ ref }) => ({ offset: text.length, ref }));
+  putInComposer(target, { id, text, attachments, references });
+  readdress(target, receipt.targetRef, true);
+}
+/**
+ * It goes from the conversation, as it went the first time, and never by way
+ * of the box: what is being written there is the next message. From here on it
+ * is the message on its way, so nothing else goes out while it is taken back.
+ */
 async function sendToBrainInstead(id: string) {
-  const receipt = sentReceipts.value.get(id);
-  if (!receipt) return;
-  if (draft.value.pending || draft.value.text.trim()) {
-    error.value = t("Send or clear the draft in the box first.");
+  const receipt = sentReceipts.value.get(id),
+    target = draft.value;
+  if (!receipt || target.pending || withdrawing.value || !canRetryDelivery.value) return;
+  const { text } = receipt,
+    pending = pendingMessage(randomId(), text, text, props.session, lastChatSeq(events.value) ?? 0);
+  // Into the running turn, or a turn of its own when there is none.
+  target.pending = { ...pending, again: true, steer: true, mentions: receipt.mentions?.map(({ ref }) => ref) };
+  target.notice = undefined;
+  forgetFailed(target);
+  error.value = "";
+  if (withdrawable(receipt.delivery) && !(await takeBack(id))) {
+    step(target, pending.id, "refused");
     return;
   }
-  if (withdrawable(receipt.delivery) && !(await withdrawSent(id, false))) return;
-  pickTarget("");
-  draft.value.text = receipt.text;
-  await send();
+  receipt.resend = false;
+  if (target.recipient && !isEmptyDraft(target)) target.recipient.held = true;
+  showSent();
+  await deliver(props.session.id, target);
+  // Turned down, its words are only here: the button stays for another try.
+  const ended = sentReceipts.value.get(pending.id)?.delivery;
+  receipt.resend = receipt.delivery === "withdrawn" && (ended === "failed" || ended === "closed");
 }
 function restorePassedOver() {
   if (passedOver.value) address(draft.value, passedOver.value.value, passedOver.value.label);
@@ -2535,7 +2564,7 @@ async function turnedDown(id: string, target: ChatDraft, messageId: string, why?
   const alone = isEmptyDraft(target);
   restoreSent(target);
   refuseSent(target, reason);
-  readdress(target, pending.targetRef, alone);
+  if (!pending.again) readdress(target, pending.targetRef, alone);
   if (!orchestrator) return;
   forgetSent(target, messageId);
   if (props.session.id === id) recordReceipt(messageId, { ...receiptOf(pending), delivery: "closed", reason });
@@ -3902,11 +3931,11 @@ function keydown(event: KeyboardEvent) {
               >
                 {{ t("Withdraw") }}</button
               ><button
-                v-if="item.sent.delivery !== 'withdrawn' && item.sent.delivery !== 'uncertain'"
+                v-if="item.sent.delivery === 'withdrawn' ? item.sent.resend : item.sent.delivery !== 'uncertain'"
                 type="button"
-                :disabled="!!withdrawing || !!draft.pending"
+                :disabled="!!withdrawing || !!draft.pending || !canRetryDelivery"
                 :title="
-                  withdrawable(item.sent.delivery)
+                  item.sent.resend || withdrawable(item.sent.delivery)
                     ? t('Take it back from the ticket and send it to the super agent')
                     : t(
                         'The worker already read it and it cannot be taken back; send the same words to the super agent',
@@ -3915,7 +3944,7 @@ function keydown(event: KeyboardEvent) {
                 @click="sendToBrainInstead(item.id)"
               >
                 {{
-                  withdrawable(item.sent.delivery)
+                  item.sent.resend || withdrawable(item.sent.delivery)
                     ? t("Send to the super agent instead")
                     : t("Also send to the super agent")
                 }}

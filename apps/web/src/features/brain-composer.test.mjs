@@ -180,6 +180,8 @@ test("an explicit choice of a ticket lapses once the brain speaks after it", () 
   assert.equal(choiceStands({ value: "ticket:tz", brainTurn: "" }, "a1"), false, "its first words count");
   // Choosing the super agent itself never lapses.
   assert.equal(choiceStands({ value: "", brainTurn: "a1" }, "a2"), true);
+  // Written before another message was sent on to the brain: its reply is not to these words.
+  assert.equal(choiceStands({ value: "ticket:tz", brainTurn: "a1", held: true }, "a2"), true);
 });
 
 test("a ticket-directed message can be withdrawn only while Tendly still holds it", () => {
