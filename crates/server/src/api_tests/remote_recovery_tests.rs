@@ -1755,6 +1755,57 @@ async fn remote_recovery_hands_on_a_message_there_was_no_place_for() {
     hands_on_what_was_refused(busy, false).await;
 }
 
+/// Tendly ends right after it wrote down the refusal, and the ticket is restarted
+/// before the other machine is there again.
+#[tokio::test]
+async fn remote_recovery_hands_on_a_refused_message_after_a_restart_here() {
+    const TEXT: &str = "For whoever is next";
+    let mut rig = on_disk().await;
+    rig.break_calls().await;
+    let run = rig.sent("A", "conclusion", json!({})).await;
+    let old = rig.row("A").session_id;
+    // Whatever would be written about the tries after the refusal is lost.
+    rusqlite::Connection::open(rig.here.path.join(DATABASE))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER ended BEFORE UPDATE OF sent ON remote_dispatch_messages
+             WHEN NEW.sent<OLD.sent AND NEW.failures=OLD.failures
+             BEGIN SELECT RAISE(ABORT,'ended'); END",
+        )
+        .unwrap();
+    let refusal = json!({ "code": "delivery_failed", "error": "No client" });
+    rig.fault("POST /messages", Fault::Refused(409, refusal));
+    let sent = rig.message("A", TEXT).await;
+    Box::pin(crate::remote_dispatch::poll_all(&rig.here.state)).await;
+    assert_eq!(rig.asked("/messages"), 1);
+    rig.stop_there().await;
+    rig.restart(DATABASE).await;
+    let kept = rig.sent_messages(run).remove(0);
+    assert_eq!(kept.delivery, DispatchDelivery::Waiting);
+    assert_eq!((kept.failures, kept.sent), (1, 0));
+
+    rig.restart_on("A", rig.home()).await;
+    rig.until("A", "runs here", |view| {
+        view["stage"] == "running" && view["session_id"] != json!(old)
+    })
+    .await;
+    let new = rig.ticket("A").session_id.unwrap();
+    rig.until("A", "has it", |_| said_to(&rig.here, new, TEXT))
+        .await;
+    rig.heal();
+    rig.back().await;
+    rig.steps().await;
+    let events = rig.here.state.store.conversation(new).unwrap().events;
+    let told = events.iter().filter(|event| {
+        let text = event["text"].as_str().unwrap_or_default();
+        event["role"] == "user" && text.contains(TEXT)
+    });
+    assert_eq!(told.count(), 1);
+    assert_eq!(rig.heard(run, TEXT), 0);
+    assert_eq!(rig.message_became(&sent), "delivered");
+    rig.end_here().await;
+}
+
 /// An interrupted run with a message its worker may not have got, and the next
 /// one taken there and not delivered.
 async fn lost_then_taken(rig: &mut Rig, text: &str) -> (Uuid, Value) {
@@ -1809,6 +1860,83 @@ async fn remote_recovery_sends_a_lost_message_again_once_while_that_is_on_its_wa
     assert_eq!(rig.sent_messages(run).len(), 2);
     let (status, said) = rig.post("A", "continue", again).await;
     assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    rig.end().await;
+}
+
+/// Go on with the run, while it may have lost another message, by saying `text`,
+/// which `body` asks for, again and again.
+async fn says_once(body: Value, text: &str) -> (Rig, Uuid) {
+    let mut rig = Rig::faulty().await;
+    let (run, _) = lost_then_taken(&mut rig, "Use the other library").await;
+    let first = rig.go_on("A", body.clone()).await["message_id"].clone();
+    Box::pin(crate::remote_dispatch::poll_all(&rig.here.state)).await;
+    let kept = rig.sent_messages(run);
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[1].delivery, DispatchDelivery::Taken);
+    for _ in 0..2 {
+        assert_eq!(rig.go_on("A", body.clone()).await["message_id"], first);
+        assert_eq!(rig.sent_messages(run).len(), 2);
+    }
+
+    // The run is interrupted all the same: the same message goes on with it.
+    rig.heal();
+    rig.interrupted("A").await;
+    assert_eq!(rig.go_on("A", body).await["message_id"], first);
+    rig.until_heard(run, text).await;
+    rig.steps().await;
+    assert_eq!(rig.heard(run, text), 1);
+    assert_eq!(rig.sent_messages(run).len(), 2);
+    (rig, run)
+}
+
+#[tokio::test]
+async fn remote_recovery_goes_on_once_while_that_is_on_its_way() {
+    let (rig, _) = says_once(json!({}), "Your work on this ticket was interrupted").await;
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_recovery_goes_on_once_with_the_same_message() {
+    const TEXT: &str = "SIMULATE_STALL go on with the tests";
+    let (rig, run) = says_once(json!({ "message": TEXT }), TEXT).await;
+    // Once that arrived, the same words are said anew.
+    rig.until("A", "has it delivered", |_| {
+        rig.sent_messages(run)[1].delivery == DispatchDelivery::Delivered
+    })
+    .await;
+    rig.interrupt(run).await;
+    rig.interrupted("A").await;
+    let second = rig.go_on("A", json!({ "message": TEXT })).await["message_id"].clone();
+    assert_eq!(second, json!(rig.sent_messages(run)[2].message_id));
+    rig.until("A", "hears it again", |_| rig.heard(run, TEXT) == 2)
+        .await;
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_recovery_takes_other_words_for_another_message() {
+    let mut rig = Rig::faulty().await;
+    let (run, _) = lost_then_taken(&mut rig, "Use the other library").await;
+    let mut ids = Vec::new();
+    for body in [
+        json!({ "message": "One" }),
+        json!({ "message": "Two" }),
+        json!({}),
+    ] {
+        ids.push(rig.go_on("A", body).await["message_id"].clone());
+        Box::pin(crate::remote_dispatch::poll_all(&rig.here.state)).await;
+    }
+    let kept = rig.sent_messages(run);
+    let sent: Vec<_> = kept[1..]
+        .iter()
+        .map(|each| json!(each.message_id))
+        .collect();
+    assert_eq!(sent, ids);
+    assert_eq!(kept.len(), 4);
+    // An earlier one is still found.
+    let said = rig.go_on("A", json!({ "message": "One" })).await;
+    assert_eq!(said["message_id"], ids[0]);
+    assert_eq!(rig.sent_messages(run).len(), 4);
     rig.end().await;
 }
 

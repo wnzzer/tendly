@@ -316,9 +316,8 @@ async fn hand_messages(
             body["resume"] = json!(true);
         }
         let answer = post(state, row.machine_id, &format!("{run}/messages"), &body).await;
-        // Whether it certainly did not get there this time, and whether that
-        // goes for every time before as well.
-        let (mut unsent, mut undelivered) = (false, false);
+        // How many of the times it was sent it certainly did not get there.
+        let mut unsent = 0;
         // What became of it is in `delivery`, whatever else was answered.
         let (delivery, error, failed) = match answer {
             Ok(answer) => {
@@ -336,11 +335,14 @@ async fn hand_messages(
                 (delivery, None, false)
             }
             Err(Trouble::Refused(refused)) if !refused.no_run() => {
-                // Refused before it was looked at. Any other refusal may have
-                // come after the message was taken in.
-                unsent = matches!(&*refused.code, "interrupted" | "busy" | "not_allowed");
-                // That machine knows of every try under this id.
-                undelivered = refused.code == "delivery_failed";
+                unsent = match &*refused.code {
+                    // Refused before it was looked at.
+                    "interrupted" | "busy" | "not_allowed" => 1,
+                    // That machine knows of every try under this id.
+                    "delivery_failed" => u32::MAX,
+                    // It may have been taken in before it was refused.
+                    _ => 0,
+                };
                 if resume && refused.code == "delivery_uncertain" {
                     went_on(state, row, "delivery_uncertain").await?;
                 }
@@ -364,14 +366,7 @@ async fn hand_messages(
         let closed = delivery == DispatchDelivery::Closed;
         let said = error.clone();
         db(state, move |store| {
-            store.move_dispatch_message(run, id, delivery, error.as_deref(), failed)?;
-            if unsent {
-                store.unsent_dispatch_message(run, id)?;
-            }
-            if undelivered {
-                store.undelivered_dispatch_message(run, id)?;
-            }
-            Ok(())
+            store.refuse_dispatch_message(run, id, delivery, error.as_deref(), failed, unsent)
         })
         .await?;
         if closed {

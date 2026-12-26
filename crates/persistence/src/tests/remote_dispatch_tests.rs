@@ -576,19 +576,54 @@ fn a_message_its_worker_did_not_take_can_go_to_another() {
     for _ in 0..2 {
         assert!(store.sending_dispatch_message(run, id).unwrap());
     }
-    let waiting = DispatchDelivery::Waiting;
-    store
-        .move_dispatch_message(run, id, waiting, Some("no client"), true)
-        .unwrap();
-    store.undelivered_dispatch_message(run, id).unwrap();
+    let refused = || {
+        let waiting = DispatchDelivery::Waiting;
+        store
+            .refuse_dispatch_message(run, id, waiting, Some("no client"), true, u32::MAX)
+            .unwrap()
+    };
+    refused();
     let message = store.dispatch_message(run, id).unwrap().unwrap();
     assert_eq!((message.sent, message.failures), (0, 1));
     // Sent once more without an answer it may have arrived again.
     assert!(store.sending_dispatch_message(run, id).unwrap());
     let found = store.release_dispatch_message(id, None).unwrap();
     assert_eq!(found.unwrap().run_id, run);
-    store.undelivered_dispatch_message(run, id).unwrap();
+    refused();
     assert!(store.release_dispatch_message(id, None).unwrap().is_none());
+}
+
+#[test]
+fn a_refusal_and_what_it_says_of_the_tries_are_kept_together() {
+    let path = std::env::temp_dir().join(format!("tendly-refused-{}.db", Uuid::new_v4()));
+    let store = Store::open(&path).unwrap();
+    let (row, _) = fixture(&store);
+    let run = row.run_id;
+    // Refused for every try, for the last one only, and with nothing said of them.
+    let messages = [(u32::MAX, 0), (1, 1), (0, 2)].map(|(unsent, left)| {
+        let id = Uuid::new_v4();
+        store.queue_dispatch_message(run, id, "Go on").unwrap();
+        for _ in 0..2 {
+            assert!(store.sending_dispatch_message(run, id).unwrap());
+        }
+        let waiting = DispatchDelivery::Waiting;
+        store
+            .refuse_dispatch_message(run, id, waiting, Some("refused"), true, unsent)
+            .unwrap();
+        (id, left)
+    });
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    for (id, left) in messages {
+        let message = store.dispatch_message(run, id).unwrap().unwrap();
+        assert_eq!((message.sent, message.failures), (left, 1));
+        let may_have_it = store.release_dispatch_message(id, None).unwrap();
+        assert_eq!(may_have_it.is_some(), left > 0);
+    }
+    drop(store);
+    for end in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", path.display()));
+    }
 }
 
 #[test]

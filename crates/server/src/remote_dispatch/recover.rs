@@ -218,9 +218,25 @@ fn once_more(run: Uuid, messages: &[DispatchMessage], lost: Uuid) -> (Uuid, bool
         .map(|message| message.message_id)
         .find(|first| copies(*first).any(|copy| copy.message_id == lost))
         .unwrap_or(lost);
-    match copies(first).find(|copy| copy.delivery.open()) {
-        Some(copy) => (copy.message_id, true),
-        None => (copy(first, copies(first).count()), false),
+    open_or_next(messages, |n| copy(first, n))
+}
+
+/// The message that goes on with a run by saying this, and whether it is on its
+/// way already. Only what was sent to go on counts, not any message that says it.
+fn says(run: Uuid, messages: &[DispatchMessage], text: &str) -> (Uuid, bool) {
+    open_or_next(messages, |n| {
+        message_id(&format!("{run} goes on, {n}: {text}"))
+    })
+}
+
+/// Of messages whose ids are numbered without a gap: the one on its way, or the
+/// id of the next one.
+fn open_or_next(messages: &[DispatchMessage], id: impl Fn(usize) -> Uuid) -> (Uuid, bool) {
+    let known = |id: Uuid| messages.iter().find(|message| message.message_id == id);
+    let made: Vec<_> = (0..).map(&id).map_while(known).collect();
+    match made.iter().find(|message| message.delivery.open()) {
+        Some(message) => (message.message_id, true),
+        None => (id(made.len()), false),
     }
 }
 
@@ -347,10 +363,8 @@ async fn try_go_on(state: &AppState, ticket: &Ticket, how: &GoOn) -> Result<Opti
         return Err(ApiError::conflict(why));
     }
     let said = how.message.clone().filter(|text| !text.trim().is_empty());
-    let mut id = Uuid::new_v4();
-    let text = match (said, how.resend) {
+    let (text, (id, on_its_way)) = match (said, how.resend) {
         (Some(_), Some(_)) => return Err(ApiError::bad("Give message or resend, not both")),
-        (Some(text), None) => text,
         (None, Some(lost)) => {
             let known = undecided(&messages);
             let Some(message) = known.iter().find(|message| message.message_id == lost) else {
@@ -363,17 +377,19 @@ async fn try_go_on(state: &AppState, ticket: &Ticket, how: &GoOn) -> Result<Opti
                     "What that message said is not kept any more. Write it again.",
                 ));
             }
-            let on_its_way;
-            (id, on_its_way) = once_more(run, &messages, lost);
-            // It arrives by itself, unless the run was interrupted again: then
-            // the same one goes on with it.
-            if on_its_way && row.status.as_deref() != Some("interrupted") {
-                return Ok(Some(answer(Some(id))));
-            }
-            message.text.clone()
+            (message.text.clone(), once_more(run, &messages, lost))
         }
-        (None, None) => GO_ON.to_owned(),
+        (said, None) => {
+            let text = said.unwrap_or_else(|| GO_ON.to_owned());
+            let one = says(run, &messages, &text);
+            (text, one)
+        }
     };
+    // It arrives by itself, unless the run was interrupted again: then the same
+    // one goes on with it.
+    if on_its_way && row.status.as_deref() != Some("interrupted") {
+        return Ok(Some(answer(Some(id))));
+    }
     if text.len() > MAX_MESSAGE_BYTES || text.contains('\0') {
         return Err(ApiError::bad(format!(
             "message must be at most {MAX_MESSAGE_BYTES} bytes, without NUL"

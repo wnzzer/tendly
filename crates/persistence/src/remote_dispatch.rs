@@ -474,16 +474,6 @@ impl Store {
         Ok(())
     }
 
-    /// Its worker certainly did not get it, however often it was sent so far.
-    pub fn undelivered_dispatch_message(&self, run: Uuid, message: Uuid) -> Result<()> {
-        self.connection.lock().expect("sqlite lock").execute(
-            "UPDATE remote_dispatch_messages SET sent=0
-             WHERE run_id=?1 AND message_id=?2 AND delivery='waiting'",
-            [run.to_string(), message.to_string()],
-        )?;
-        Ok(())
-    }
-
     /// The other machine says by itself that it cannot tell whether its worker got
     /// a message: that is not sent again. A decision to go on that was there when
     /// the message was sent last went with it; one made since still counts.
@@ -575,10 +565,26 @@ impl Store {
         error: Option<&str>,
         failed: bool,
     ) -> Result<()> {
+        self.refuse_dispatch_message(run, message, delivery, error, failed, 0)
+    }
+
+    /// The same, when the answer also says that the last `unsent` times it was
+    /// sent it certainly did not arrive. If it still waits those do not count
+    /// any more, from the same moment on: Tendly may end right after this.
+    pub fn refuse_dispatch_message(
+        &self,
+        run: Uuid,
+        message: Uuid,
+        delivery: DispatchDelivery,
+        error: Option<&str>,
+        failed: bool,
+        unsent: u32,
+    ) -> Result<()> {
         let mut connection = self.connection.lock().expect("sqlite lock");
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE remote_dispatch_messages SET delivery=?3,error=?4,failures=failures+?5,updated_at=?6,
+                sent=CASE WHEN ?3='waiting' THEN max(sent-?7,0) ELSE sent END,
                 text=CASE WHEN ?3 IN ('waiting','taken','uncertain') THEN text ELSE '' END,
                 resume=CASE WHEN ?3='waiting' THEN resume ELSE 0 END
              WHERE run_id=?1 AND message_id=?2 AND delivery IN ('waiting','taken')",
@@ -588,7 +594,8 @@ impl Store {
                 delivery.as_str(),
                 error,
                 failed,
-                Utc::now().to_rfc3339()
+                Utc::now().to_rfc3339(),
+                unsent
             ],
         )?;
         if matches!(
