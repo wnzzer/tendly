@@ -506,6 +506,7 @@ pub async fn pass(state: &AppState) -> Duration {
     // the restarted client.
     crate::conversations::run_due_restarts(state).await;
     crate::conversations::drain_agent_queue(state).await;
+    crate::remote_runs::deliver_queued(state).await;
     crate::idle_stop::sweep_due(state).await;
     if let Err(error) = crate::stall::sweep(state).await {
         tracing::warn!(

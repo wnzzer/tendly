@@ -70,6 +70,7 @@ mod progress_notes;
 mod providers;
 mod pty_routes;
 mod quota_reserve;
+mod remote_runs;
 mod report_asks;
 mod resources;
 mod resume;
@@ -445,6 +446,9 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     stall::reconcile_after_restart(&state)
         .await
         .map_err(|e| e.message)?;
+    remote_runs::reconcile_after_restart(&state)
+        .await
+        .map_err(|e| e.message)?;
     scheduler::spawn(state.clone());
     worker_watchdog::spawn(state.clone());
     report_asks::spawn(state.clone());
@@ -547,6 +551,7 @@ fn router(state: AppState) -> Router {
         .merge(tailscale::routes())
         .merge(peers::routes())
         .merge(peer_proxy::routes())
+        .merge(remote_runs::routes())
         .merge(host_routes::routes())
         .merge(html_preview::routes())
         .merge(workspace_routes::routes())

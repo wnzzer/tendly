@@ -707,6 +707,10 @@ async fn standing(
             reasons.push("needed_by_ticket");
         }
     }
+    if crate::remote_runs::keeps(state, &tree.path).await? {
+        // The ticket is another machine's, which has not confirmed it.
+        reasons.push("ticket_active");
+    }
     if workspace_in(ledger, place).is_some() {
         reasons.push("workspace_root");
     }

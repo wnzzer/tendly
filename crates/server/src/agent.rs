@@ -321,6 +321,11 @@ async fn list_tools(
     {
         instructions.push_str("\n\n");
         instructions.push_str(&crate::ticket_git::worker_policy(&ticket));
+    } else if let Caller::Session(id) = caller
+        && let Some(run) = db(&state, move |store| store.remote_run_of_session(id)).await?
+    {
+        instructions.push_str("\n\n");
+        instructions.push_str(&crate::remote_runs::worker_policy(&run));
     }
     Ok(Json(json!({
         "instructions": instructions,
@@ -673,7 +678,9 @@ async fn checkout_view(
     };
     let shared_with: Vec<Value> = sharing.into_iter().take(listed).collect();
     let ticket = db(state, move |store| store.ticket_of_session(id)).await?;
+    let run = db(state, move |store| store.remote_run_of_session(id)).await?;
     let note = match (&session.checkout_base, shared_count == 0, ticket.as_ref()) {
+        _ if run.is_some() => run.as_ref().map(crate::remote_runs::worker_policy).unwrap_or_default(),
         (Some(_), _, Some(ticket)) if !ticket.push_to.is_empty() => crate::ticket_git::worker_policy(ticket),
         (Some(base), _, _) => format!(
             "An isolated task: this worktree and branch are yours alone, started from {base}. Commit your work here; the person reviews it and merges it into {base}."

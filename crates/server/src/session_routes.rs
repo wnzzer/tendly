@@ -492,6 +492,11 @@ pub(super) async fn discard_session(
             "Restart or cancel the ticket before deleting its current worker.",
         ));
     }
+    if crate::remote_runs::keeps_session(&state, id).await? {
+        return Err(ApiError::conflict(
+            "This session works on a ticket of another machine, which has not confirmed the result yet. Cancel or accept the ticket there, or unpair that machine, before deleting it.",
+        ));
+    }
     state.chats.stop(id).await?;
     if let Some(runtime) = state.runtime.get(&id.to_string()) {
         runtime

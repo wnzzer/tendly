@@ -302,6 +302,9 @@ pub(super) async fn handle_event(
     runtime: &ChatRuntime,
     mut event: Value,
 ) -> Result<()> {
+    runtime
+        .heard
+        .store(chrono::Utc::now().timestamp_millis(), Ordering::Release);
     match event["type"].as_str() {
         Some("ready") => {
             if let Some(native_id) = event["native_session_id"].as_str() {

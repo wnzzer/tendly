@@ -225,7 +225,10 @@ impl Store {
     }
 }
 
-fn report_row(session: SessionId, row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentReport> {
+pub(crate) fn report_row(
+    session: SessionId,
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<AgentReport> {
     let state: String = row.get(1)?;
     let created: String = row.get(5)?;
     Ok(AgentReport {
@@ -245,7 +248,7 @@ fn report_row(session: SessionId, row: &rusqlite::Row<'_>) -> rusqlite::Result<A
     })
 }
 
-fn insert_report(
+pub(crate) fn insert_report(
     tx: &rusqlite::Transaction<'_>,
     session: SessionId,
     report: NewReport<'_>,

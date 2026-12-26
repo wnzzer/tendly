@@ -225,7 +225,9 @@ fn task_branch(
 
 /// Git policy for a new ticket worktree, with its starting ref and resolved commit.
 pub(crate) struct TicketCheckout {
-    pub(crate) ticket: tendly_domain::TicketId,
+    /// Absent for a ticket another machine keeps (`remote_runs`), which has
+    /// its own record of the worktree.
+    pub(crate) ticket: Option<tendly_domain::TicketId>,
     pub(crate) base: Option<(String, String)>,
     pub(crate) push_to: Vec<String>,
 }
@@ -246,7 +248,7 @@ async fn isolate(
 ) -> Result<Isolated> {
     let repo = root(state, session.workspace_id).await?;
     let listed = workspace_io::git_branches(&repo).await?;
-    let ticket_id = ticket.as_ref().map(|ticket| ticket.ticket);
+    let ticket_id = ticket.as_ref().and_then(|ticket| ticket.ticket);
     let explicit = ticket.as_ref().and_then(|ticket| ticket.base.as_ref());
     let base = if let Some((name, _)) = explicit {
         name.clone()
@@ -687,6 +689,10 @@ async fn just_moved_to(
     let Some(path) = worktree else {
         return Ok(false);
     };
+    // Kept for the machine whose ticket it is, until that has the result.
+    if crate::remote_runs::keeps(state, path).await? {
+        return Ok(true);
+    }
     Ok(!bound_to(state, id, path).await?.is_empty()
         && workspace_io::git_never_committed(repo, branch).await)
 }

@@ -54,6 +54,26 @@ pub(crate) async fn say(state: &AppState, id: SessionId, content: String) -> Res
     };
     send_message(state, id, input, true).await.map(|_| ())
 }
+/// Say something under an id of the caller's, starting the client if need be.
+/// However often it is called with that id, the client gets it once.
+pub(crate) async fn say_once(
+    state: &AppState,
+    id: SessionId,
+    message: uuid::Uuid,
+    content: String,
+) -> Result<()> {
+    let input = MessageInput {
+        id: message.to_string(),
+        content,
+        configuration_revision: None,
+        target_ref: None,
+        mentions: Vec::new(),
+        mentioned: Vec::new(),
+        routed_ref: None,
+        automated: true,
+    };
+    send_message(state, id, input, true).await.map(|_| ())
+}
 /// Send a reminder to an existing client without reopening a stopped worker.
 #[cfg(test)]
 pub(crate) async fn say_if_running(state: &AppState, id: SessionId, content: String) -> Result<()> {

@@ -149,6 +149,7 @@ async fn supervise_adapter<A: ClientAdapter>(
         ready: AtomicBool::new(false),
         busy: AtomicBool::new(false),
         last_turn_ended: Mutex::default(),
+        heard: AtomicI64::new(0),
         quota_exhausted: AtomicBool::new(false),
         endpoint: session
             .endpoint_snapshot

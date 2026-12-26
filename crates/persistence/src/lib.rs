@@ -32,6 +32,10 @@ mod progress_notes;
 pub use progress_notes::{PROGRESS_FIELDS, ProgressNote, ProgressUpdate};
 mod profiles;
 pub use profiles::EndpointOutcome;
+mod remote_runs;
+pub use remote_runs::{
+    RemoteDelivery, RemoteMessage, RemoteReport, RemoteRun, RemoteRunState, RemoteStart,
+};
 mod roles;
 mod routed_messages;
 pub use routed_messages::{Mention, MessageRoute, RouteSubmission};

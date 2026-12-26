@@ -269,6 +269,38 @@ pub async fn report(
     }
     let ask = crate::report_asks::parse(arguments, question.is_some())?;
     let notes = crate::progress_notes::parse(arguments)?;
+    let run = db(state, move |store| store.remote_run_of_session(session)).await?;
+    if let Some(run) = run {
+        if arguments.get("operation").is_some() {
+            return Err(ApiError::bad(
+                "operation is for tickets of this machine; this one belongs to another. Put the receipt in detail.",
+            ));
+        }
+        if arguments.get("check").is_some() {
+            return Err(ApiError::bad(
+                "check is for tickets of this machine; this one belongs to another. Ask the question without it.",
+            ));
+        }
+        if report_state == ReportState::Ready {
+            crate::remote_runs::may_be_ready(&run).await?;
+        }
+        return report_on_run(
+            state,
+            session,
+            &run,
+            NewReport {
+                state: report_state,
+                summary,
+                detail,
+                question,
+            },
+            phase,
+            endpoint_failure,
+            notes,
+            ask,
+        )
+        .await;
+    }
     if notes.is_some() {
         // The note is the ticket's; a session that works on none has no use for one.
         let has_ticket = db(state, move |store| store.ticket_of_session(session)).await?;
@@ -410,6 +442,54 @@ pub async fn report(
         "event_id": event.map(|event| event.event_id), "operation_ref": operation_ref });
     if let Some(note) = note {
         result["notes_revision"] = json!(note.revision);
+    }
+    Ok(result)
+}
+
+/// A report on another machine's ticket. There is no ticket here to move on:
+/// it is kept for that machine to fetch (`remote_runs`), which decides what
+/// follows, a switch of endpoint included.
+#[allow(clippy::too_many_arguments)]
+async fn report_on_run(
+    state: &AppState,
+    session: SessionId,
+    run: &tendly_persistence::RemoteRun,
+    report: NewReport<'_>,
+    phase: Option<tendly_domain::WorkPhase>,
+    endpoint_failure: Option<tendly_domain::StallKind>,
+    notes: Option<tendly_persistence::ProgressUpdate>,
+    ask: crate::report_asks::Ask,
+) -> Result<Value, ApiError> {
+    let code = |value: Value| value.as_str().map(str::to_owned);
+    let (phase, failure) = (code(json!(phase)), code(json!(endpoint_failure)));
+    let (id, noted) = (run.id, notes.is_some());
+    let (kind, summary) = (report.state, report.summary.to_owned());
+    let detail = report.detail.map(str::to_owned);
+    let question = report.question.map(str::to_owned);
+    let stored = db(state, move |store| {
+        store.add_remote_report(
+            id,
+            session,
+            NewReport {
+                state: kind,
+                summary: &summary,
+                detail: detail.as_deref(),
+                question: question.as_deref(),
+            },
+            phase.as_deref(),
+            failure.as_deref(),
+            notes.as_ref(),
+        )
+    })
+    .await?;
+    if stored.question.is_some() {
+        crate::report_asks::store(state, stored.id, session, ask).await?;
+    }
+    let mut result = json!({ "recorded": stored.id, "state": stored.state,
+        "ref": tendly_domain::Ref::report(stored.id) });
+    if noted {
+        let run = db(state, move |store| store.remote_run(id)).await?;
+        result["notes_revision"] = json!(run.map(|run| run.notes_revision));
     }
     Ok(result)
 }

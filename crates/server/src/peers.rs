@@ -25,7 +25,8 @@
 //! - `view`: see the workspaces and sessions here (titles and status only);
 //! - `spawn`: also start sessions here and follow the ones it started, which is
 //!   what an agent on that machine reaches through `tendly_spawn` with
-//!   `machine`;
+//!   `machine`; and send the code of a ticket here to have it worked on, which
+//!   runs that code (`remote_runs`);
 //! - `control`: also open this machine's own window, signed in, from there,
 //!   and use its sessions from that machine's window (`peer_proxy`).
 //!
@@ -403,14 +404,14 @@ impl Peers {
         self.links().children.iter().any(|(id, _)| *id == session)
     }
 
-    fn adopt(&self, session: SessionId, peer: Uuid) {
+    pub(crate) fn adopt(&self, session: SessionId, peer: Uuid) {
         self.link(|links| {
             links.children.push((session, peer));
             true
         });
     }
 
-    fn children_of(&self, peer: Uuid) -> Vec<SessionId> {
+    pub(crate) fn children_of(&self, peer: Uuid) -> Vec<SessionId> {
         self.links()
             .children
             .iter()
@@ -1406,7 +1407,7 @@ pub(crate) fn allowed(peer: &Peer, needed: Grant) -> Result<()> {
     }
     let what = match needed {
         Grant::View => "see its sessions",
-        Grant::Spawn => "start sessions there",
+        Grant::Spawn => "start sessions there or run tickets with their code there",
         Grant::Control => "open its window",
     };
     Err(ApiError {
@@ -1534,6 +1535,8 @@ async fn hello(State(state): State<AppState>, headers: HeaderMap) -> Result<Json
         "version": env!("CARGO_PKG_VERSION"),
         "peer_api": PEER_API,
         "grant": peer.grant,
+        // Absent from versions that cannot run a ticket for another machine.
+        "ticket_runs": crate::remote_runs::VERSION,
     });
     peer_route::introduce(&state, &peer, &mut answer);
     Ok(Json(answer))
@@ -1674,16 +1677,13 @@ async fn serve_spawn(state: &AppState, peer: &Peer, arguments: &Value) -> Result
         .or_else(|| text(arguments, "workspace_id"))
         .ok_or_else(|| ApiError::bad("workspace is required: which workspace there to start in"))?;
     let workspace = workspace_named(state, named).await?;
-    let running = state
-        .peers
-        .children_of(peer.id)
-        .into_iter()
-        .filter(|id| crate::agent::live(state, *id))
-        .count();
-    if running >= 4 {
-        return Err(ApiError::conflict(
-            "4 sessions your machine started there are still running; wait for one to finish",
-        ));
+    // Tickets it has running here (`remote_runs`) count too.
+    let _admission = crate::remote_runs::ADMISSION.lock().await;
+    let limit = crate::remote_runs::RUNNING_PER_PEER;
+    if crate::remote_runs::running_for(state, peer.id).await? >= limit {
+        return Err(ApiError::conflict(format!(
+            "{limit} sessions or tickets your machine started there are still running; wait for one to finish"
+        )));
     }
     // Kept in its list by default: nobody there opened it, so a temporary
     // session would be one nobody could find.
@@ -1710,6 +1710,14 @@ async fn serve_spawn(state: &AppState, peer: &Peer, arguments: &Value) -> Result
 async fn peer_child(state: &AppState, peer: &Peer, id: SessionId) -> Result<Session> {
     if !state.peers.children_of(peer.id).contains(&id) {
         return Err(ApiError::bad("That is not a session your machine started"));
+    }
+    if db(state, move |s| s.remote_run_of_session(id))
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::bad(
+            "That session works on a ticket of your machine; follow it through the ticket",
+        ));
     }
     db(state, move |s| s.get_session(id))
         .await?
@@ -1743,7 +1751,7 @@ async fn serve_session(state: &AppState, peer: &Peer, arguments: &Value) -> Resu
 pub fn tool() -> Value {
     crate::agent::tool(
         "tendly_machines",
-        "Other machines running Tendly that this one is paired with, whether each is reachable now, and what each lets you do there: view (list its workspaces and sessions), spawn (also start sessions there and follow them) or control. Pass a machine's name as `machine` to tendly_list, tendly_spawn or tendly_session to run that call there.",
+        "Other machines running Tendly that this one is paired with, whether each is reachable now, and what each lets you do there: view (list its workspaces and sessions), spawn (also start sessions there and follow them, and send a ticket's code there and have it run) or control. Pass a machine's name as `machine` to tendly_list, tendly_spawn or tendly_session to run that call there.",
         json!({ "type": "object", "properties": {}, "additionalProperties": false }),
     )
 }

@@ -27,7 +27,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -180,6 +180,8 @@ pub struct ChatRuntime {
     ready: AtomicBool,
     busy: AtomicBool,
     last_turn_ended: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    /// When the client last said anything, in milliseconds; 0 before that.
+    heard: AtomicI64,
     quota_exhausted: AtomicBool,
     endpoint: Option<(crate::endpoint_health::Key, Option<String>)>,
     turn_health: Mutex<Option<(Instant, Option<crate::endpoint_health::TurnFailure>)>>,
@@ -289,6 +291,11 @@ impl ChatRuntime {
         *self.last_turn_ended.lock().unwrap()
     }
     /// When the turn now running began, if one is.
+    /// When its client last said anything.
+    pub(crate) fn heard_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        chrono::DateTime::from_timestamp_millis(self.heard.load(Ordering::Acquire))
+            .filter(|at| at.timestamp_millis() > 0)
+    }
     pub(crate) fn turn_started_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
         if !self.running() || !self.busy.load(Ordering::Acquire) {
             return None;
@@ -571,6 +578,7 @@ impl ChatRuntime {
             ready: AtomicBool::new(true),
             busy: AtomicBool::new(false),
             last_turn_ended: Mutex::default(),
+            heard: AtomicI64::new(0),
             quota_exhausted: AtomicBool::new(false),
             endpoint: None,
             turn_health: Mutex::default(),

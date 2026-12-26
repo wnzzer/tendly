@@ -29,7 +29,6 @@ use crate::{
 };
 
 /// The largest bundle that is sent or taken in.
-#[allow(dead_code)] // For the transfer and dispatch tickets.
 pub(crate) const MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The one ref a bundle carries. Fixed, so that no name the other machine
@@ -294,19 +293,16 @@ impl fmt::Debug for BundleFile {
 
 impl BundleFile {
     /// Where to read it from to send it.
-    #[allow(dead_code)] // For the transfer ticket.
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    #[allow(dead_code)] // For the transfer ticket.
     pub(crate) fn size(&self) -> u64 {
         self.size
     }
 
     /// Write what arrives from the other machine to a temporary file, a piece
     /// at a time, stopping as soon as it is over `max_bytes`.
-    #[allow(dead_code)] // For the transfer ticket.
     pub(crate) async fn receive(
         mut reader: impl AsyncRead + Unpin,
         max_bytes: u64,
@@ -351,7 +347,6 @@ pub(crate) enum Outbound {
 
 /// What a run has to send back.
 #[derive(Debug)]
-#[allow(dead_code)] // For the dispatch ticket.
 pub(crate) enum Returned {
     /// No commit past the one the work started from.
     NoChanges,
@@ -480,7 +475,7 @@ impl Repo {
 
 /// A commit id from the other machine or a caller: full, lowercase hex, so it
 /// can be neither an option nor any other way of naming a revision.
-fn checked_oid(oid: &str) -> Result<&str> {
+pub(crate) fn checked_oid(oid: &str) -> Result<&str> {
     if matches!(oid.len(), 40 | 64)
         && oid
             .bytes()
@@ -615,7 +610,6 @@ pub(crate) async fn pack_for_peer(
 
 /// On the machine that runs the ticket: pack what the work in `worktree` added
 /// to `base`.
-#[allow(dead_code)] // For the dispatch ticket.
 pub(crate) async fn pack_result(worktree: &Path, base: &str, max_bytes: u64) -> Result<Returned> {
     let base = checked_oid(base)?;
     let repo = Repo::of(worktree).await?;
@@ -816,10 +810,14 @@ async fn admit(real: &Repo, quarantine: &Quarantine) -> Result<()> {
     }
 }
 
+/// Where a run's starting commit is kept on the machine that runs it.
+pub(crate) fn run_ref(run: Uuid) -> String {
+    format!("refs/tendly/run/{run}")
+}
+
 /// On the machine that runs the ticket: check `commit` and keep it at
 /// `refs/tendly/run/<run>`, which is returned. No branch is touched. `bundle`
 /// is none when the sender found it was not needed.
-#[allow(dead_code)] // For the dispatch ticket.
 pub(crate) async fn import_for_run(
     repo: &Path,
     run: Uuid,
@@ -838,7 +836,7 @@ pub(crate) async fn import_for_run(
         }
         check_tree(&repo, commit).await?;
     }
-    let name = format!("refs/tendly/run/{run}");
+    let name = run_ref(run);
     repo.create_ref(&name, commit).await?;
     Ok(name)
 }
@@ -1073,7 +1071,9 @@ async fn check_tree(repo: &Repo, commit: &str) -> Result<()> {
     Ok(())
 }
 
-async fn common_in(repo: &Repo, reported: &[String]) -> Result<Vec<String>> {
+/// Refuse a list of commits another machine reports that is too long or holds
+/// anything but full ids.
+pub(crate) fn checked_commits(reported: &[String]) -> Result<()> {
     if reported.len() > MAX_REPORTED_COMMITS {
         return Err(BundleError::Invalid(format!(
             "More than {MAX_REPORTED_COMMITS} commits were reported"
@@ -1082,6 +1082,11 @@ async fn common_in(repo: &Repo, reported: &[String]) -> Result<Vec<String>> {
     for oid in reported {
         checked_oid(oid)?;
     }
+    Ok(())
+}
+
+async fn common_in(repo: &Repo, reported: &[String]) -> Result<Vec<String>> {
+    checked_commits(reported)?;
     repo.present(reported).await
 }
 
@@ -1089,7 +1094,6 @@ async fn common_in(repo: &Repo, reported: &[String]) -> Result<Vec<String>> {
 /// Any at all means the two share history, whatever they are called and
 /// wherever they are; none means they are not the same repository. The answer
 /// also serves as `have` for [`pack_for_peer`].
-#[allow(dead_code)] // For the dispatch ticket.
 pub(crate) async fn common_commits(repo: &Path, reported: &[String]) -> Result<Vec<String>> {
     common_in(&Repo::of(repo).await?, reported).await
 }

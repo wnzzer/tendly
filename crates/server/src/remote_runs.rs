@@ -1,0 +1,1958 @@
+//! Tickets this machine runs for another one.
+//!
+//! The machine that owns a ticket keeps it, checks the result and reviews it.
+//! This one only does the work: it takes the code, runs a worker on it in a
+//! worktree of its own, and keeps what comes of it until the other machine has
+//! fetched it. It never calls the other one: everything here is asked for,
+//! under `/api/peer/runs/`, with the key that machine was given and the
+//! `spawn` grant (`peers.rs`).
+//!
+//! - A run belongs to the machine that made it. To any other it does not
+//!   exist.
+//! - Its id is made by the other machine and makes the start safe to repeat:
+//!   the same request finds the same run, another one under that id is refused.
+//! - Its worker commits and reports, and cannot push. A report that the work is
+//!   ready is refused while something is not committed, as only commits travel.
+//! - A turn cut off by a restart or a crash leaves the run `interrupted`. It
+//!   goes on only when a message says so (`resume`), never by itself.
+//! - Nothing of it is deleted until the other machine confirms, naming the last
+//!   report and the commit it has, that it has everything.
+//!
+//! docs/api.md has each call, docs/architecture.md how they fit together.
+use crate::{
+    ApiError, AppState, agent_sessions, db,
+    endpoint_usability::Reason,
+    peers::{self, Grant, Peer},
+    ticket_bundle::{self, BundleError, BundleFile, MAX_BUNDLE_BYTES, Returned},
+    workspace_io::{self, GIT_TIMEOUT, git_text, run_git, valid_rev},
+};
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::{
+        Path, Query, State,
+        rejection::{JsonRejection, PathRejection, QueryRejection},
+    },
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post, put},
+};
+use chrono::{DateTime, Utc};
+use futures_util::{Stream, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path as FsPath, PathBuf},
+    pin::Pin,
+    sync::{Arc, LazyLock, Mutex},
+    task::{Context, Poll},
+    time::Duration,
+};
+use tendly_domain::{
+    AgentRole, ProviderKind, Ref, RefKind, ReportState, Session, SessionId, SessionStatus,
+    Workspace, WorkspaceId,
+};
+use tendly_persistence::{RemoteDelivery, RemoteMessage, RemoteRun, RemoteRunState, RemoteStart};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use uuid::Uuid;
+
+/// What `/api/peer/hello` says as `ticket_runs`. A machine that says nothing
+/// has none of this.
+pub(crate) const VERSION: u64 = 1;
+/// What one machine may have running here at once: its unfinished runs and the
+/// sessions it started with `tendly_spawn`, together.
+pub(crate) const RUNNING_PER_PEER: usize = 4;
+/// The longest task: a first message, less what is put ahead of it here.
+const MAX_TASK_BYTES: usize = 30 * 1024;
+const MAX_MESSAGE_BYTES: usize = 32 * 1024;
+const MAX_TITLE_CHARS: usize = 120;
+const REPORTS_PAGE: usize = 20;
+const MAX_REPORTS_PAGE: usize = 100;
+const REPLY_CHARS: usize = 4_000;
+/// How many files a refusal over uncommitted changes names.
+const FILES_NAMED: usize = 20;
+/// Uploads taken at once, and how long one may go without sending anything.
+const UPLOADS: usize = 4;
+const UPLOAD_IDLE: Duration = Duration::from_secs(60);
+/// How long after a turn ended its worker may still be asked for the report it
+/// did not make, before the run counts as done without one.
+const SETTLING: i64 = 60;
+
+// ---- Errors.
+
+/// A refusal, with a code the other machine can act on.
+#[derive(Debug)]
+struct Refusal {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+    /// More about it, beside `error` and `code`.
+    more: Value,
+}
+
+type Result<T> = std::result::Result<T, Refusal>;
+
+impl Refusal {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            more: json!({}),
+        }
+    }
+
+    fn invalid(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid", message)
+    }
+
+    fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, code, message)
+    }
+
+    fn with(mut self, more: Value) -> Self {
+        self.more = more;
+        self
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        let mut body = self.more;
+        body["error"] = json!(self.message);
+        body["code"] = json!(self.code);
+        (self.status, Json(body)).into_response()
+    }
+}
+
+impl From<ApiError> for Refusal {
+    fn from(error: ApiError) -> Self {
+        let code = match error.status {
+            StatusCode::UNAUTHORIZED => "unknown_machine",
+            StatusCode::FORBIDDEN => "not_allowed",
+            StatusCode::NOT_FOUND => "not_found",
+            StatusCode::BAD_REQUEST => "invalid",
+            StatusCode::PAYLOAD_TOO_LARGE => "too_large",
+            StatusCode::CONFLICT => "conflict",
+            _ => "failed",
+        };
+        Self::new(error.status, code, error.message)
+    }
+}
+
+impl From<workspace_io::IoError> for Refusal {
+    fn from(error: workspace_io::IoError) -> Self {
+        ApiError::from(error).into()
+    }
+}
+
+impl From<BundleError> for Refusal {
+    fn from(error: BundleError) -> Self {
+        let code = match &error {
+            BundleError::TooLarge { .. } => "too_large",
+            BundleError::MissingCommits(_) => "missing_commits",
+            BundleError::NotDescendant { .. } => "not_descendant",
+            BundleError::RefTaken(_) => "run_conflict",
+            BundleError::Invalid(_)
+            | BundleError::Corrupt(_)
+            | BundleError::Integrity(_)
+            | BundleError::CommitMismatch { .. } => "bad_bundle",
+            BundleError::CaseCollision(_)
+            | BundleError::Submodules(_)
+            | BundleError::LfsPointers(_)
+            | BundleError::UnreadableNames(_) => "unsupported_code",
+            _ => "failed",
+        };
+        Self {
+            code,
+            ..ApiError::from(error).into()
+        }
+    }
+}
+
+// ---- Who asks, and for which run.
+
+fn body<T>(input: std::result::Result<Json<T>, JsonRejection>) -> Result<T> {
+    input
+        .map(|Json(input)| input)
+        .map_err(|error| Refusal::new(error.status(), "invalid", error.body_text()))
+}
+
+fn run_id(id: std::result::Result<Path<Uuid>, PathRejection>) -> Result<Uuid> {
+    id.map(|Path(id)| id)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| Refusal::invalid("The run id is not a UUID"))
+}
+
+fn asking(state: &AppState, headers: &HeaderMap) -> Result<Peer> {
+    let peer = peers::calling(state, headers)?;
+    peers::allowed(&peer, Grant::Spawn)?;
+    Ok(peer)
+}
+
+fn no_run() -> Refusal {
+    Refusal::new(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "This machine has no such run of yours",
+    )
+}
+
+/// The machine's own run. Another's is as unknown as one that never was.
+async fn own_run(state: &AppState, peer: &Peer, id: Uuid) -> Result<RemoteRun> {
+    db(state, move |store| store.remote_run(id))
+        .await?
+        .filter(|run| run.peer_id == peer.id)
+        .ok_or_else(no_run)
+}
+
+/// Held for as long as a run is started, messaged, cancelled or cleaned up, so
+/// that those take turns. Never taken while holding `operations`.
+async fn turn(id: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
+    static TURNS: LazyLock<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(Mutex::default);
+    let lock = {
+        let mut turns = TURNS.lock().expect("run turns");
+        turns.retain(|_, lock| Arc::strong_count(lock) > 1);
+        turns.entry(id).or_default().clone()
+    };
+    lock.lock_owned().await
+}
+
+/// Runs whose start is still going on in this process.
+static STARTING: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(Mutex::default);
+
+struct Starting(Uuid);
+
+impl Starting {
+    fn new(id: Uuid) -> Self {
+        STARTING.lock().expect("starting runs").insert(id);
+        Self(id)
+    }
+
+    fn has(id: Uuid) -> bool {
+        STARTING.lock().expect("starting runs").contains(&id)
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        STARTING.lock().expect("starting runs").remove(&self.0);
+    }
+}
+
+/// See a change through even when the other machine hangs up halfway: its
+/// request is dropped then, and what it began must not be.
+async fn through<T: Send + 'static>(
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    tokio::spawn(work)
+        .await
+        .map_err(|error| Refusal::from(ApiError::internal(error)))?
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/peer/runs/prepare", post(prepare))
+        .route("/api/peer/runs/{run}", get(status))
+        .route("/api/peer/runs/{run}/bundle", put(upload).get(download))
+        .route("/api/peer/runs/{run}/start", post(start))
+        .route("/api/peer/runs/{run}/reports", get(reports))
+        .route("/api/peer/runs/{run}/messages", post(message))
+        .route("/api/peer/runs/{run}/cancel", post(cancel))
+        .route("/api/peer/runs/{run}/acknowledge", post(acknowledge))
+}
+
+// ---- What is free here.
+
+/// Held from counting what a machine has running to adding to it.
+pub(crate) static ADMISSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// How many places of [`RUNNING_PER_PEER`] a machine has taken: sessions it
+/// started that have a client or are about to, and runs that are not finished.
+/// A run that waits for an approval or an answer keeps its place; one that is
+/// finished, interrupted or cancelled has none.
+pub(crate) async fn running_for(
+    state: &AppState,
+    peer: Uuid,
+) -> std::result::Result<usize, ApiError> {
+    let runs = db(state, |store| store.uncleaned_remote_runs()).await?;
+    let mut taken = 0;
+    let mut sessions = HashSet::new();
+    for run in runs.iter().filter(|run| run.peer_id == peer) {
+        sessions.extend(run.session_id);
+        taken += usize::from(standing(state, run).await?.active());
+    }
+    let children = state.peers.children_of(peer);
+    Ok(taken
+        + children
+            .into_iter()
+            .filter(|id| !sessions.contains(id))
+            .filter(|id| crate::agent::live(state, *id) || agent_sessions::starting(*id))
+            .count())
+}
+
+struct Places {
+    running: usize,
+    /// Why there is no place now.
+    full: Option<(&'static str, String)>,
+}
+
+impl Places {
+    fn view(&self) -> Value {
+        json!({
+            "available": self.full.is_none(),
+            "reason": self.full.as_ref().map(|(reason, _)| reason),
+            "message": self.full.as_ref().map(|(_, message)| message),
+            "running": self.running,
+            "limit": RUNNING_PER_PEER,
+        })
+    }
+
+    fn admit(&self) -> Result<()> {
+        match &self.full {
+            None => Ok(()),
+            Some((reason, message)) => {
+                Err(Refusal::conflict("busy", message).with(json!({ "reason": reason })))
+            }
+        }
+    }
+}
+
+/// Whether one more run of `peer` may work now. Besides that machine's own
+/// limit, the ones the person set here count: remote runs and local tickets
+/// share the slots.
+async fn places(state: &AppState, peer: Uuid, endpoint: Option<Uuid>) -> Result<Places> {
+    let running = running_for(state, peer).await?;
+    let settings = crate::scheduler::settings(state);
+    let mut working = 0;
+    let mut on_endpoint = 0;
+    for run in db(state, |store| store.uncleaned_remote_runs()).await? {
+        if standing(state, &run).await?.active() {
+            working += 1;
+            on_endpoint += usize::from(endpoint.is_some() && run.endpoint_id == endpoint);
+        }
+    }
+    for holder in crate::slots::holders(state).await? {
+        working += 1;
+        on_endpoint += usize::from(endpoint.is_some() && holder.endpoint_id == endpoint);
+    }
+    let endpoint_limit = endpoint.and_then(|id| settings.per_endpoint.get(&id).copied());
+    let chats = crate::conversations::chat_load(state);
+    let full = if settings.paused {
+        Some((
+            "paused",
+            "Starting new work is paused on that machine".to_owned(),
+        ))
+    } else if running >= RUNNING_PER_PEER {
+        Some((
+            "machine_limit",
+            format!(
+                "{RUNNING_PER_PEER} runs or sessions your machine started there are not finished; wait for one"
+            ),
+        ))
+    } else if working >= settings.slots {
+        Some((
+            "slots",
+            format!("All {} slots of that machine are taken", settings.slots),
+        ))
+    } else if endpoint_limit.is_some_and(|limit| on_endpoint >= limit) {
+        Some((
+            "endpoint_limit",
+            "That endpoint runs as many as it may at once".to_owned(),
+        ))
+    } else if chats.running >= chats.limit {
+        Some((
+            "chat_limit",
+            "That machine runs as many native clients as it may at once".to_owned(),
+        ))
+    } else {
+        None
+    };
+    Ok(Places { running, full })
+}
+
+// ---- Before a run.
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrepareInput {
+    /// The commit the work is to start from.
+    commit: String,
+    /// Commits of the repository there, to find it here by.
+    #[serde(default)]
+    commits: Vec<String>,
+    /// Only this workspace, by name or id.
+    workspace: Option<String>,
+    provider: String,
+    endpoint_id: Option<Uuid>,
+    model: Option<String>,
+}
+
+fn provider_of(name: &str) -> Result<ProviderKind> {
+    ProviderKind::parse_agent(name).ok_or_else(|| {
+        Refusal::invalid(format!("provider must be {}", ProviderKind::agent_names()))
+    })
+}
+
+fn short_text(value: Option<String>, what: &str) -> Result<Option<String>> {
+    match value.map(|text| text.trim().to_owned()) {
+        Some(text) if text.len() > 200 || text.chars().any(char::is_control) => {
+            Err(Refusal::invalid(format!("Invalid {what}")))
+        }
+        text => Ok(text.filter(|text| !text.is_empty())),
+    }
+}
+
+/// Whether an endpoint can run it, without what the person wrote on it or
+/// whose account it is.
+fn usable(reason: Option<Reason>) -> Value {
+    json!({ "usable": reason.is_none(), "reason": reason, "message": reason.map(Reason::text) })
+}
+
+async fn endpoints(
+    state: &AppState,
+    provider: ProviderKind,
+    wanted: Option<Uuid>,
+    model: Option<&str>,
+) -> Result<(Value, Vec<Value>)> {
+    let profiles: Vec<_> = db(state, |store| store.list_endpoint_profiles())
+        .await?
+        .into_iter()
+        .filter(|profile| profile.provider == provider)
+        .collect();
+    let mut list = Vec::new();
+    let mut chosen = json!({ "id": wanted, "usable": false, "reason": "not_found",
+        "message": format!("That machine has no such endpoint for {}", provider.label()) });
+    let mut only: Vec<Value> = Vec::new();
+    for profile in &profiles {
+        let judged = crate::endpoint_usability::for_model(state, profile, model).await?;
+        let mut view = usable(judged.0);
+        view["id"] = json!(profile.id);
+        view["name"] = json!(profile.name);
+        view["model"] = json!(profile.model);
+        if judged.usable() {
+            only.push(view.clone());
+        }
+        if wanted == Some(profile.id) {
+            chosen = view.clone();
+        }
+        list.push(view);
+    }
+    if wanted.is_none() {
+        // The rule `tendly_spawn` has: none is ever guessed among several.
+        chosen = match only.as_slice() {
+            [one] => one.clone(),
+            [] => json!({ "id": null, "usable": false, "reason": "none_usable",
+                "message": format!("That machine has no usable endpoint for {}", provider.label()) }),
+            _ => json!({ "id": null, "usable": false, "reason": "choose_one",
+                "message": "Several endpoints there could run this; name one with endpoint_id" }),
+        };
+    }
+    Ok((chosen, list))
+}
+
+struct Match {
+    workspace: Workspace,
+    have: Vec<String>,
+    has_commit: bool,
+}
+
+/// The workspaces here that share history with the other machine's repository,
+/// the best first.
+async fn matching(
+    state: &AppState,
+    commit: &str,
+    commits: &[String],
+    named: Option<&str>,
+) -> Result<Vec<Match>> {
+    let mut found = Vec::new();
+    for workspace in db(state, |store| store.list_workspaces()).await? {
+        if named.is_some_and(|named| {
+            workspace.id.to_string() != named && !workspace.name.eq_ignore_ascii_case(named)
+        }) {
+            continue;
+        }
+        // One whose directory is gone or that is no repository is no match.
+        let Ok(repo) = crate::root(state, workspace.id).await else {
+            continue;
+        };
+        let Ok(have) = ticket_bundle::common_commits(&repo, commits).await else {
+            continue;
+        };
+        let has_commit = ticket_bundle::common_commits(&repo, &[commit.to_owned()])
+            .await
+            .is_ok_and(|found| !found.is_empty());
+        if has_commit || !have.is_empty() {
+            found.push(Match {
+                workspace,
+                have,
+                has_commit,
+            });
+        }
+    }
+    found.sort_by_key(|found| std::cmp::Reverse((found.has_commit, found.have.len())));
+    Ok(found)
+}
+
+async fn prepare(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    input: std::result::Result<Json<PrepareInput>, JsonRejection>,
+) -> Result<Json<Value>> {
+    let peer = asking(&state, &headers)?;
+    let input = body(input)?;
+    let provider = provider_of(&input.provider)?;
+    let named = short_text(input.workspace, "workspace")?;
+    let model = short_text(input.model, "model")?;
+    ticket_bundle::checked_commits(&input.commits)?;
+    let commit = ticket_bundle::checked_oid(&input.commit)?;
+    let mut found = matching(&state, commit, &input.commits, named.as_deref()).await?;
+    if found.is_empty() {
+        return Err(Refusal::conflict(
+            "no_repository",
+            match named {
+                Some(named) => format!(
+                    "That machine has no workspace {named:?} with this repository. Add the repository there as a workspace first; it is not cloned for you."
+                ),
+                None => "That machine has no workspace with this repository. Add the repository there as a workspace first; it is not cloned for you.".to_owned(),
+            },
+        ));
+    }
+    let best = found.remove(0);
+    let (endpoint, list) = endpoints(&state, provider, input.endpoint_id, model.as_deref()).await?;
+    let wanted = endpoint["id"].as_str().and_then(|id| id.parse().ok());
+    let places = places(&state, peer.id, wanted).await?;
+    Ok(Json(json!({
+        "workspace": { "id": best.workspace.id, "name": best.workspace.name },
+        "other_workspaces": found.iter().map(|other| {
+            json!({ "id": other.workspace.id, "name": other.workspace.name })
+        }).collect::<Vec<_>>(),
+        "have": best.have,
+        "has_commit": best.has_commit,
+        "endpoint": endpoint,
+        "endpoints": list,
+        "slot": places.view(),
+        "max_bundle_bytes": MAX_BUNDLE_BYTES,
+        "max_task_bytes": MAX_TASK_BYTES,
+    })))
+}
+
+/// A request's body as it arrives. A sender that stops sending is given up on.
+struct Arriving {
+    stream: Pin<Box<dyn Stream<Item = std::io::Result<Bytes>> + Send>>,
+    rest: Bytes,
+    idle: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl Arriving {
+    fn new(body: Body) -> Self {
+        Self {
+            stream: Box::pin(
+                body.into_data_stream()
+                    .map(|part| part.map_err(std::io::Error::other)),
+            ),
+            rest: Bytes::new(),
+            idle: Box::pin(tokio::time::sleep(UPLOAD_IDLE)),
+        }
+    }
+}
+
+impl AsyncRead for Arriving {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        into: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        while this.rest.is_empty() {
+            match this.stream.as_mut().poll_next(context) {
+                Poll::Ready(Some(part)) => {
+                    this.rest = part?;
+                    let until = tokio::time::Instant::now() + UPLOAD_IDLE;
+                    this.idle.as_mut().reset(until);
+                }
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => {
+                    return this.idle.as_mut().poll(context).map(|()| {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "The code bundle stopped arriving",
+                        ))
+                    });
+                }
+            }
+        }
+        let count = this.rest.len().min(into.remaining());
+        into.put_slice(&this.rest.split_to(count));
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadQuery {
+    workspace: WorkspaceId,
+    commit: String,
+}
+
+/// Take the code a run starts from. The body is read here piece by piece into
+/// a file, so the limit every other call has does not apply, and this one's
+/// own does.
+async fn upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+    query: std::result::Result<Query<UploadQuery>, QueryRejection>,
+    arriving: Body,
+) -> Result<Json<Value>> {
+    static UPLOADING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(UPLOADS);
+    let peer = asking(&state, &headers)?;
+    let id = run_id(id)?;
+    let Query(query) = query.map_err(|error| Refusal::invalid(error.body_text()))?;
+    let commit = ticket_bundle::checked_oid(&query.commit)?.to_owned();
+    // Said to be too large: not a byte of it is worth taking.
+    if let Some(size) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok()?.parse::<u64>().ok())
+        .filter(|size| *size > MAX_BUNDLE_BYTES)
+    {
+        return Err(BundleError::TooLarge {
+            size,
+            limit: MAX_BUNDLE_BYTES,
+            whole: true,
+        }
+        .into());
+    }
+    let repo = crate::root(&state, query.workspace).await?;
+    let _uploading = UPLOADING.try_acquire().map_err(|_| {
+        Refusal::conflict(
+            "busy",
+            "That machine is taking other uploads; try again shortly",
+        )
+        .with(json!({ "reason": "uploads" }))
+    })?;
+    let bundle = BundleFile::receive(Arriving::new(arriving), MAX_BUNDLE_BYTES).await?;
+    let bytes = bundle.size();
+    through(async move {
+        let _turn = turn(id).await;
+        let run = receive(&state, &peer, id, query.workspace, &commit).await?;
+        // Sent again after the answer was lost: it is here already.
+        if run.state == RemoteRunState::Received {
+            ticket_bundle::import_for_run(&repo, id, &commit, Some(&bundle)).await?;
+        }
+        Ok(Json(
+            json!({ "run_id": id, "commit": commit, "bytes": bytes }),
+        ))
+    })
+    .await
+}
+
+fn run_conflict() -> Refusal {
+    Refusal::conflict(
+        "run_conflict",
+        "This run id was already used for something else",
+    )
+}
+
+/// Record the run before anything of it is written, so that what is written
+/// can always be found and cleaned up again.
+async fn receive(
+    state: &AppState,
+    peer: &Peer,
+    id: Uuid,
+    workspace: WorkspaceId,
+    commit: &str,
+) -> Result<RemoteRun> {
+    let (owner, named) = (peer.id, commit.to_owned());
+    if !db(state, move |store| {
+        store.receive_remote_run(id, owner, workspace, &named)
+    })
+    .await?
+    {
+        return Err(run_conflict());
+    }
+    own_run(state, peer, id).await
+}
+
+// ---- Starting.
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StartInput {
+    workspace_id: WorkspaceId,
+    /// The commit to start from, which is here or was uploaded.
+    commit: String,
+    title: String,
+    /// The worker's whole task.
+    task: String,
+    provider: String,
+    endpoint_id: Uuid,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+pub(crate) fn branch_of(run: Uuid) -> String {
+    format!("tendly/run-{run}")
+}
+
+async fn start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+    input: std::result::Result<Json<StartInput>, JsonRejection>,
+) -> Result<Json<Value>> {
+    let peer = asking(&state, &headers)?;
+    let (id, mut input) = (run_id(id)?, body(input)?);
+    ticket_bundle::checked_oid(&input.commit)?;
+    input.title = input.title.trim().to_owned();
+    if input.title.is_empty()
+        || input.title.chars().count() > MAX_TITLE_CHARS
+        || input.title.chars().any(char::is_control)
+    {
+        return Err(Refusal::invalid(format!(
+            "title must be one line of 1–{MAX_TITLE_CHARS} characters"
+        )));
+    }
+    if input.task.trim().is_empty()
+        || input.task.len() > MAX_TASK_BYTES
+        || input.task.contains('\0')
+    {
+        return Err(Refusal::invalid(format!(
+            "task must be 1–{MAX_TASK_BYTES} bytes of text without NUL"
+        )));
+    }
+    let provider = provider_of(&input.provider)?;
+    input.model = short_text(input.model, "model")?;
+    input.effort = short_text(input.effort, "effort")?;
+    through(async move {
+        let _turn = turn(id).await;
+        let created = begin(&state, &peer, id, provider, input).await?;
+        let run = own_run(&state, &peer, id).await?;
+        let mut view = view(&state, &run).await?;
+        view["created"] = json!(created);
+        Ok(Json(view))
+    })
+    .await
+}
+
+/// Start a run, unless this very request already did. False when it had.
+/// What refuses it leaves at most the uploaded code behind, so the same request
+/// may simply be made again later.
+async fn begin(
+    state: &AppState,
+    peer: &Peer,
+    id: Uuid,
+    provider: ProviderKind,
+    input: StartInput,
+) -> Result<bool> {
+    let hash = peers::digest(&serde_json::to_string(&input).map_err(ApiError::internal)?);
+    if let Some(known) = db(state, move |store| store.remote_run(id)).await? {
+        if known.peer_id != peer.id {
+            return Err(run_conflict());
+        }
+        if let Some(before) = &known.request_hash {
+            return if *before == hash {
+                Ok(false)
+            } else {
+                Err(run_conflict())
+            };
+        }
+        if known.state == RemoteRunState::Cancelled {
+            return Err(cancelled());
+        }
+    }
+    let repo = crate::root(state, input.workspace_id).await?;
+    let here = ticket_bundle::common_commits(&repo, std::slice::from_ref(&input.commit)).await?;
+    if here.is_empty() {
+        return Err(BundleError::MissingCommits(vec![input.commit]).into());
+    }
+    let (endpoint, _) = endpoints(
+        state,
+        provider,
+        Some(input.endpoint_id),
+        input.model.as_deref(),
+    )
+    .await?;
+    if endpoint["usable"] != true {
+        let message = endpoint["message"].as_str().unwrap_or_default();
+        return Err(Refusal::conflict(
+            "endpoint_unavailable",
+            format!("That machine's endpoint cannot be used: {message}"),
+        )
+        .with(json!({ "reason": endpoint["reason"] })));
+    }
+    places(state, peer.id, Some(input.endpoint_id))
+        .await?
+        .admit()?;
+    receive(state, peer, id, input.workspace_id, &input.commit).await?;
+    ticket_bundle::import_for_run(&repo, id, &input.commit, None).await?;
+    let branch = branch_of(id);
+    if valid_rev(&repo, &format!("refs/heads/{branch}"))
+        .await
+        .is_ok()
+    {
+        return Err(run_conflict());
+    }
+    let wanted = RemoteRun {
+        id,
+        peer_id: peer.id,
+        workspace_id: input.workspace_id,
+        base_commit: input.commit.clone(),
+        request_hash: Some(hash),
+        title: input.title.clone(),
+        endpoint_id: Some(input.endpoint_id),
+        session_id: None,
+        branch: Some(branch),
+        worktree: None,
+        state: RemoteRunState::Starting,
+        error: None,
+        phase: None,
+        notes: json!({}),
+        notes_revision: 0,
+        report_cursor: 0,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        acknowledged_at: None,
+        cleaned_at: None,
+    };
+    let run = {
+        // Counted once more with nobody else counting: from here it has its
+        // place.
+        let _admission = ADMISSION.lock().await;
+        let _slots = state.slots.admission().await;
+        places(state, peer.id, Some(input.endpoint_id))
+            .await?
+            .admit()?;
+        match db(state, move |store| store.begin_remote_run(&wanted)).await? {
+            RemoteStart::Begun(run) => run,
+            RemoteStart::Known(_) => return Ok(false),
+            RemoteStart::Conflict => return Err(run_conflict()),
+        }
+    };
+    let starting = Starting::new(id);
+    let (state, peer) = (state.clone(), peer.clone());
+    tokio::spawn(async move {
+        let _starting = starting;
+        if let Err(error) = launch(&state, &peer, &run, provider, input).await {
+            failed(&state, id, &error.message).await;
+        }
+    });
+    Ok(true)
+}
+
+/// What the worker is told ahead of the task: how a run differs from a ticket
+/// of this machine.
+pub(crate) fn worker_policy(run: &RemoteRun) -> String {
+    format!(
+        "This ticket belongs to another machine, which follows your reports, fetches your commits and reviews them there. \
+         You are on branch {} in a worktree of your own, started from commit {}. \
+         Commit everything on that branch before you report ready: only commits are fetched, and ready is refused while something is uncommitted. \
+         Do not push: every push from this worktree is refused. \
+         Answers to your questions arrive as messages. `check` and `operation` of tendly_report are not available here.",
+        run.branch.as_deref().unwrap_or_default(),
+        run.base_commit,
+    )
+}
+
+fn machine_name(peer: &Peer) -> String {
+    let name: String = peer
+        .name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(60)
+        .collect();
+    name.trim().to_owned()
+}
+
+/// Make the session and its worktree, and give it the task. The task's
+/// message has the run's own id, so it can never be sent twice.
+async fn launch(
+    state: &AppState,
+    peer: &Peer,
+    run: &RemoteRun,
+    provider: ProviderKind,
+    input: StartInput,
+) -> std::result::Result<(), ApiError> {
+    let id = run.id;
+    let title = crate::bounded_name(&format!("⇠ {} · {}", machine_name(peer), run.title))?;
+    let mut wanted = json!({
+        "interaction_mode": "structured",
+        "provider": provider,
+        "title": title,
+        "endpoint_profile_id": input.endpoint_id,
+        "model": input.model,
+        "ephemeral": false,
+    });
+    if let Some(effort) = &input.effort {
+        wanted["effort"] = json!(effort);
+    }
+    let wanted: crate::CreateSession =
+        serde_json::from_value(wanted).map_err(|error| ApiError::bad(error.to_string()))?;
+    let (_, Json(created)) =
+        crate::create_session(State(state.clone()), Path(run.workspace_id), Json(wanted)).await?;
+    let session = created.id;
+    state.peers.adopt(session, peer.id);
+    let named = title.clone();
+    db(state, move |store| {
+        store.set_remote_run_session(id, session)?;
+        store.set_session_role(session, Some(AgentRole::Worker))?;
+        // Set, not derived: the first message would otherwise replace it, and
+        // with it the one sign of where the session came from.
+        store.update_session_title(session, &named)?;
+        Ok(())
+    })
+    .await?;
+    let checkout = crate::checkouts::TicketCheckout {
+        ticket: None,
+        base: Some((run.base_commit.clone(), run.base_commit.clone())),
+        push_to: Vec::new(),
+    };
+    let moved =
+        crate::checkouts::isolate_child(state, session, run.branch.clone(), None, Some(checkout))
+            .await?;
+    let Some(worktree) = moved.checkout_path else {
+        return Err(ApiError::conflict("The run got no worktree of its own"));
+    };
+    let place = worktree.clone();
+    db(state, move |store| {
+        store.set_remote_run_worktree(id, &place)
+    })
+    .await?;
+    crate::worktree_setup::ready(state, Some(&worktree)).await;
+
+    let _turn = turn(id).await;
+    // It may have been cancelled while that went on.
+    let now = db(state, move |store| store.remote_run(id)).await?;
+    if now.is_none_or(|now| now.state != RemoteRunState::Starting) {
+        return Ok(());
+    }
+    let first = format!("{}\n\n---\n\n{}", worker_policy(run), input.task);
+    crate::conversations::say_once(state, session, id, first).await?;
+    db(state, move |store| {
+        store.move_remote_run(id, RemoteRunState::Starting, RemoteRunState::Running, None)
+    })
+    .await?;
+    state.activity.notify_with(
+        state.peers.who(peer.id),
+        "Started session “{title}”",
+        json!({ "title": title }),
+        None,
+        Some(json!({ "session_id": session })),
+    );
+    Ok(())
+}
+
+/// Keep why a run did not start, for the other machine and in its session.
+async fn failed(state: &AppState, id: Uuid, why: &str) {
+    tracing::warn!(run = %id, "a run of another machine did not start: {why}");
+    let _turn = turn(id).await;
+    let message = why.to_owned();
+    let moved = db(state, move |store| {
+        store.move_remote_run(
+            id,
+            RemoteRunState::Starting,
+            RemoteRunState::StartFailed,
+            Some(&message),
+        )
+    })
+    .await;
+    if !matches!(moved, Ok(true)) {
+        return;
+    }
+    let run = db(state, move |store| store.remote_run(id)).await;
+    if let Ok(Some(session)) = run.map(|run| run.and_then(|run| run.session_id)) {
+        let _ = crate::conversations::persist(
+            state,
+            session,
+            json!({ "type": "error", "message": why }),
+        )
+        .await;
+        let _ = stop(state, session).await;
+    }
+}
+
+/// End a session's client, which also withdraws what it asks approval for.
+async fn stop(state: &AppState, session: SessionId) -> std::result::Result<(), ApiError> {
+    let _guard = state.operations.lock().await;
+    if state.chats.get(session).is_none() {
+        return Ok(());
+    }
+    state.chats.stop(session).await?;
+    db(state, move |store| {
+        store.set_session_status(session, SessionStatus::Stopped)
+    })
+    .await?;
+    crate::activity::session_changed(state, session).await;
+    Ok(())
+}
+
+/// After a restart: a start this process never finished either got as far as
+/// giving the worker its task, and was then interrupted, or failed.
+pub(crate) async fn reconcile_after_restart(state: &AppState) -> std::result::Result<(), ApiError> {
+    db(state, |store| {
+        for run in store.uncleaned_remote_runs()? {
+            if run.state == RemoteRunState::Starting
+                && let Some(session) = run.session_id
+                && store.chat_submitted(session, &run.id.to_string())?
+            {
+                store.move_remote_run(
+                    run.id,
+                    RemoteRunState::Starting,
+                    RemoteRunState::Running,
+                    None,
+                )?;
+            }
+        }
+        store.fail_unfinished_remote_starts("That machine restarted before the run had started")
+    })
+    .await?;
+    Ok(())
+}
+
+// ---- How a run stands.
+
+/// How a run stands, from what was recorded and what its session does.
+#[derive(Debug)]
+struct Standing {
+    status: &'static str,
+    /// Why it was interrupted.
+    reason: Option<&'static str>,
+    /// How its last turn ended.
+    last_turn: Option<String>,
+}
+
+impl Standing {
+    fn is(status: &'static str) -> Self {
+        Self {
+            status,
+            reason: None,
+            last_turn: None,
+        }
+    }
+
+    /// It is not done: it holds a place, and cannot be cleaned up.
+    fn active(&self) -> bool {
+        matches!(
+            self.status,
+            "starting" | "running" | "waiting_for_approval" | "waiting_for_answer"
+        )
+    }
+}
+
+/// What a conversation ended on.
+enum Last {
+    /// A turn that ended, and how.
+    Ended(String),
+    /// A message without a turn, or a turn without an end.
+    Open,
+}
+
+fn last_of(
+    store: &tendly_persistence::Store,
+    session: SessionId,
+) -> std::result::Result<Last, tendly_persistence::DbError> {
+    let mut before = None;
+    loop {
+        let page = store.conversation_page(session, before, 200)?;
+        for event in page.events.iter().rev() {
+            match event["type"].as_str() {
+                Some("turn") => {
+                    return Ok(match event["status"].as_str() {
+                        Some(status @ ("completed" | "failed" | "interrupted")) => {
+                            Last::Ended(status.to_owned())
+                        }
+                        _ => Last::Open,
+                    });
+                }
+                Some("message") if event["role"] == "user" => return Ok(Last::Open),
+                _ => {}
+            }
+        }
+        match page.older {
+            Some(older) => before = Some(older),
+            None => return Ok(Last::Open),
+        }
+    }
+}
+
+async fn standing(state: &AppState, run: &RemoteRun) -> std::result::Result<Standing, ApiError> {
+    match run.state {
+        RemoteRunState::Running => {}
+        other => return Ok(Standing::is(other.as_str())),
+    }
+    let interrupted = |reason, last_turn| Standing {
+        status: "interrupted",
+        reason: Some(reason),
+        last_turn,
+    };
+    let Some(id) = run.session_id else {
+        return Ok(interrupted("session_deleted", None));
+    };
+    let Some(session) = db(state, move |store| store.get_session(id)).await? else {
+        return Ok(interrupted("session_deleted", None));
+    };
+    let activity = agent_sessions::activity(state, id);
+    match activity {
+        "waiting_for_approval" => return Ok(Standing::is("waiting_for_approval")),
+        "working" | "starting" => return Ok(Standing::is("running")),
+        _ => {}
+    }
+    let run_id = run.id;
+    let (last, turn, report, messages) = db(state, move |store| {
+        Ok((
+            last_of(store, id)?,
+            store.last_worker_turn(id)?,
+            store.latest_worker_report(id)?,
+            store.remote_messages(run_id)?,
+        ))
+    })
+    .await?;
+    let ended = match last {
+        Last::Ended(status) if status != "interrupted" => status,
+        Last::Ended(_) if activity == "idle" => {
+            return Ok(interrupted("turn_interrupted", Some("interrupted".into())));
+        }
+        last => {
+            let turn = matches!(last, Last::Ended(_)).then(|| "interrupted".to_owned());
+            return Ok(interrupted(stopped_by(&session), turn));
+        }
+    };
+    let queued = messages
+        .iter()
+        .any(|message| message.delivery == RemoteDelivery::Queued);
+    if queued || (activity == "idle" && settling(state, id, turn.as_ref())) {
+        return Ok(Standing::is("running"));
+    }
+    // A question is open until something was said after it, from there or by
+    // the person here.
+    let asks = report.is_some_and(|report| {
+        report.state == ReportState::Waiting
+            && !messages.iter().any(|message| {
+                message.delivery == RemoteDelivery::Delivered
+                    && message.created_at > report.created_at
+            })
+            && !turn
+                .as_ref()
+                .is_some_and(|turn| turn.started_at > report.created_at)
+    });
+    Ok(Standing {
+        status: if asks {
+            "waiting_for_answer"
+        } else {
+            "finished"
+        },
+        reason: None,
+        last_turn: Some(ended),
+    })
+}
+
+/// Why a session with an unfinished turn has no client.
+fn stopped_by(session: &Session) -> &'static str {
+    match (&session.error, &session.status) {
+        (Some(error), _) if error.starts_with("Server restarted") => "restarted",
+        _ => "client_exited",
+    }
+}
+
+/// Whether a turn that just ended is still being gone through, or its worker
+/// about to be asked for the report it did not make.
+fn settling(
+    state: &AppState,
+    session: SessionId,
+    turn: Option<&tendly_domain::WorkerTurn>,
+) -> bool {
+    let recent = |at: DateTime<Utc>| (Utc::now() - at).num_seconds() < SETTLING;
+    let noted = turn.map(|turn| turn.ended_at);
+    let ended = state
+        .chats
+        .get(session)
+        .and_then(|runtime| runtime.last_turn_ended());
+    ended.is_some_and(|ended| recent(ended) && noted.is_none_or(|noted| noted < ended))
+        || turn.is_some_and(|turn| turn.reminded && recent(turn.ended_at))
+}
+
+/// Whether something in a worktree is not committed, and what.
+async fn uncommitted(worktree: &FsPath) -> std::result::Result<Vec<String>, ApiError> {
+    let args = [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+    ];
+    let (out, _, ok) = run_git(worktree, args.map(str::to_owned).into(), GIT_TIMEOUT).await?;
+    if !ok {
+        return Err(ApiError::conflict(
+            "Git could not say what is uncommitted in the worktree",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out)
+        .split('\0')
+        .filter_map(|entry| entry.get(3..))
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn named(files: &[String]) -> String {
+    let mut text = files
+        .iter()
+        .take(FILES_NAMED)
+        .map(|file| format!("{file:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if files.len() > FILES_NAMED {
+        text.push_str(&format!(" and {} more", files.len() - FILES_NAMED));
+    }
+    text
+}
+
+/// Refuse a run's `ready` while the other machine could not fetch all of it.
+pub(crate) async fn may_be_ready(run: &RemoteRun) -> std::result::Result<(), ApiError> {
+    let Some(worktree) = run.worktree.as_deref().map(FsPath::new) else {
+        return Err(ApiError::conflict("This run has no worktree"));
+    };
+    let files = uncommitted(worktree).await?;
+    if !files.is_empty() {
+        return Err(ApiError::conflict(format!(
+            "Not recorded: the machine this ticket belongs to only gets what is committed. Commit your work, or remove what does not belong to it, then report ready again. Uncommitted: {}",
+            named(&files)
+        )));
+    }
+    let on_base = ["merge-base", "--is-ancestor", &run.base_commit, "HEAD"];
+    if git_text(worktree, &on_base).await?.is_none() {
+        return Err(ApiError::conflict(format!(
+            "Not recorded: HEAD no longer builds on {}, the commit this ticket starts from. Put your commits on top of it, then report ready again.",
+            run.base_commit
+        )));
+    }
+    Ok(())
+}
+
+fn clipped(text: &str) -> String {
+    let mut short: String = text.chars().take(REPLY_CHARS).collect();
+    if short.len() < text.len() {
+        short.push('…');
+    }
+    short
+}
+
+/// Everything the other machine is told about a run.
+async fn view(state: &AppState, run: &RemoteRun) -> Result<Value> {
+    let standing = standing(state, run).await?;
+    let id = run.id;
+    let session = run.session_id;
+    let (record, reports, messages, turn) = db(state, move |store| {
+        let Some(session) = session else {
+            return Ok((None, Vec::new(), store.remote_messages(id)?, None));
+        };
+        Ok((
+            store.get_session(session)?,
+            store.reports(session, 1)?,
+            store.remote_messages(id)?,
+            store.last_worker_turn(session)?,
+        ))
+    })
+    .await?;
+    let runtime = session.and_then(|session| state.chats.get(session));
+    let last_report = reports.last();
+    let active_at = [
+        Some(run.updated_at),
+        record.as_ref().map(|session| session.updated_at),
+        last_report.map(|report| report.created_at),
+        runtime.as_ref().and_then(|runtime| runtime.heard_at()),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    let delivered = |wanted| {
+        messages
+            .iter()
+            .filter(|message| message.delivery == wanted)
+            .count()
+    };
+    let mut notes = run.notes.clone();
+    notes["revision"] = json!(run.notes_revision);
+    let mut view = json!({
+        "run_id": run.id,
+        "status": standing.status,
+        "reason": standing.reason,
+        "error": run.error,
+        "title": run.title,
+        "workspace_id": run.workspace_id,
+        "session_id": run.session_id,
+        "branch": run.branch,
+        "base": run.base_commit,
+        "created_at": run.created_at,
+        "last_activity_at": active_at,
+        "last_turn": standing.last_turn,
+        "last_report_id": last_report.map_or(0, |report| report.id),
+        "last_report_state": last_report.map(|report| report.state),
+        "report_cursor": run.report_cursor,
+        "phase": run.phase,
+        "notes": notes,
+        "queued_messages": delivered(RemoteDelivery::Queued),
+        "acknowledged": run.acknowledged_at.is_some(),
+        "cleaned": run.cleaned_at.is_some(),
+    });
+    if standing.status == "waiting_for_approval"
+        && let Some(session) = session
+    {
+        // What it is about stays here: it is decided on this machine.
+        let permissions = crate::conversations::pending_permissions(state, session).len();
+        view["approval"] = json!({
+            "kind": if permissions > 0 { "permission" } else { "question" },
+            "count": permissions.max(1),
+        });
+    }
+    if let (Some(session), Some(ended)) = (session, &standing.last_turn) {
+        let (errors, reply) = crate::stall::last_turn(state, session).await?;
+        let failure = crate::stall::diagnose(ended, &errors, reply.as_deref());
+        view["failure"] = json!(failure.map(|failure| json!({
+            "kind": failure.kind, "message": failure.said,
+            "resets_in_seconds": failure.resets_in.map(|wait| wait.num_seconds()),
+        })));
+        // A worker that ended without a word on how it stands: this is all
+        // there is to go by.
+        let reported = turn.is_some_and(|turn| turn.reported);
+        view["reported"] = json!(reported);
+        if !reported {
+            view["last_reply"] = json!(reply.as_deref().map(clipped));
+        }
+    }
+    if !matches!(standing.status, "received" | "starting" | "running")
+        && let Some(worktree) = existing_worktree(run)
+    {
+        view["head"] = json!(valid_rev(&worktree, "HEAD").await.ok());
+        view["uncommitted"] = json!(uncommitted(&worktree).await.ok().map(|files| files.len()));
+    }
+    Ok(view)
+}
+
+fn existing_worktree(run: &RemoteRun) -> Option<PathBuf> {
+    run.worktree
+        .as_ref()
+        .filter(|_| run.cleaned_at.is_none())
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+}
+
+async fn status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+) -> Result<Json<Value>> {
+    let peer = asking(&state, &headers)?;
+    let run = own_run(&state, &peer, run_id(id)?).await?;
+    Ok(Json(view(&state, &run).await?))
+}
+
+// ---- Reports.
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportsQuery {
+    /// The last report the other machine has; it gets those after it.
+    #[serde(default)]
+    after: i64,
+    limit: Option<usize>,
+}
+
+async fn reports(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+    query: std::result::Result<Query<ReportsQuery>, QueryRejection>,
+) -> Result<Json<Value>> {
+    let peer = asking(&state, &headers)?;
+    let run = own_run(&state, &peer, run_id(id)?).await?;
+    let Query(query) = query.map_err(|error| Refusal::invalid(error.body_text()))?;
+    let after = query.after.max(0);
+    let limit = query
+        .limit
+        .unwrap_or(REPORTS_PAGE)
+        .clamp(1, MAX_REPORTS_PAGE);
+    let Some(session) = run.session_id else {
+        return Ok(Json(
+            json!({ "reports": [], "cursor": after, "more": false }),
+        ));
+    };
+    // One more than asked for says whether there are more.
+    let (mut found, asks) = db(&state, move |store| {
+        let last = store.reports(session, 1)?.last().map_or(0, |last| last.id);
+        store.read_remote_reports_to(run.id, after.min(last))?;
+        let found = store.remote_reports(session, after, limit + 1)?;
+        let mut asks = HashMap::new();
+        for report in &found {
+            if report.report.question.is_some()
+                && let Some(ask) = store.report_ask(report.report.id)?
+            {
+                asks.insert(report.report.id, ask);
+            }
+        }
+        Ok((found, asks))
+    })
+    .await?;
+    let more = found.len() > limit;
+    found.truncate(limit);
+    let cursor = found.last().map_or(after, |last| last.report.id);
+    let list: Vec<Value> = found
+        .into_iter()
+        .map(|found| {
+            let ask = asks.get(&found.report.id);
+            json!({
+                "id": found.report.id,
+                "state": found.report.state,
+                "summary": found.report.summary,
+                "detail": found.report.detail,
+                "question": found.report.question,
+                "options": ask.map(|ask| &ask.options),
+                "command": ask.and_then(|ask| ask.command.as_ref()),
+                "phase": found.phase,
+                "endpoint_failure": found.endpoint_failure,
+                "created_at": found.report.created_at,
+            })
+        })
+        .collect();
+    Ok(Json(
+        json!({ "reports": list, "cursor": cursor, "more": more }),
+    ))
+}
+
+// ---- The code that came of it.
+
+/// The new commits as a bundle, or that there are none.
+async fn download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+) -> Result<Response> {
+    let peer = asking(&state, &headers)?;
+    let run = own_run(&state, &peer, run_id(id)?).await?;
+    if run.cleaned_at.is_some() {
+        return Err(Refusal::conflict(
+            "cleaned",
+            "This run was confirmed and cleaned up; its code is no longer on that machine",
+        ));
+    }
+    let Some(worktree) = existing_worktree(&run) else {
+        return Err(Refusal::conflict(
+            "no_worktree",
+            "This run has no worktree on that machine",
+        ));
+    };
+    let base = run.base_commit;
+    match ticket_bundle::pack_result(&worktree, &base, MAX_BUNDLE_BYTES).await? {
+        Returned::NoChanges => Ok(Json(json!({
+            "changes": false,
+            "base": base,
+            "head": valid_rev(&worktree, "HEAD").await?,
+            "message": "No code changes: the run has no new commit",
+        }))
+        .into_response()),
+        Returned::Bundle { head, bundle } => {
+            let file = tokio::fs::File::open(bundle.path())
+                .await
+                .map_err(ApiError::internal)?;
+            let size = bundle.size();
+            // The file is deleted with `bundle`, so that goes along until it
+            // was sent.
+            let parts =
+                futures_util::stream::try_unfold((file, bundle), |(mut file, bundle)| async move {
+                    let mut part = vec![0; 64 * 1024];
+                    let read = file.read(&mut part).await?;
+                    part.truncate(read);
+                    Ok::<_, std::io::Error>((read > 0).then(|| (Bytes::from(part), (file, bundle))))
+                });
+            Ok((
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+                    (header::CONTENT_LENGTH, size.to_string()),
+                    (header::HeaderName::from_static("x-tendly-head"), head),
+                    (header::HeaderName::from_static("x-tendly-base"), base),
+                ],
+                Body::from_stream(parts),
+            )
+                .into_response())
+        }
+    }
+}
+
+// ---- Messages.
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageBody {
+    message_id: Uuid,
+    text: String,
+    /// Go on with a run that was interrupted. The person decides that.
+    #[serde(default)]
+    resume: bool,
+}
+
+fn cancelled() -> Refusal {
+    Refusal::conflict("cancelled", "This run was cancelled")
+}
+
+async fn message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+    input: std::result::Result<Json<MessageBody>, JsonRejection>,
+) -> Result<Json<Value>> {
+    let peer = asking(&state, &headers)?;
+    let (id, input) = (run_id(id)?, body(input)?);
+    if input.text.trim().is_empty()
+        || input.text.len() > MAX_MESSAGE_BYTES
+        || input.text.contains('\0')
+    {
+        return Err(Refusal::invalid(format!(
+            "text must be 1–{MAX_MESSAGE_BYTES} bytes without NUL"
+        )));
+    }
+    // The task itself went out under the run's id.
+    if input.message_id == id || input.message_id.is_nil() {
+        return Err(Refusal::invalid("message_id must be a UUID of its own"));
+    }
+    through(async move {
+        let _turn = turn(id).await;
+        let run = own_run(&state, &peer, id).await?;
+        let sent = send(&state, &peer, &run, input).await?;
+        let standing = standing(&state, &run).await?;
+        Ok(Json(json!({
+            "run_id": id,
+            "message_id": sent.message_id,
+            "delivery": sent.delivery,
+            "status": standing.status,
+        })))
+    })
+    .await
+}
+
+/// Take a message and deliver it if the worker can take it now. The caller
+/// has the run's turn.
+async fn send(
+    state: &AppState,
+    peer: &Peer,
+    run: &RemoteRun,
+    input: MessageBody,
+) -> Result<RemoteMessage> {
+    let (id, message) = (run.id, input.message_id);
+    let known = db(state, move |store| store.remote_message(id, message)).await?;
+    if let Some(known) = &known {
+        if known.text != input.text {
+            return Err(Refusal::conflict(
+                "message_conflict",
+                "This message id was already used for different text",
+            ));
+        }
+        if known.delivery == RemoteDelivery::Delivered {
+            return Ok(known.clone());
+        }
+    }
+    match run.state {
+        RemoteRunState::Starting | RemoteRunState::Running => {}
+        RemoteRunState::Cancelled => return Err(cancelled()),
+        RemoteRunState::Received | RemoteRunState::StartFailed => {
+            return Err(Refusal::conflict("not_started", "This run did not start"));
+        }
+    }
+    if run.acknowledged_at.is_some() {
+        return Err(Refusal::conflict(
+            "acknowledged",
+            "The result of this run was confirmed; it takes no more messages",
+        ));
+    }
+    let now = standing(state, run).await?;
+    if now.status == "interrupted" {
+        if now.reason == Some("session_deleted") {
+            return Err(Refusal::conflict(
+                "session_deleted",
+                "The session of this run was deleted on that machine",
+            ));
+        }
+        if !input.resume {
+            return Err(Refusal::conflict(
+                "interrupted",
+                "This run was interrupted. Send the message with resume: true to go on with it.",
+            )
+            .with(json!({ "reason": now.reason })));
+        }
+    }
+    let admission = ADMISSION.lock().await;
+    if !now.active() {
+        // It takes a place again.
+        places(state, peer.id, run.endpoint_id).await?.admit()?;
+    }
+    db(state, move |store| {
+        store.queue_remote_message(id, message, &input.text, input.resume)
+    })
+    .await?;
+    drop(admission);
+    deliver_next(state, run).await?;
+    let sent = db(state, move |store| store.remote_message(id, message))
+        .await?
+        .ok_or_else(no_run)?;
+    if sent.delivery == RemoteDelivery::Failed {
+        return Err(Refusal::conflict(
+            "delivery_failed",
+            format!(
+                "The worker could not take the message; send it again to retry. {}",
+                sent.error.unwrap_or_default()
+            ),
+        ));
+    }
+    Ok(sent)
+}
+
+/// Give the worker the oldest message it has not had, if it can take one now.
+/// The caller has the run's turn.
+async fn deliver_next(state: &AppState, run: &RemoteRun) -> std::result::Result<(), ApiError> {
+    let (id, Some(session)) = (run.id, run.session_id) else {
+        return Ok(());
+    };
+    let takes = || matches!(agent_sessions::activity(state, session), "idle" | "stopped");
+    if run.state != RemoteRunState::Running || !takes() {
+        return Ok(());
+    }
+    let queued: Vec<_> = db(state, move |store| store.remote_messages(id))
+        .await?
+        .into_iter()
+        .filter(|message| message.delivery == RemoteDelivery::Queued)
+        .collect();
+    let Some(next) = queued.first() else {
+        return Ok(());
+    };
+    // Cut off since they were sent: they wait until one says to go on.
+    if standing(state, run).await?.status == "interrupted"
+        && !queued.iter().any(|message| message.resume)
+    {
+        return Ok(());
+    }
+    let (message, text) = (next.message_id, next.text.clone());
+    let said = crate::conversations::say_once(state, session, message, text.clone()).await;
+    let (delivery, error) = match said {
+        Ok(()) => (RemoteDelivery::Delivered, None),
+        // Something else was first; it is delivered after that.
+        Err(_) if !takes() => return Ok(()),
+        Err(error) => (RemoteDelivery::Failed, Some(error.message)),
+    };
+    db(state, move |store| {
+        store.set_remote_delivery(id, message, delivery, error.as_deref())
+    })
+    .await?;
+    if delivery == RemoteDelivery::Delivered {
+        let from = Ref::uuid(RefKind::Session, session);
+        crate::report_asks::answered(state, session, &from, &text).await;
+    }
+    Ok(())
+}
+
+/// Deliver what waited for a turn to end. Called by the scheduler.
+pub(crate) async fn deliver_queued(state: &AppState) {
+    let waiting = match db(state, |store| store.runs_with_queued_messages()).await {
+        Ok(waiting) => waiting,
+        Err(error) => {
+            tracing::warn!("could not read queued messages of runs: {}", error.message);
+            return;
+        }
+    };
+    for id in waiting {
+        let _turn = turn(id).await;
+        let delivered = async {
+            match db(state, move |store| store.remote_run(id)).await? {
+                Some(run) => deliver_next(state, &run).await,
+                None => Ok(()),
+            }
+        };
+        if let Err(error) = delivered.await {
+            tracing::warn!(run = %id, "could not deliver a run's message: {}", error.message);
+        }
+    }
+}
+
+// ---- The end of a run.
+
+async fn cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+) -> Result<Json<Value>> {
+    let peer = asking(&state, &headers)?;
+    let id = run_id(id)?;
+    through(async move {
+        let _turn = turn(id).await;
+        let run = own_run(&state, &peer, id).await?;
+        // Recorded first: whatever happens next, nothing goes on with it.
+        db(&state, move |store| store.cancel_remote_run(id)).await?;
+        if let Some(session) = run.session_id {
+            stop(&state, session).await?;
+        }
+        crate::scheduler::wake();
+        let run = own_run(&state, &peer, id).await?;
+        Ok(Json(view(&state, &run).await?))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcknowledgeInput {
+    /// The last report the other machine has; 0 when there was none.
+    #[serde(default)]
+    report_cursor: i64,
+    /// The commit it has as the result.
+    head: Option<String>,
+}
+
+/// Whether a run's worktree is to be left alone: the other machine has not
+/// confirmed the result, and still can.
+pub(crate) async fn keeps(state: &AppState, path: &str) -> std::result::Result<bool, ApiError> {
+    let runs = db(state, |store| store.uncleaned_remote_runs()).await?;
+    Ok(runs
+        .iter()
+        .any(|run| run.worktree.as_deref() == Some(path) && state.peers.get(run.peer_id).is_some()))
+}
+
+/// Whether a session's run still waits to be confirmed by a machine that can.
+pub(crate) async fn keeps_session(
+    state: &AppState,
+    session: SessionId,
+) -> std::result::Result<bool, ApiError> {
+    let run = db(state, move |store| store.remote_run_of_session(session)).await?;
+    Ok(run.is_some_and(|run| run.cleaned_at.is_none() && state.peers.get(run.peer_id).is_some()))
+}
+
+/// The other machine has everything: delete what the run left here. What
+/// cannot be deleted safely stays, and the answer says why; the same call may
+/// be made again.
+async fn acknowledge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    id: std::result::Result<Path<Uuid>, PathRejection>,
+    input: std::result::Result<Json<AcknowledgeInput>, JsonRejection>,
+) -> Result<Json<Value>> {
+    let peer = asking(&state, &headers)?;
+    let (id, input) = (run_id(id)?, body(input)?);
+    if let Some(head) = &input.head {
+        ticket_bundle::checked_oid(head)?;
+    }
+    through(async move {
+        let _turn = turn(id).await;
+        let run = own_run(&state, &peer, id).await?;
+        if run.cleaned_at.is_some() {
+            return Ok(Json(cleaned(id, None)));
+        }
+        let now = standing(&state, &run).await?;
+        if Starting::has(id) || now.active() || now.status == "interrupted" {
+            return Err(Refusal::conflict(
+                "not_finished",
+                "This run is not finished; cancel it first",
+            )
+            .with(json!({ "status": now.status })));
+        }
+        if let Some(session) = run.session_id {
+            let last = db(&state, move |store| store.reports(session, 1)).await?;
+            if let Some(last) = last.last().filter(|last| last.id > input.report_cursor) {
+                return Err(Refusal::conflict(
+                    "not_final",
+                    "There are reports of this run your machine has not fetched",
+                )
+                .with(json!({ "last_report_id": last.id })));
+            }
+        }
+        let remains = Remains::of(&state, &run).await?;
+        let head = remains.head().await?;
+        if head.is_some() && head != input.head && head.as_deref() != Some(&run.base_commit) {
+            return Err(Refusal::conflict(
+                "not_final",
+                "The run ends at another commit than the one your machine says it has",
+            )
+            .with(json!({ "head": head })));
+        }
+        let cursor = input.report_cursor;
+        db(&state, move |store| {
+            store.acknowledge_remote_run(id, cursor)
+        })
+        .await?;
+        if let Some(session) = run.session_id {
+            stop(&state, session).await?;
+        }
+        if let Some(kept) = remains.clean(&state, &run, head.as_deref()).await? {
+            return Ok(Json(cleaned(id, Some(kept))));
+        }
+        db(&state, move |store| store.remote_run_cleaned(id)).await?;
+        Ok(Json(cleaned(id, None)))
+    })
+    .await
+}
+
+fn cleaned(id: Uuid, kept: Option<Kept>) -> Value {
+    json!({
+        "run_id": id,
+        "acknowledged": true,
+        "cleaned": kept.is_none(),
+        "kept": kept.map(|kept| json!({
+            "reason": kept.reason, "message": kept.message, "files": kept.files,
+        })),
+    })
+}
+
+/// Why what a run left is still there.
+struct Kept {
+    reason: &'static str,
+    message: String,
+    files: Vec<String>,
+}
+
+impl Kept {
+    fn new(reason: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            reason,
+            message: message.into(),
+            files: Vec::new(),
+        }
+    }
+}
+
+/// What a run left in the repository: only what was recorded for it, which is
+/// its worktree, its branch and its ref.
+struct Remains {
+    /// Absent when its workspace is gone.
+    repo: Option<PathBuf>,
+    worktree: Option<String>,
+    /// Its branch and where that is.
+    branch: Option<(String, String)>,
+}
+
+impl Remains {
+    async fn of(state: &AppState, run: &RemoteRun) -> Result<Self> {
+        let mut remains = Self {
+            repo: crate::root(state, run.workspace_id).await.ok(),
+            worktree: run.worktree.clone(),
+            branch: None,
+        };
+        let (Some(repo), Some(branch)) = (&remains.repo, &run.branch) else {
+            return Ok(remains);
+        };
+        // By its branch, as a restart may have come before the path was kept.
+        remains.worktree = workspace_io::git_branches(repo)
+            .await?
+            .worktrees
+            .into_iter()
+            .find(|tree| {
+                !tree.main
+                    && (Some(&tree.path) == run.worktree.as_ref()
+                        || tree.branch.as_ref() == Some(branch))
+            })
+            .map(|tree| tree.path);
+        remains.branch = valid_rev(repo, &format!("refs/heads/{branch}"))
+            .await
+            .ok()
+            .map(|tip| (branch.clone(), tip));
+        Ok(remains)
+    }
+
+    fn directory(&self) -> Option<&FsPath> {
+        self.worktree
+            .as_deref()
+            .map(FsPath::new)
+            .filter(|path| path.is_dir())
+    }
+
+    /// The commit the work ends at.
+    async fn head(&self) -> Result<Option<String>> {
+        match self.directory() {
+            Some(directory) => Ok(Some(valid_rev(directory, "HEAD").await?)),
+            None => Ok(self.branch.as_ref().map(|(_, tip)| tip.clone())),
+        }
+    }
+
+    /// Delete all of it, or say what keeps it. Nothing is forced.
+    async fn clean(
+        &self,
+        state: &AppState,
+        run: &RemoteRun,
+        head: Option<&str>,
+    ) -> Result<Option<Kept>> {
+        let Some(repo) = &self.repo else {
+            return Ok(Some(Kept::new(
+                "workspace_gone",
+                "The workspace this ran in was removed there or its directory cannot be read, so nothing was deleted",
+            )));
+        };
+        if let (Some((branch, tip)), Some(head)) = (&self.branch, head) {
+            let within = ["merge-base", "--is-ancestor", tip, head];
+            if tip != head && git_text(repo, &within).await?.is_none() {
+                return Ok(Some(Kept::new(
+                    "other_commits",
+                    format!("Branch {branch} has commits that are not in the result"),
+                )));
+            }
+        }
+        if let Some(path) = &self.worktree {
+            // So that nothing starts to work in it meanwhile.
+            let Ok(_claim) = crate::worktree_cleanup::Claim::take(path) else {
+                return Ok(Some(Kept::new(
+                    "busy",
+                    "The worktree is being cleaned up already; try again in a moment",
+                )));
+            };
+            if let Some(directory) = self.directory() {
+                let files = uncommitted(directory).await?;
+                if !files.is_empty() {
+                    return Ok(Some(Kept {
+                        reason: "uncommitted_changes",
+                        message: format!(
+                            "The worktree has uncommitted changes, so it was not deleted: {}",
+                            named(&files)
+                        ),
+                        files: files.into_iter().take(FILES_NAMED).collect(),
+                    }));
+                }
+                if let Err(error) = crate::worktree_cleanup::nothing_inside(state, repo, path).await
+                {
+                    return Ok(Some(Kept::new("in_use", error.message)));
+                }
+                if valid_rev(directory, "HEAD").await.ok().as_deref() != head {
+                    return Ok(Some(Kept::new(
+                        "changed",
+                        "The worktree moved to another commit meanwhile",
+                    )));
+                }
+            }
+            if let Err(error) = workspace_io::git_worktree_remove(repo, path, false).await {
+                return Ok(Some(Kept::new("failed", error.message)));
+            }
+        }
+        if let Some((branch, tip)) = &self.branch
+            && let Err(error) = workspace_io::git_branch_delete_at(repo, branch, tip).await
+        {
+            return Ok(Some(Kept::new("failed", error.message)));
+        }
+        let reference = ticket_bundle::run_ref(run.id);
+        if valid_rev(repo, &reference).await.is_ok()
+            && git_text(
+                repo,
+                &[
+                    "update-ref",
+                    "--no-deref",
+                    "-d",
+                    &reference,
+                    &run.base_commit,
+                ],
+            )
+            .await?
+            .is_none()
+        {
+            return Ok(Some(Kept::new(
+                "failed",
+                format!("{reference} could not be deleted"),
+            )));
+        }
+        Ok(None)
+    }
+}
