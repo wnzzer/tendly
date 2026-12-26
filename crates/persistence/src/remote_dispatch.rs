@@ -125,6 +125,8 @@ pub struct DispatchMessage {
     pub sent: i64,
     /// How often the worker did not take it.
     pub failures: i64,
+    /// It goes on with a run that was interrupted: the person decided that.
+    pub resume: bool,
     pub created_at: DateTime<Utc>,
     /// When it was last sent, or something became of it.
     pub updated_at: DateTime<Utc>,
@@ -132,7 +134,7 @@ pub struct DispatchMessage {
 
 const COLUMNS: &str = "run_id,ticket_id,machine_id,machine_name,session_id,workspace_id,branch,base_name,base_commit,state,workspace,other_workspaces,request,status,view,answered_at,problem,lost,head,fetch_error,cursor,notes_revision,told,acknowledged_at,kept,created_at,updated_at";
 const MESSAGE_COLUMNS: &str =
-    "run_id,message_id,text,delivery,error,sent,failures,created_at,updated_at";
+    "run_id,message_id,text,delivery,error,sent,failures,created_at,updated_at,resume";
 
 fn time(text: String) -> Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(&text)
@@ -199,6 +201,7 @@ fn message_row(row: &rusqlite::Row<'_>) -> Result<DispatchMessage> {
         failures: row.get(6)?,
         created_at: time(row.get(7)?)?,
         updated_at: time(row.get(8)?)?,
+        resume: row.get(9)?,
     })
 }
 
@@ -253,6 +256,17 @@ impl Store {
     /// The newest run a session stands in for.
     pub fn remote_dispatch_of_session(&self, session: SessionId) -> Result<Option<RemoteDispatch>> {
         self.one_dispatch("session_id", session)
+    }
+
+    /// Every run a ticket was sent out under, oldest first.
+    pub fn remote_dispatches_of_ticket(&self, ticket: TicketId) -> Result<Vec<RemoteDispatch>> {
+        let connection = self.connection.lock().expect("sqlite lock");
+        let mut statement = connection.prepare(&format!(
+            "SELECT {COLUMNS} FROM remote_dispatches WHERE ticket_id=?1 ORDER BY rowid"
+        ))?;
+        statement
+            .query_map([ticket.to_string()], dispatch_row)?
+            .collect()
     }
 
     /// Every run that is still to be followed or cleaned up, oldest first.
@@ -394,6 +408,24 @@ impl Store {
         message_of(&connection, run, message)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
     }
 
+    /// The same for a message that goes on with an interrupted run. One of those
+    /// at a time: while another was not taken there yet this changes nothing. Whether the
+    /// message was queued.
+    pub fn queue_dispatch_resume(&self, run: Uuid, message: Uuid, text: &str) -> Result<bool> {
+        Ok(self.connection.lock().expect("sqlite lock").execute(
+            "INSERT INTO remote_dispatch_messages (run_id,message_id,text,delivery,resume,created_at,updated_at)
+             SELECT ?1,?2,?3,'waiting',1,?4,?4 WHERE NOT EXISTS (
+                SELECT 1 FROM remote_dispatch_messages
+                WHERE run_id=?1 AND resume=1 AND delivery='waiting')",
+            params![run.to_string(), message.to_string(), text, Utc::now().to_rfc3339()],
+        )? > 0)
+    }
+
+    /// How a message to a run's worker stands, if it is one.
+    pub fn dispatch_message(&self, run: Uuid, message: Uuid) -> Result<Option<DispatchMessage>> {
+        message_of(&self.connection.lock().expect("sqlite lock"), run, message)
+    }
+
     /// The messages of a run, oldest first.
     pub fn dispatch_messages(&self, run: Uuid) -> Result<Vec<DispatchMessage>> {
         let connection = self.connection.lock().expect("sqlite lock");
@@ -419,8 +451,21 @@ impl Store {
         )? > 0)
     }
 
+    /// It certainly did not arrive this time, so it can still be taken back.
+    pub fn unsent_dispatch_message(&self, run: Uuid, message: Uuid) -> Result<()> {
+        self.connection.lock().expect("sqlite lock").execute(
+            "UPDATE remote_dispatch_messages SET sent=max(sent-1,0)
+             WHERE run_id=?1 AND message_id=?2 AND delivery='waiting'",
+            [run.to_string(), message.to_string()],
+        )?;
+        Ok(())
+    }
+
     /// Record what became of sending a message. Its text is dropped once it is
-    /// not to be sent again. `failed` counts a try its worker did not take.
+    /// not to be sent again; of one that may or may not have arrived it is kept,
+    /// for the person to decide by. `failed` counts a try its worker did not take.
+    /// Once the other machine took any of them, the run went on: what was decided
+    /// about its interruption is used up, and does not count for the next one.
     pub fn move_dispatch_message(
         &self,
         run: Uuid,
@@ -429,9 +474,12 @@ impl Store {
         error: Option<&str>,
         failed: bool,
     ) -> Result<()> {
-        self.connection.lock().expect("sqlite lock").execute(
+        let mut connection = self.connection.lock().expect("sqlite lock");
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "UPDATE remote_dispatch_messages SET delivery=?3,error=?4,failures=failures+?5,updated_at=?6,
-                text=CASE WHEN ?3 IN ('waiting','taken') THEN text ELSE '' END
+                text=CASE WHEN ?3 IN ('waiting','taken','uncertain') THEN text ELSE '' END,
+                resume=CASE WHEN ?3='waiting' THEN resume ELSE 0 END
              WHERE run_id=?1 AND message_id=?2 AND delivery IN ('waiting','taken')",
             params![
                 run.to_string(),
@@ -442,6 +490,15 @@ impl Store {
                 Utc::now().to_rfc3339()
             ],
         )?;
-        Ok(())
+        if matches!(
+            delivery,
+            DispatchDelivery::Taken | DispatchDelivery::Delivered | DispatchDelivery::Uncertain
+        ) {
+            tx.execute(
+                "UPDATE remote_dispatch_messages SET resume=0 WHERE run_id=?1 AND resume=1",
+                [run.to_string()],
+            )?;
+        }
+        tx.commit()
     }
 }

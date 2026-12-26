@@ -376,7 +376,20 @@ pub(crate) async fn head_to_deliver(state: &AppState, ticket: &Ticket) -> Option
     if !ticket.acceptance.iter().any(continues_after_delivery) {
         return None;
     }
+    if ticket.machine.is_some() {
+        return crate::remote_dispatch::reported_head(state, ticket).await;
+    }
     let worker = worker_of(state, ticket).await.ok()?;
+    // What is delivered is on the ticket's branch, whatever its worktree is on
+    // by now.
+    if ticket.isolated
+        && let Some(branch) = &worker.checkout_branch
+        && let Ok(repo) = crate::root(state, ticket.workspace_id).await
+        && let Ok(head) =
+            crate::workspace_io::valid_rev(&repo, &format!("refs/heads/{branch}")).await
+    {
+        return Some(head);
+    }
     checkout_head(state, ticket, &worker).await
 }
 

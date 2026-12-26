@@ -354,3 +354,119 @@ fn dispatches_come_with_an_upgrade_from_52_and_outlive_a_restart() {
         1
     );
 }
+
+#[test]
+fn going_on_comes_with_an_upgrade_from_53_and_opens_again() {
+    let store = Store::open(":memory:").unwrap();
+    let (row, _) = fixture(&store);
+    let old = Uuid::new_v4();
+    store
+        .queue_dispatch_message(row.run_id, old, "Before the upgrade")
+        .unwrap();
+    let mut connection = store.connection.into_inner().unwrap();
+    connection
+        .execute_batch(
+            "ALTER TABLE remote_dispatch_messages DROP COLUMN resume; PRAGMA user_version=53;",
+        )
+        .unwrap();
+    // The upgrade, and the same database opened again after it.
+    for _ in 0..3 {
+        let store = Store::open_connection(connection).unwrap();
+        same(store.remote_dispatch(row.run_id).unwrap(), &row);
+        let messages = store.dispatch_messages(row.run_id).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text, "Before the upgrade");
+        assert!(!messages[0].resume, "nobody decided that yet");
+        connection = store.connection.into_inner().unwrap();
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 54);
+    }
+    // An upgrade that ended half way: the column is there, the version is not.
+    connection.execute_batch("PRAGMA user_version=53;").unwrap();
+    let store = Store::open_connection(connection).unwrap();
+    assert!(
+        store
+            .queue_dispatch_resume(row.run_id, Uuid::new_v4(), "Go on")
+            .unwrap()
+    );
+    assert!(store.dispatch_messages(row.run_id).unwrap()[1].resume);
+}
+
+#[test]
+fn a_run_is_gone_on_with_once_until_the_message_was_taken() {
+    let store = Store::open(":memory:").unwrap();
+    let (row, _) = fixture(&store);
+    let run = row.run_id;
+    let (older, first, second) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    store.queue_dispatch_message(run, older, "Earlier").unwrap();
+    assert!(store.queue_dispatch_resume(run, first, "Go on").unwrap());
+    assert!(!store.queue_dispatch_resume(run, second, "Again").unwrap());
+    let resumes = |store: &Store| {
+        let messages = store.dispatch_messages(run).unwrap();
+        messages
+            .iter()
+            .map(|message| message.resume)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(resumes(&store), [false, true]);
+
+    // Not taken this time: the decision holds.
+    assert!(store.sending_dispatch_message(run, first).unwrap());
+    let waiting = DispatchDelivery::Waiting;
+    store
+        .move_dispatch_message(run, first, waiting, Some("busy"), false)
+        .unwrap();
+    assert_eq!(resumes(&store), [false, true]);
+    // The older one was what the run went on with, so the decision is used up.
+    let taken = DispatchDelivery::Taken;
+    store
+        .move_dispatch_message(run, older, taken, None, false)
+        .unwrap();
+    assert_eq!(resumes(&store), [false, false]);
+    // Interrupted again, with a message there that is not delivered yet.
+    store
+        .move_dispatch_message(run, first, taken, None, false)
+        .unwrap();
+    assert!(store.queue_dispatch_resume(run, second, "Again").unwrap());
+    assert_eq!(resumes(&store), [false, false, true]);
+}
+
+#[test]
+fn a_message_that_may_be_lost_keeps_its_text_and_is_not_sent_again() {
+    let store = Store::open(":memory:").unwrap();
+    let (row, _) = fixture(&store);
+    let (run, lost, unsent) = (row.run_id, Uuid::new_v4(), Uuid::new_v4());
+    for (id, text) in [(lost, "Use the other library"), (unsent, "And test it")] {
+        store.queue_dispatch_message(run, id, text).unwrap();
+        assert!(store.sending_dispatch_message(run, id).unwrap());
+    }
+    let uncertain = DispatchDelivery::Uncertain;
+    store
+        .move_dispatch_message(run, lost, uncertain, None, false)
+        .unwrap();
+    let message = store.dispatch_message(run, lost).unwrap().unwrap();
+    assert_eq!(message.text, "Use the other library");
+    assert!(!store.sending_dispatch_message(run, lost).unwrap());
+
+    // It certainly did not get there, so it counts as not sent.
+    store.unsent_dispatch_message(run, unsent).unwrap();
+    let message = store.dispatch_message(run, unsent).unwrap().unwrap();
+    assert_eq!(
+        (message.sent, message.delivery),
+        (0, DispatchDelivery::Waiting)
+    );
+}
+
+#[test]
+fn every_run_of_a_ticket_is_listed_oldest_first() {
+    let store = Store::open(":memory:").unwrap();
+    let (first, session) = fixture(&store);
+    let mut second = sent_out(first.ticket_id, session, first.workspace_id);
+    second.created_at = first.created_at + chrono::Duration::seconds(1);
+    store.save_remote_dispatch(&second).unwrap();
+    let runs = store.remote_dispatches_of_ticket(first.ticket_id).unwrap();
+    let runs: Vec<_> = runs.iter().map(|row| row.run_id).collect();
+    assert_eq!(runs, [first.run_id, second.run_id]);
+}

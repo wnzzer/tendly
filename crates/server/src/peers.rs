@@ -1162,6 +1162,26 @@ fn tickets_problem(hello: &Value) -> Option<String> {
     None
 }
 
+/// Ask a machine that refused something about a run whether it still takes
+/// tickets from this one: why not, if it does not. `Err` when it did not say.
+pub(crate) async fn ticket_refusal(
+    state: &AppState,
+    id: Uuid,
+) -> std::result::Result<Option<String>, ()> {
+    let peer = state.peers.get(id).ok_or(())?;
+    try_call(
+        state,
+        &peer,
+        reqwest::Method::GET,
+        "/api/peer/hello",
+        None,
+        GLANCE,
+    )
+    .await
+    .map(|(hello, _)| tickets_problem(&hello))
+    .map_err(|_| ())
+}
+
 /// The machine a ticket names, as it answered while the ticket was planned.
 pub(crate) struct TicketHost {
     name: String,

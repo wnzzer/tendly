@@ -49,7 +49,14 @@ pub(super) async fn poll(state: &AppState, run: Uuid) -> Result<(Polled, Option<
     }
     // On the heap, all that is long below: together it is more than a stack holds.
     let polled = match row.state {
-        RemoteDispatchState::Placing => Polled::Same,
+        // Whoever places a run has its turn for as long as that takes: this one
+        // was given up half way.
+        RemoteDispatchState::Placing => {
+            if ticket.is_some_and(|ticket| recover::bound(&row, &ticket)) {
+                requeue(state, ticket_id, row.session_id).await?;
+            }
+            Polled::Same
+        }
         RemoteDispatchState::Starting => Box::pin(ask_again(state, &mut row)).await?,
         RemoteDispatchState::Running => Box::pin(follow(state, &mut row)).await?,
         RemoteDispatchState::Closing => Box::pin(wind_up(state, &mut row, ticket.as_ref())).await?,
@@ -67,6 +74,7 @@ async fn ask_again(state: &AppState, row: &mut RemoteDispatch) -> Result<Polled>
         return Ok(Polled::Changed);
     }
     if let place::Placed::Unsure { away } = placed {
+        recover::tell(state, row, false).await?;
         return Ok(if away { Polled::Away } else { Polled::Same });
     }
     if let Some(ticket) = ticket {
@@ -80,6 +88,10 @@ pub(super) fn heard(row: &mut RemoteDispatch, mut view: Value) -> bool {
     if let Some(view) = view.as_object_mut() {
         // Kept with the ticket (`take_notes`).
         view.remove("notes");
+        // Where the commit fetched last is (`put_beside`).
+        if row.view["late"] == true {
+            view.insert("late".into(), json!(true));
+        }
     }
     let news = |key: &str| row.view[key] != view[key];
     let changed = row.lost
@@ -97,28 +109,9 @@ pub(super) fn heard(row: &mut RemoteDispatch, mut view: Value) -> bool {
 
 /// Write down that a call about a run came to nothing.
 async fn missed(state: &AppState, row: &mut RemoteDispatch, trouble: Trouble) -> Result<Polled> {
-    let polled = match trouble {
-        Trouble::Away { why, .. } => {
-            row.problem = Some(why);
-            Polled::Away
-        }
-        Trouble::Unpaired(why) => {
-            row.problem = Some(why);
-            row.lost = true;
-            Polled::Same
-        }
-        Trouble::Refused(refused) if refused.no_run() => {
-            row.problem = Some("it does not know this run; it may have been paired anew".into());
-            row.lost = true;
-            Polled::Same
-        }
-        Trouble::Refused(refused) => {
-            row.problem = Some(refused.message);
-            Polled::Same
-        }
-    };
+    let away = recover::note(state, row, trouble).await;
     save(state, row).await?;
-    Ok(polled)
+    Ok(if away { Polled::Away } else { Polled::Same })
 }
 
 async fn follow(state: &AppState, row: &mut RemoteDispatch) -> Result<Polled> {
@@ -129,7 +122,7 @@ async fn follow(state: &AppState, row: &mut RemoteDispatch) -> Result<Polled> {
             let polled = missed(state, row, trouble).await?;
             // What a report here still asks for needs no other machine.
             catch_up(state, row).await?;
-            tell(state, row, false).await?;
+            recover::tell(state, row, false).await?;
             return Ok(polled);
         }
     };
@@ -139,6 +132,7 @@ async fn follow(state: &AppState, row: &mut RemoteDispatch) -> Result<Polled> {
         // It has the code, and never got to start.
         Some("received") => {
             row.state = RemoteDispatchState::Starting;
+            row.view["asked"] = json!(true);
             save(state, row).await?;
             return Box::pin(ask_again(state, row)).await;
         }
@@ -173,7 +167,7 @@ async fn follow(state: &AppState, row: &mut RemoteDispatch) -> Result<Polled> {
     // means that it did not.
     let settled = before["status"] == row.view["status"]
         && before["last_activity_at"] == row.view["last_activity_at"];
-    tell(state, row, settled).await?;
+    recover::tell(state, row, settled).await?;
     Ok(if changed {
         Polled::Changed
     } else {
@@ -217,6 +211,7 @@ async fn take_phase(state: &AppState, row: &RemoteDispatch) -> Result<()> {
     let _change = CHANGES.lock().await;
     if let Some(mut ticket) = ticket_of(state, row.ticket_id).await?
         && ticket.stage == TicketStage::Running
+        && recover::bound(row, &ticket)
         && ticket.routing.work_phase != Some(phase)
     {
         ticket.routing.work_phase = Some(phase);
@@ -237,6 +232,10 @@ async fn hand_messages(
 ) -> Result<std::result::Result<(), Trouble>> {
     let run = row.run_id;
     let messages = db(state, move |store| store.dispatch_messages(run)).await?;
+    // The person goes on with an interrupted run: the oldest message that
+    // waits does that, so that they arrive in order. Once one was taken there
+    // the run went on, and the store has the decision used up.
+    let mut resume = recover::going_on(&messages);
     let mut moved = false;
     let mut trouble = None;
     for message in messages.into_iter().filter(|each| each.delivery.open()) {
@@ -244,24 +243,46 @@ async fn hand_messages(
         if !db(state, move |store| store.sending_dispatch_message(run, id)).await? {
             continue;
         }
-        let body = json!({ "message_id": id, "text": message.text });
+        let mut body = json!({ "message_id": id, "text": message.text });
+        if resume {
+            body["resume"] = json!(true);
+        }
         let answer = post(state, row.machine_id, &format!("{run}/messages"), &body).await;
+        // Whether it certainly did not get there this time.
+        let mut unsent = false;
+        // What became of it is in `delivery`, whatever else was answered.
         let (delivery, error, failed) = match answer {
             Ok(answer) if answer["delivery"] == "delivered" => {
                 (DispatchDelivery::Delivered, None, false)
             }
             Ok(_) => (DispatchDelivery::Taken, None, false),
-            Err(Trouble::Refused(refused)) if !refused.no_run() => became(row, &message, &refused),
+            Err(Trouble::Refused(refused)) if !refused.no_run() => {
+                unsent = refused.code == "interrupted";
+                became(row, &message, &refused)
+            }
             Err(why) => {
+                if !matches!(&why, Trouble::Away { sent: true, .. }) {
+                    db(state, move |store| store.unsent_dispatch_message(run, id)).await?;
+                }
                 trouble = Some(why);
                 break;
             }
         };
+        if matches!(
+            delivery,
+            DispatchDelivery::Taken | DispatchDelivery::Delivered | DispatchDelivery::Uncertain
+        ) {
+            resume = false;
+        }
         moved |= delivery != message.delivery;
         let closed = delivery == DispatchDelivery::Closed;
         let said = error.clone();
         db(state, move |store| {
-            store.move_dispatch_message(run, id, delivery, error.as_deref(), failed)
+            store.move_dispatch_message(run, id, delivery, error.as_deref(), failed)?;
+            if unsent {
+                store.unsent_dispatch_message(run, id)?;
+            }
+            Ok(())
         })
         .await?;
         if closed {
@@ -346,7 +367,7 @@ struct Taken {
     command: Option<String>,
 }
 
-fn clip(text: &str, limit: usize) -> String {
+pub(super) fn clip(text: &str, limit: usize) -> String {
     let mut short: String = text
         .chars()
         .map(|c| if c == '\0' { '?' } else { c })
@@ -360,7 +381,7 @@ fn clip(text: &str, limit: usize) -> String {
 }
 
 impl Taken {
-    fn read(value: &Value) -> Option<Self> {
+    fn read(row: &RemoteDispatch, value: &Value) -> Option<Self> {
         let text = |key: &str, limit| {
             value[key]
                 .as_str()
@@ -372,9 +393,19 @@ impl Taken {
             .and_then(ReportState::parse)
             .unwrap_or(ReportState::Progress);
         let mut detail = text("detail", crate::agent_roles::DETAIL_LIMIT);
+        let mut summary =
+            text("summary", crate::agent_roles::SUMMARY_LIMIT).unwrap_or_else(|| "-".into());
         if let Some(failure) = value["endpoint_failure"].as_str() {
             // Nothing here holds its endpoint: that is the other machine's.
-            let said = format!("Its endpoint there failed: {}.\n\n", clip(failure, 40));
+            let (name, endpoint) = (&row.machine_name, recover::endpoint(row));
+            summary = clip(
+                &format!("{name} 的 endpoint {endpoint}：{summary}"),
+                crate::agent_roles::SUMMARY_LIMIT,
+            );
+            let said = format!(
+                "Its endpoint {endpoint} on {name} failed: {}. To go on elsewhere, restart the ticket: tendly_ticket restart with a machine and an endpoint_id of that machine.\n\n",
+                clip(failure, 40)
+            );
             let rest = detail.unwrap_or_default();
             detail = Some(clip(
                 &format!("{said}{rest}"),
@@ -408,10 +439,7 @@ impl Taken {
         Some(Self {
             id: value["id"].as_i64().filter(|id| *id > 0)?,
             state,
-            summary: theirs(
-                text("summary", crate::agent_roles::SUMMARY_LIMIT).unwrap_or_else(|| "-".into()),
-                crate::agent_roles::SUMMARY_LIMIT,
-            ),
+            summary: theirs(summary, crate::agent_roles::SUMMARY_LIMIT),
             detail: detail.map(|detail| theirs(detail, crate::agent_roles::DETAIL_LIMIT)),
             question,
             options,
@@ -487,7 +515,7 @@ async fn next_reports(
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(Taken::read)
+        .filter_map(|report| Taken::read(row, report))
         .filter(|report| report.id > row.cursor)
         .collect();
     found.sort_by_key(|report| report.id);
@@ -532,6 +560,11 @@ async fn take_reports(
                 continue;
             }
             if kind != ReportState::Ready {
+                let ticket = ticket_of(state, row.ticket_id).await?;
+                if ticket.is_some_and(|ticket| recover::superseded(row, &ticket)) {
+                    told(state, row, report, EARLIER_RUN).await?;
+                    continue;
+                }
                 report.store(state, row, None).await?;
                 apply(state, row, id, kind).await?;
                 continue;
@@ -546,7 +579,13 @@ async fn take_reports(
                     return Ok(Ok(()));
                 }
                 Readied::Away(trouble) => {
+                    // Once is a hiccup. The next time it answers, and only the
+                    // code does not get here.
+                    let again = row.fetch_error.is_some();
                     row.fetch_error = Some("it could not be reached for the code".into());
+                    if again {
+                        recover::tell_broken_off(state, row).await?;
+                    }
                     return Ok(Err(trouble));
                 }
             }
@@ -571,15 +610,14 @@ enum Readied {
 /// before all of that or after it, and never finds half.
 async fn take_ready(state: &AppState, row: &mut RemoteDispatch, report: Taken) -> Result<Readied> {
     let (run, id) = (row.run_id, report.id);
-    let bound = |row: &RemoteDispatch, ticket: &Ticket| ticket.session_id == Some(row.session_id);
-    let open = |row: &RemoteDispatch, ticket: &Ticket| {
-        bound(row, ticket) && matches!(ticket.stage, TicketStage::Running | TicketStage::Review)
-    };
+    let open = recover::bound;
     let delivered = |row: &RemoteDispatch, ticket: &Ticket| {
-        bound(row, ticket) && ticket.stage == TicketStage::Delivered
+        ticket.session_id == Some(row.session_id)
+            && ticket.stage == TicketStage::Delivered
+            && !recover::superseded(row, ticket)
     };
     let ticket = ticket_of(state, row.ticket_id).await?;
-    let mut only = "Reported after the ticket was over.".to_owned();
+    let mut only = late(row, ticket.as_ref()).to_owned();
     if ticket.is_some_and(|ticket| open(row, &ticket) || delivered(row, &ticket)) {
         let head = match Box::pin(collect(state, row)).await? {
             Collected::Kept(head) => head,
@@ -623,7 +661,7 @@ async fn take_ready(state: &AppState, row: &mut RemoteDispatch, report: Taken) -
         if let (Some(_), Some(head)) = (ticket.filter(|ticket| delivered(row, ticket)), head)
             && row.head.as_ref() != Some(&head)
         {
-            if let Err(why) = put_beside(state, row, head).await? {
+            if let Err(why) = put_beside(state, row, head, false).await? {
                 return Ok(Readied::Later(why));
             }
             only = format!(
@@ -635,6 +673,60 @@ async fn take_ready(state: &AppState, row: &mut RemoteDispatch, report: Taken) -
     }
     told(state, row, report, &only).await?;
     Ok(Readied::Taken)
+}
+
+const EARLIER_RUN: &str = "Reported by an earlier run on another machine, after the ticket was restarted. It does not count for the ticket.";
+
+/// Why a report comes too late to count.
+fn late(row: &RemoteDispatch, ticket: Option<&Ticket>) -> &'static str {
+    if ticket.is_some_and(|ticket| recover::superseded(row, ticket)) {
+        EARLIER_RUN
+    } else {
+        "Reported after the ticket was over."
+    }
+}
+
+/// Take a reply for a worker's ready report ([`recover::adopt`]), as if it had
+/// come from there. The caller has the run's turn.
+pub(super) async fn take_adopted(
+    state: &AppState,
+    row: &mut RemoteDispatch,
+    summary: &str,
+    detail: &str,
+) -> Result<()> {
+    let report = Taken {
+        // Below all of the other machine's.
+        id: -Utc::now().timestamp_millis(),
+        state: ReportState::Ready,
+        summary: summary.to_owned(),
+        detail: Some(detail.to_owned()),
+        question: None,
+        options: Vec::new(),
+        command: None,
+    };
+    let name = row.machine_name.clone();
+    match Box::pin(take_ready(state, row, report)).await? {
+        Readied::Taken => {}
+        Readied::Later(why) => {
+            return Err(ApiError::conflict(format!(
+                "The work on {name} could not be taken over: {why}"
+            )));
+        }
+        Readied::Away(trouble) => {
+            missed(state, row, trouble).await?;
+            return Err(ApiError::conflict(format!(
+                "{name} cannot be reached for the worker's code: {}",
+                row.problem.as_deref().unwrap_or("it did not answer")
+            )));
+        }
+    }
+    let ticket = ticket_of(state, row.ticket_id).await?;
+    if ticket.is_some_and(|ticket| ticket.stage == TicketStage::Running) {
+        return Err(ApiError::conflict(format!(
+            "The code on {name} was not taken; its worker was told what to put right."
+        )));
+    }
+    Ok(())
 }
 
 /// Take a ready report as news only.
@@ -682,7 +774,13 @@ async fn bring_in(
 async fn apply(state: &AppState, row: &RemoteDispatch, id: i64, kind: ReportState) -> Result<()> {
     let ready = if kind == ReportState::Ready {
         let (_change, paths) = scheduler::lock_ready(state, row.session_id).await?;
-        scheduler::ready_transition(state, row.session_id, &paths).await?
+        let ticket = ticket_of(state, row.ticket_id).await?;
+        // Restarted since: this worker does not hand it over any more.
+        if ticket.is_some_and(|ticket| recover::superseded(row, &ticket)) {
+            None
+        } else {
+            scheduler::ready_transition(state, row.session_id, &paths).await?
+        }
     } else {
         None
     };
@@ -691,15 +789,20 @@ async fn apply(state: &AppState, row: &RemoteDispatch, id: i64, kind: ReportStat
     db(state, move |store| store.dispatch_report_applied(run, id)).await
 }
 
+/// The id of a message that is sent once for `what`.
+pub(super) fn message_id(what: &str) -> Uuid {
+    let digest = Sha256::digest(what);
+    let bytes: [u8; 16] = digest[..16].try_into().expect("16 bytes of a digest");
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
 /// Tell the worker why its code was not taken. The same report asks for the
 /// same message, however often it is read.
 async fn send_back(state: &AppState, row: &RemoteDispatch, report: i64, why: &str) -> Result<()> {
-    let digest = Sha256::digest(format!("{} report {report} was not taken", row.run_id));
-    let bytes: [u8; 16] = digest[..16].try_into().expect("16 bytes of a digest");
-    let message = uuid::Builder::from_custom_bytes(bytes).into_uuid();
+    let message = message_id(&format!("{} report {report} was not taken", row.run_id));
     let text = format!(
         "Your ready report was not accepted, because the code could not be taken over to the machine this ticket belongs to: {why}\n\nPut that right without rewriting commits you reported before: build on commit {}, commit, and report ready again.",
-        row.head.as_ref().unwrap_or(&row.base_commit)
+        build_on(state, row).await
     );
     let run = row.run_id;
     db(state, move |store| {
@@ -708,6 +811,24 @@ async fn send_back(state: &AppState, row: &RemoteDispatch, report: i64, why: &st
     .await?;
     look_at(run);
     Ok(())
+}
+
+/// The commit a result has to build on to be taken: what was fetched last. That
+/// may be newer than what was reported, when something here was in the way of
+/// taking the report.
+async fn build_on(state: &AppState, row: &RemoteDispatch) -> String {
+    let fetched = match crate::root(state, row.workspace_id).await {
+        Ok(repo) => {
+            let name = format!("refs/tendly/in/{}", row.run_id);
+            git(&repo, &["rev-parse", "--verify", "--quiet", &name])
+                .await
+                .ok()
+        }
+        Err(_) => None,
+    };
+    fetched
+        .or_else(|| row.head.clone())
+        .unwrap_or_else(|| row.base_commit.clone())
 }
 
 // ---- Code.
@@ -838,8 +959,8 @@ async fn collect(state: &AppState, row: &RemoteDispatch) -> Result<Collected> {
     Ok(match done {
         Ok(_) => Collected::Kept(Some(head)),
         Err(error @ BundleError::RefTaken(_)) => Collected::Unusable(format!(
-            "commit {head} does not contain the commits that were reported before ({}): their history was rewritten. {error}",
-            row.head.as_deref().unwrap_or("see the ref")
+            "commit {head} does not contain the commits that were fetched before ({}): their history was rewritten. {error}",
+            build_on(state, row).await
         )),
         Err(error) if for_the_worker(&error) => Collected::Unusable(error.to_string()),
         Err(error) => Collected::Later(error.to_string()),
@@ -853,87 +974,6 @@ fn other_start(row: &RemoteDispatch, base: &str) -> Collected {
     ))
 }
 
-// ---- Telling.
-
-/// Tell the super agent once about what needs someone to look.
-async fn tell(state: &AppState, row: &mut RemoteDispatch, settled: bool) -> Result<()> {
-    let ticket = ticket_of(state, row.ticket_id).await?;
-    if !ticket.is_some_and(|ticket| {
-        matches!(ticket.stage, TicketStage::Running | TicketStage::Review)
-            && ticket.session_id == Some(row.session_id)
-    }) {
-        return Ok(());
-    }
-    let run = row.run_id;
-    let messages = db(state, move |store| store.dispatch_messages(run)).await?;
-    let name = &row.machine_name;
-    let reported = |what: &str| row.view[what].as_str().unwrap_or_default().to_owned();
-    let found = if row.lost {
-        Some(("lost".to_owned(), said(row, false)))
-    } else if row.problem.is_some() {
-        // It comes back by itself. What was told stays told.
-        return Ok(());
-    } else if let Some(why) = &row.fetch_error {
-        Some((
-            format!("fetch {why}"),
-            format!(
-                "it is ready on {name}, but its code could not be fetched, so it is not in review: {why}. It is tried again by itself."
-            ),
-        ))
-    } else if let Some(message) = messages
-        .last()
-        .filter(|last| last.delivery == DispatchDelivery::Uncertain)
-    {
-        Some((format!("uncertain {}", message.message_id), said(row, true)))
-    } else {
-        match row.status.as_deref() {
-            Some("interrupted") => Some((
-                format!("interrupted {}", reported("reason")),
-                format!(
-                    "{} The person decides whether to go on or to send it out again.",
-                    said(row, false)
-                ),
-            )),
-            Some("cancelled") => Some(("cancelled".into(), said(row, false))),
-            Some("waiting_for_approval") => Some((
-                "waiting_for_approval".into(),
-                format!(
-                    "its worker waits for approval on {name}; the person decides that there. It is not stuck."
-                ),
-            )),
-            Some("finished") if row.view["failure"].is_object() => {
-                let why = row.view["failure"]["message"].as_str().unwrap_or_default();
-                Some((
-                    format!("failed {why}"),
-                    format!("its worker on {name} stopped: {why}"),
-                ))
-            }
-            Some("finished") if row.view["reported"] == false => {
-                if !settled {
-                    return Ok(());
-                }
-                Some((
-                    format!("unreported {}", reported("last_activity_at")),
-                    format!(
-                        "its worker on {name} ended its turn without a report. Message it to report. Its last reply was:\n{}",
-                        clip(&reported("last_reply"), 2_000)
-                    ),
-                ))
-            }
-            _ => None,
-        }
-    };
-    let key = found.as_ref().map(|(key, _)| key.clone());
-    if row.told == key {
-        return Ok(());
-    }
-    if let Some((_, what)) = &found {
-        tell_brain(state, row, what).await?;
-    }
-    row.told = key;
-    save(state, row).await
-}
-
 // ---- The end.
 
 /// The ticket is over. Take what is still there into the ledger and the
@@ -944,8 +984,11 @@ async fn wind_up(
     row: &mut RemoteDispatch,
     ticket: Option<&Ticket>,
 ) -> Result<Polled> {
+    let superseded = ticket.is_some_and(|ticket| recover::superseded(row, ticket));
     let delivered = ticket.is_some_and(|ticket| {
-        ticket.stage == TicketStage::Delivered && ticket.session_id == Some(row.session_id)
+        !superseded
+            && ticket.stage == TicketStage::Delivered
+            && ticket.session_id == Some(row.session_id)
     });
     let run = row.run_id;
     let view = match get(state, row.machine_id, &run.to_string()).await {
@@ -979,7 +1022,7 @@ async fn wind_up(
         };
         for report in found {
             let id = report.id;
-            let report = report.told_only("Reported after the ticket was over.");
+            let report = report.told_only(late(row, ticket));
             report.store(state, row, None).await?;
             db(state, move |store| store.dispatch_report_applied(run, id)).await?;
         }
@@ -992,7 +1035,7 @@ async fn wind_up(
         .as_ref()
         .filter(|head| **head != row.base_commit && row.head.as_ref() != Some(*head))
     {
-        match Box::pin(keep_late(state, row, delivered)).await? {
+        match Box::pin(keep_late(state, row, delivered, superseded)).await? {
             Collected::Kept(_) => {}
             Collected::Later(why) => {
                 row.fetch_error = Some(why);
@@ -1035,7 +1078,8 @@ async fn wind_up(
 /// A run that is not known there any more is over; anything else is tried
 /// again.
 async fn gone_or(state: &AppState, row: &mut RemoteDispatch, trouble: Trouble) -> Result<Polled> {
-    let had_run = row.status.is_some();
+    let had_run = recover::may_have_run(row);
+    let known = row.status.is_some();
     let polled = missed(state, row, trouble).await?;
     if !row.lost {
         return Ok(polled);
@@ -1045,10 +1089,17 @@ async fn gone_or(state: &AppState, row: &mut RemoteDispatch, trouble: Trouble) -
     let kept = if had_run {
         json!({
             "reason": "lost",
-            "message": format!(
-                "Contact with {} was lost before it could clean up. What the run left stays there.",
-                row.machine_name
-            ),
+            "message": if known {
+                format!(
+                    "Contact with {} was lost before it could clean up. What the run left stays there.",
+                    row.machine_name
+                )
+            } else {
+                format!(
+                    "Contact with {} was lost, and it is not known whether the run was started there. If it was, what it left stays there.",
+                    row.machine_name
+                )
+            },
             "files": [],
         })
     } else {
@@ -1071,11 +1122,14 @@ async fn close(state: &AppState, row: &mut RemoteDispatch, kept: Value) -> Resul
 }
 
 /// Fetch commits nobody looked at. They do not go into the branch of a
-/// delivered ticket, which was accepted without them, but into one beside it.
+/// delivered ticket, which was accepted without them, nor of one that was
+/// restarted, which goes on without them, but into one beside it. So do those
+/// that no longer fit onto a branch that something else moved.
 async fn keep_late(
     state: &AppState,
     row: &mut RemoteDispatch,
     delivered: bool,
+    superseded: bool,
 ) -> Result<Collected> {
     let head = match collect(state, row).await? {
         Collected::Kept(Some(head)) => head,
@@ -1084,12 +1138,16 @@ async fn keep_late(
     let repo = crate::root(state, row.workspace_id).await?;
     let own = format!("refs/heads/{}", row.branch);
     let exists = git(&repo, &["show-ref", "--verify", &own]).await.is_ok();
-    let put = if exists && !delivered {
-        ticket_bundle::advance_branch(&repo, row.run_id, &head, &row.branch, None)
+    let own = exists
+        && !delivered
+        && !superseded
+        && ticket_bundle::advance_branch(&repo, row.run_id, &head, &row.branch, None)
             .await
-            .map_err(|error| error.to_string())
+            .is_ok();
+    let put = if own {
+        Ok(())
     } else {
-        put_beside(state, row, head.clone()).await?
+        put_beside(state, row, head.clone(), superseded).await?
     };
     Ok(match put {
         Ok(()) => {
@@ -1101,7 +1159,7 @@ async fn keep_late(
     })
 }
 
-fn late_branch(row: &RemoteDispatch) -> String {
+pub(super) fn late_branch(row: &RemoteDispatch) -> String {
     format!("tendly/late-{}", row.run_id)
 }
 
@@ -1110,6 +1168,7 @@ async fn put_beside(
     state: &AppState,
     row: &mut RemoteDispatch,
     head: String,
+    superseded: bool,
 ) -> Result<std::result::Result<(), String>> {
     let repo = crate::root(state, row.workspace_id).await?;
     let late = late_branch(row);
@@ -1122,10 +1181,16 @@ async fn put_beside(
         return Ok(Err(error.to_string()));
     }
     row.head = Some(head);
+    row.view["late"] = json!(true);
     save(state, row).await?;
     let what = format!(
-        "its worker on {} committed more after the ticket was over. That is not part of it; it is kept on branch {late}.",
-        row.machine_name
+        "its worker on {} {} That is not part of it; it is kept on branch {late}.",
+        row.machine_name,
+        if superseded {
+            "had commits that were not here yet when the ticket was restarted."
+        } else {
+            "committed more after the ticket was over."
+        }
     );
     tell_brain(state, row, &what).await?;
     Ok(Ok(()))

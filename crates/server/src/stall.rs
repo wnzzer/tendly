@@ -322,7 +322,10 @@ pub async fn exited(state: &AppState, session: SessionId, failure: Option<String
         let Some(ticket) = db(state, move |store| store.ticket_of_session(session)).await? else {
             return Ok(false);
         };
-        if ticket.stage != TicketStage::Running || ticket.stall.is_some() {
+        if ticket.stage != TicketStage::Running
+            || ticket.stall.is_some()
+            || ticket.machine.is_some()
+        {
             return Ok(false);
         }
         let diagnosis = failure
@@ -493,7 +496,12 @@ async fn endpoint_name(
 }
 
 /// One line for the person: what stopped and when it may work again.
-fn reason(kind: StallKind, name: &str, resets_in: Option<chrono::Duration>, said: &str) -> String {
+pub(crate) fn reason(
+    kind: StallKind,
+    name: &str,
+    resets_in: Option<chrono::Duration>,
+    said: &str,
+) -> String {
     let when = resets_in.map(short);
     match (kind, when) {
         (StallKind::Quota, Some(when)) => format!("{name} 额度用尽，{when} 后重置"),
@@ -601,6 +609,11 @@ pub async fn adopt_unreported(
     let detail = format!(
         "Adopted by {by} from the worker's last reply; the worker did not call tendly_report.\n---\n{reply}"
     );
+    if ticket.machine.is_some() {
+        // Its code is on the other machine.
+        crate::remote_dispatch::adopt(state, &ticket, &summary, &detail).await?;
+        return Ok(serde_json::json!({ "adopted": ticket_id, "stage": "review" }));
+    }
     let arguments = serde_json::json!({
         "state": "ready",
         "summary": summary,
@@ -614,7 +627,7 @@ pub async fn adopt_unreported(
 pub const UNREPORTED_MARK: &str = "已空闲但未汇报";
 
 /// How much of a worker's reply is kept as a candidate report.
-const CANDIDATE_LIMIT: usize = 15_000;
+pub(crate) const CANDIDATE_LIMIT: usize = 15_000;
 
 async fn stalled_with(
     state: &AppState,
@@ -633,7 +646,8 @@ async fn stalled_with(
     let Some(mut ticket) = db(state, move |store| store.ticket_of_session(session)).await? else {
         return Ok(false);
     };
-    if ticket.stage != TicketStage::Running || ticket.stall.is_some() {
+    // How a worker elsewhere stands is for `remote_dispatch` to say.
+    if ticket.stage != TicketStage::Running || ticket.stall.is_some() || ticket.machine.is_some() {
         return Ok(false);
     }
     let pending_failover = diagnosis.kind.holds_endpoint()

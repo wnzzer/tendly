@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(crate) const SCHEMA_VERSION: i64 = 53;
+pub(crate) const SCHEMA_VERSION: i64 = 54;
 
 const S9_SQL: &str = include_str!("../../../migrations/0037_orchestration_refs.sql");
 const DELIVERY_REPORT_SQL: &str =
@@ -514,6 +514,10 @@ impl Store {
         )?;
         tx.execute_batch(include_str!("../../../migrations/0052_remote_runs.sql"))?;
         tx.execute_batch(include_str!("../../../migrations/0053_remote_dispatch.sql"))?;
+        migrate_columns(
+            &tx,
+            include_str!("../../../migrations/0054_remote_dispatch_resume.sql"),
+        )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self {

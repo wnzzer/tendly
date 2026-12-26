@@ -1133,13 +1133,18 @@ pub(crate) async fn shutting_down(state: &AppState) {
 }
 
 /// After a restart: a start this process never finished either got as far as
-/// giving the worker its task, and was then interrupted, or failed.
+/// giving the worker its task, and was then interrupted, or failed. One whose
+/// task the client turned away failed too: nothing was worked on.
 pub(crate) async fn reconcile_after_restart(state: &AppState) -> std::result::Result<(), ApiError> {
     db(state, |store| {
         for run in store.uncleaned_remote_runs()? {
             if run.state == RemoteRunState::Starting
                 && let Some(session) = run.session_id
                 && store.chat_submitted(session, &run.id.to_string())?
+                && !matches!(
+                    tried(store, session, run.id)?,
+                    Some((RemoteDelivery::Failed, _))
+                )
             {
                 store.move_remote_run(
                     run.id,
@@ -1429,15 +1434,30 @@ async fn view(state: &AppState, run: &RemoteRun) -> Result<Value> {
     let standing = standing(state, run).await?;
     let id = run.id;
     let session = run.session_id;
-    let (record, reports, messages, turn) = db(state, move |store| {
+    let planned = run.endpoint_id;
+    let (record, reports, messages, turn, endpoint) = db(state, move |store| {
+        let messages = store.remote_messages(id)?;
+        let record = session
+            .map(|session| store.get_session(session))
+            .transpose()?
+            .flatten();
+        // The person here may have moved the session to another one.
+        let endpoint = record
+            .as_ref()
+            .and_then(|session| session.endpoint_profile_id)
+            .or(planned)
+            .map(|endpoint| store.get_endpoint_profile(endpoint))
+            .transpose()?
+            .flatten();
         let Some(session) = session else {
-            return Ok((None, Vec::new(), store.remote_messages(id)?, None));
+            return Ok((record, Vec::new(), messages, None, endpoint));
         };
         Ok((
-            store.get_session(session)?,
+            record,
             store.reports(session, 1)?,
-            store.remote_messages(id)?,
+            messages,
             store.last_worker_turn(session)?,
+            endpoint,
         ))
     })
     .await?;
@@ -1472,6 +1492,9 @@ async fn view(state: &AppState, run: &RemoteRun) -> Result<Value> {
         "title": run.title,
         "workspace_id": run.workspace_id,
         "session_id": run.session_id,
+        "endpoint": endpoint.map(|endpoint| json!({
+            "id": endpoint.id, "name": endpoint.name, "provider": endpoint.provider,
+        })),
         "branch": run.branch,
         "base": run.base_commit,
         "created_at": run.created_at,
@@ -1507,9 +1530,14 @@ async fn view(state: &AppState, run: &RemoteRun) -> Result<Value> {
         })));
         // A worker that ended without a word on how it stands: this is all
         // there is to go by.
-        let reported = turn.is_some_and(|turn| turn.reported);
+        let reported = turn.as_ref().is_some_and(|turn| {
+            turn.reported || last_report.is_some_and(|report| report.created_at > turn.ended_at)
+        });
         view["reported"] = json!(reported);
         if !reported {
+            // It was to be asked for one, and nothing came of that: Tendly or
+            // the client ended here in between.
+            view["reminder_lost"] = json!(turn.is_some_and(|turn| turn.reminded));
             view["last_reply"] = json!(reply.as_deref().map(clipped));
         }
     }
@@ -1837,8 +1865,8 @@ async fn in_its_worktree(state: &AppState, run: &RemoteRun) -> std::result::Resu
 
 /// What became of a message that is still queued although the conversation has
 /// it: this process, or the one before, tried to hand it over and did not get to
-/// record what came of that. None when it was not tried yet, or the client went
-/// to work on it.
+/// record what came of that: delivered when the client went to work on it. None
+/// when it was not tried yet.
 fn tried(
     store: &tendly_persistence::Store,
     session: SessionId,
@@ -1861,7 +1889,7 @@ fn tried(
                 Some("message") if event["role"] == "user" => {
                     if event["id"] == sent_as.as_str() {
                         return Ok(match (worked, failed) {
-                            (true, _) => None,
+                            (true, _) => Some((RemoteDelivery::Delivered, "")),
                             // Only one that was turned away fails without
                             // having run.
                             (false, true) => {
@@ -1899,7 +1927,13 @@ fn settle_tried(
         if message.delivery == RemoteDelivery::Queued
             && let Some((delivery, why)) = tried(store, session, message.sent_as)?
         {
-            store.set_remote_delivery(run, message.message_id, delivery, Some(why))?;
+            // Whoever goes on with the run then has the next message delivered,
+            // not this one a second time.
+            if delivery == RemoteDelivery::Delivered {
+                store.remote_message_was_delivered(run, message.message_id)?;
+            } else {
+                store.set_remote_delivery(run, message.message_id, delivery, Some(why))?;
+            }
         }
     }
     Ok(())

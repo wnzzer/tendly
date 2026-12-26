@@ -8,6 +8,9 @@
 //! - `follow` asks how each run stands, takes its reports into the ledger and
 //!   its code into the ticket's branch, hands over messages, and has the other
 //!   machine clean up once the ticket is over.
+//! - `recover` is for a run that does not simply go on: it holds the ticket up
+//!   and says why, goes on with the run when the person says so, and keeps what
+//!   an earlier run left apart from the one after a restart.
 //!
 //! In between stands a session that never has a client. It is bound to the
 //! ticket and to its local worktree, so that reports, acceptance and review find
@@ -20,8 +23,15 @@
 
 mod follow;
 mod place;
+mod recover;
 
 pub(crate) use place::{open_gates, place};
+#[cfg(test)]
+pub(crate) use recover::superseded;
+pub(crate) use recover::{
+    GoOn, HELD_UP, adopt, at_work, earlier_runs, go_on, ran_there, reported_head, restarted_note,
+    run_of, stopped_there,
+};
 
 use crate::{
     ApiError, AppState, db,
@@ -40,7 +50,7 @@ use std::{
 use tendly_domain::{
     AcceptanceCheck, AcceptanceStatus, Ref, RefKind, SessionId, Ticket, TicketId, TicketStage,
 };
-use tendly_persistence::{DispatchDelivery, RemoteDispatch, RemoteDispatchState};
+use tendly_persistence::{DispatchDelivery, DispatchMessage, RemoteDispatch, RemoteDispatchState};
 use uuid::Uuid;
 
 /// How long a call may take that only asks or says something.
@@ -203,8 +213,11 @@ async fn requeue(state: &AppState, id: TicketId, session: SessionId) -> Result<(
     {
         ticket.stage = TicketStage::Queued;
         ticket.session_id = None;
-        // It may start from another commit the next time.
-        ticket.review_base = None;
+        // It may start from another commit the next time. One that was worked
+        // on before is judged from where that began.
+        if ticket.restarts.is_empty() {
+            ticket.review_base = None;
+        }
         ticket.updated_at = Utc::now();
         db(state, move |store| store.update_ticket(&ticket)).await?;
     }
@@ -267,9 +280,8 @@ pub(crate) async fn unfinished(state: &AppState, session: SessionId) -> Result<b
 
 pub(crate) const NOT_CLEANED: &str = "This session stands in for a worker on another machine, which has not finished and cleaned up yet.";
 
-/// Going on with an interrupted run, and sending a ticket out anew, are for the
-/// person to decide and not possible yet.
-pub(crate) const NO_RESTART: &str = "This ticket's worker is on another machine, and this version cannot restart it from here. Look at it on that machine, or cancel the ticket.";
+/// Where a ticket goes on that was on another machine is never guessed.
+pub(crate) const NO_RESTART: &str = "This ticket's worker is on another machine. Say where it is to go on: machine takes that machine or another paired one, and an empty string takes this one.";
 
 pub(crate) const STANDS_IN: &str = "This ticket's worker runs on another machine. This session only stands in for it here and cannot be started; open the worker on that machine.";
 
@@ -291,12 +303,48 @@ pub(crate) async fn hand_over(
             .then(|| ("parked", Some("The ticket was not sent out yet".into()))));
     };
     let name = &row.machine_name;
+    let (run, ticket_id) = (row.run_id, row.ticket_id);
+    let (known, ticket) = db(state, move |store| {
+        Ok((
+            store.dispatch_message(run, message)?,
+            store.ticket(ticket_id)?,
+        ))
+    })
+    .await?;
+    let sent = known.as_ref().is_some_and(|known| known.sent > 0);
+    // Restarted, and not sent out again yet: the next worker gets it, unless
+    // the last one may have.
+    if !sent
+        && ticket.is_some_and(|ticket| {
+            ticket.stage == TicketStage::Queued
+                && ticket.machine.is_some()
+                && ticket.session_id == Some(session)
+        })
+    {
+        return Ok(Some((
+            "parked",
+            Some("Waiting for the ticket to be sent out again".into()),
+        )));
+    }
     match row.state {
         RemoteDispatchState::Closed | RemoteDispatchState::Closing => {
-            return Ok(Some((
-                "closed",
-                Some(format!("The work on {name} is over")),
-            )));
+            // What became of it was known before the end.
+            return Ok(Some(match known.map(|known| known.delivery) {
+                Some(DispatchDelivery::Delivered) => ("delivered", None),
+                Some(DispatchDelivery::Uncertain) => (
+                    "uncertain",
+                    Some(format!(
+                        "It is not known whether the worker on {name} got this message"
+                    )),
+                ),
+                Some(_) if sent => (
+                    "closed",
+                    Some(format!(
+                        "The work on {name} is over, and it is not known whether the worker there still got this message"
+                    )),
+                ),
+                _ => ("closed", Some(format!("The work on {name} is over"))),
+            }));
         }
         RemoteDispatchState::Placing => {
             return Ok(Some((
@@ -306,12 +354,13 @@ pub(crate) async fn hand_over(
         }
         RemoteDispatchState::Starting | RemoteDispatchState::Running => {}
     }
-    let (run, text) = (row.run_id, text.to_owned());
+    let text = text.to_owned();
     let kept = db(state, move |store| {
         store.queue_dispatch_message(run, message, &text)
     })
     .await?;
-    if kept.sent == 0 && kept.delivery == DispatchDelivery::Waiting {
+    // One the run refused for now is sent again when that is due.
+    if kept.sent == 0 && kept.delivery == DispatchDelivery::Waiting && kept.error.is_none() {
         look_at(run);
     }
     let error = kept.error;
@@ -333,10 +382,20 @@ pub(crate) async fn hand_over(
 /// Whether a running or reviewed ticket's worker is at work there, so that it
 /// counts towards what its requirement may run at once.
 pub(crate) async fn working(state: &AppState, ticket: &Ticket) -> Result<bool> {
-    let id = ticket.id;
-    let row = db(state, move |store| store.remote_dispatch_of_ticket(id)).await?;
-    if row.as_ref().is_some_and(|row| row.lost) {
-        return Ok(false);
+    let row = recover::current_of(state, ticket).await?;
+    if let Some(row) = &row {
+        if row.lost {
+            return Ok(false);
+        }
+        let run = row.run_id;
+        let messages = db(state, move |store| store.dispatch_messages(run)).await?;
+        if recover::going_on(&messages) {
+            return Ok(true);
+        }
+    }
+    // Held up, it does nothing until a message gets it going.
+    if ticket.stage == TicketStage::Running && ticket.stall.is_some() {
+        return told_to_go_on(state, ticket, row.as_ref()).await;
     }
     let status = row.as_ref().and_then(|row| row.status.as_deref());
     match (ticket.stage, status) {
@@ -478,8 +537,7 @@ async fn unreported(state: &AppState, ticket: &Ticket) -> Result<bool> {
     if ticket.machine.is_none() {
         return Ok(false);
     }
-    let id = ticket.id;
-    let Some(row) = db(state, move |store| store.remote_dispatch_of_ticket(id)).await? else {
+    let Some(row) = recover::current_of(state, ticket).await? else {
         return Ok(false);
     };
     let repo = crate::root(state, row.workspace_id).await?;
@@ -526,7 +584,7 @@ fn activity(row: &RemoteDispatch) -> &'static str {
 }
 
 /// How a run stands, in a sentence.
-fn said(row: &RemoteDispatch, uncertain: bool) -> String {
+fn said(row: &RemoteDispatch, messages: &[DispatchMessage]) -> String {
     let name = &row.machine_name;
     if row.lost {
         return format!(
@@ -547,15 +605,30 @@ fn said(row: &RemoteDispatch, uncertain: bool) -> String {
         _ => {}
     }
     if let Some(why) = &row.problem {
-        return format!("{name}: {why}");
+        if recover::refused(row).is_some() {
+            return format!(
+                "{name} does not take this ticket any more: {} It is asked again from time to time, and goes on by itself once that is put right.",
+                why.trim_end()
+            );
+        }
+        let last = match row.answered_at {
+            Some(at) => format!("Last updated {}.", at.format("%Y-%m-%d %H:%M UTC")),
+            None => "It has not answered about this run yet.".to_owned(),
+        };
+        return format!(
+            "{name} cannot be reached: {}. {last} The worker there may still be at work, and contact is taken up again by itself.",
+            why.trim_end_matches('.')
+        );
     }
     if let Some(why) = &row.fetch_error {
         return format!("The result could not be fetched from {name} yet: {why}");
     }
-    if uncertain {
-        return format!(
-            "It is not known whether the worker on {name} got the last message. It is not sent again by itself; look at what it did, then send another."
-        );
+    if recover::going_on(messages) {
+        return format!("Going on with the work on {name}: the message is on its way");
+    }
+    let interrupted = row.status.as_deref() == Some("interrupted");
+    if !interrupted && let Some(message) = recover::undecided(messages).last() {
+        return recover::uncertain(row, message);
     }
     match row.state {
         RemoteDispatchState::Placing => return format!("Waiting to start on {name}"),
@@ -591,9 +664,9 @@ pub(crate) async fn view(state: &AppState, ticket: &Ticket) -> Result<Option<Val
     if ticket.machine.is_none() {
         return Ok(None);
     }
-    let id = ticket.id;
+    let of = ticket.clone();
     let Some((row, messages)) = db(state, move |store| {
-        let Some(row) = store.remote_dispatch_of_ticket(id)? else {
+        let Some(row) = recover::current(store, &of)? else {
             return Ok(None);
         };
         let messages = store.dispatch_messages(row.run_id)?;
@@ -618,18 +691,15 @@ pub(crate) async fn view(state: &AppState, ticket: &Ticket) -> Result<Option<Val
             .filter(|message| message.delivery == delivery)
             .count()
     };
-    // One that was delivered after it stands in for it.
-    let settled = messages
-        .iter()
-        .rposition(|message| message.delivery == DispatchDelivery::Delivered);
-    let uncertain: Vec<Value> = messages
-        .iter()
-        .enumerate()
-        .filter(|(index, message)| {
-            message.delivery == DispatchDelivery::Uncertain
-                && settled.is_none_or(|settled| *index > settled)
+    let uncertain: Vec<Value> = recover::undecided(&messages)
+        .into_iter()
+        .map(|message| {
+            json!({
+                "message_id": message.message_id,
+                "text": recover::excerpt(&message.text),
+                "error": message.error,
+            })
         })
-        .map(|(_, message)| json!({ "message_id": message.message_id, "error": message.error }))
         .collect();
     let others = row.other_workspaces.as_array().map_or(0, Vec::len);
     let status = if row.lost {
@@ -643,10 +713,15 @@ pub(crate) async fn view(state: &AppState, ticket: &Ticket) -> Result<Option<Val
         "machine_name": state.peers.name_of(row.machine_id).unwrap_or_else(|| row.machine_name.clone()),
         "state": row.state,
         "status": status,
-        "message": said(&row, !uncertain.is_empty()),
+        "message": said(&row, &messages),
         "activity": activity(&row),
         "reachable": !row.lost && row.problem.is_none(),
         "problem": row.problem,
+        "refused": recover::refused(&row),
+        "long_away": recover::long_away(&row),
+        "can_continue": recover::bound(&row, ticket) && recover::can_go_on(&row, &messages),
+        "continuing": recover::going_on(&messages),
+        "endpoint": row.view["endpoint"],
         "updated_at": row.answered_at,
         "workspace": row.workspace,
         "other_workspaces": row.other_workspaces,
@@ -739,8 +814,8 @@ fn growing(base: u64, times: u32, most: u64) -> Duration {
 }
 
 /// How long until a run is worth asking about again.
-fn pause(row: &RemoteDispatch, quiet: u32) -> Duration {
-    if row.lost {
+pub(crate) fn pause(row: &RemoteDispatch, quiet: u32) -> Duration {
+    if row.lost || recover::refused(row).is_some() {
         return Duration::from_secs(5 * 60);
     }
     if row.fetch_error.is_some() {
@@ -903,7 +978,7 @@ fn over(row: &RemoteDispatch, ticket: Option<&Ticket>) -> bool {
     let Some(ticket) = ticket else {
         return true;
     };
-    if ticket.machine != Some(row.machine_id) {
+    if recover::superseded(row, ticket) {
         return true;
     }
     match ticket.stage {
@@ -939,7 +1014,7 @@ pub(crate) async fn reconcile_after_restart(state: &AppState) -> Result<()> {
             if ticket.machine.is_none() {
                 continue;
             }
-            let row = store.remote_dispatch_of_ticket(ticket.id)?;
+            let row = recover::current(store, &ticket)?;
             if !row.is_some_and(|row| {
                 matches!(
                     row.state,

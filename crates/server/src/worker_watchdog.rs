@@ -72,6 +72,10 @@ pub(crate) async fn claim_resume(state: &AppState, session: SessionId) -> Result
     let Some(ticket) = db(state, move |store| store.ticket_of_session(session)).await? else {
         return Ok(false);
     };
+    // The person decides whether a worker elsewhere goes on.
+    if ticket.machine.is_some() {
+        return Ok(false);
+    }
     let attempt = StallRecovery {
         action: StallRecoveryAction::ResumeInterrupted,
         reason: "The worker's previous turn ended unexpectedly".into(),

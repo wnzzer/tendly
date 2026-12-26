@@ -565,4 +565,14 @@ impl Store {
         }
         tx.commit()
     }
+
+    /// The worker had got a message before the run was cut off, which only
+    /// turned out now: the run stays cut off.
+    pub fn remote_message_was_delivered(&self, run: Uuid, message: Uuid) -> Result<()> {
+        self.connection.lock().expect("sqlite lock").execute(
+            "UPDATE remote_run_messages SET delivery='delivered',error=NULL,updated_at=?3 WHERE run_id=?1 AND message_id=?2",
+            params![run.to_string(), message.to_string(), now()],
+        )?;
+        Ok(())
+    }
 }

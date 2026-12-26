@@ -160,7 +160,12 @@ A machine that no longer accepts this one is not away: planning is refused until
 
 Acceptance commands and reviews still run on this machine. Files on the other machine's disk cannot be read here, so conclusions belong in the report or in commits on the branch.
 
-A ticket that was sent has `remote` in `list` and `get`: `status`, a `message` that says it in a sentence, `updated_at`, and the `workspace` and `session_id` there. Its reports, questions and messages work as for any ticket: `tendly_session message` with the ticket's id reaches the worker there. `restart` is refused for now; an interrupted run or a machine that no longer accepts this one is for the person to look at. See [Tickets sent to another machine](api.md#tickets-sent-to-another-machine).
+A ticket that was sent has `remote` in `list` and `get`: `status`, a `message` that says it in a sentence, `updated_at`, and the `workspace` and `session_id` there. Its reports, questions and messages work as for any ticket: `tendly_session message` with the ticket's id reaches the worker there. When its worker was interrupted there, or may not have got a message, nothing goes on by itself; the person decides between two actions:
+
+- `continue` (`ticket_id`, optional `message`, or `resend` with the id of the message that may be lost) has the same worker go on;
+- `restart` with `machine` sends the ticket out again as a new run: to the same machine, to another one, or here with an empty string. Another machine or client, or coming back here, needs an `endpoint_id` of that machine in the same call. The rules above apply. `note` in the answer says which work is here and which is not.
+
+See [When it does not simply go on](api.md#when-it-does-not-simply-go-on).
 
 ### Choosing a ticket's model and thinking depth
 

@@ -100,11 +100,11 @@ pub fn tool_definition() -> Value {
     });
     tool(
         "tendly_ticket",
-        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. Choose model and effort from tendly_list endpoints. For simple or mechanical work, choose a faster, cheaper model and low effort; for design, troubleshooting or merges, choose a stronger model and high effort. restart: move a started ticket (running, or held up because its worker ran out of quota, failed or exited) to a new worker session on another provider or endpoint_id, in the same worktree and branch; the new worker is told to pick up where the last one stopped. adopt_report: a ticket whose worker finished without ever calling tendly_report (held up as unreported) has its last reply taken as its ready report, so review and delivery go on; read that reply first with get. cancel: a ticket, or a whole requirement; the worker of each is stopped (its turn interrupted, its pending approvals withdrawn) and its worktree, branch and uncommitted work are kept. list: summaries of open requirements and their tickets, plus counts of done requirements and cancelled tickets. Set include_done to see done requirements. get: bounded summaries by requirement_id or ticket_id. Use ticket_id and fields to read full task, acceptance_output, report, acceptance or details. Follow next arguments for more rows. Code tickets automatically get cross-review unless disabled in Preferences or with review: false on the ticket. Another client is preferred, with a different endpoint on the same client as a fallback. Unavailable reviews stay pending and Tendly retries them. settle: mark a finished ticket done when its conditions cannot all be met (a stuck or failing review): a ticket waiting for acceptance is delivered, and any review still open is ended. end_review: stop a delivered ticket's review that is still running or retrying after delivery; no more rounds or failure notices. Both act at once at R0/R1; at R2/R3 the person must confirm in the Tendly window, so give a reason. To cherry-pick to test: set base to origin/test and push_to to [test]. Tell the worker to run git cherry-pick <sha>, stop and report on conflicts, then git push origin HEAD:test on success.",
+        "Plan work as a requirement split into tickets, each run by one worker session. A plan is a draft until the person approves the start; then Tendly starts each ticket's worker when what it depends on is delivered and a slot is free. plan: a new requirement with its tickets. add: one more ticket. update: change a ticket not yet started. Choose model and effort from tendly_list endpoints. For simple or mechanical work, choose a faster, cheaper model and low effort; for design, troubleshooting or merges, choose a stronger model and high effort. restart: move a started ticket (running, or held up because its worker ran out of quota, failed or exited) to a new worker session on another provider or endpoint_id, in the same worktree and branch; the new worker is told to pick up where the last one stopped. A ticket with a machine needs machine named (that one, another, or an empty string for this machine): it is sent out as a new run that goes on from the commits that are here. continue: go on with a ticket whose worker on another machine was interrupted, or may not have got a message; only when the person decided that. adopt_report: a ticket whose worker finished without ever calling tendly_report (held up as unreported) has its last reply taken as its ready report, so review and delivery go on; read that reply first with get. cancel: a ticket, or a whole requirement; the worker of each is stopped (its turn interrupted, its pending approvals withdrawn) and its worktree, branch and uncommitted work are kept. list: summaries of open requirements and their tickets, plus counts of done requirements and cancelled tickets. Set include_done to see done requirements. get: bounded summaries by requirement_id or ticket_id. Use ticket_id and fields to read full task, acceptance_output, report, acceptance or details. Follow next arguments for more rows. Code tickets automatically get cross-review unless disabled in Preferences or with review: false on the ticket. Another client is preferred, with a different endpoint on the same client as a fallback. Unavailable reviews stay pending and Tendly retries them. settle: mark a finished ticket done when its conditions cannot all be met (a stuck or failing review): a ticket waiting for acceptance is delivered, and any review still open is ended. end_review: stop a delivered ticket's review that is still running or retrying after delivery; no more rounds or failure notices. Both act at once at R0/R1; at R2/R3 the person must confirm in the Tendly window, so give a reason. To cherry-pick to test: set base to origin/test and push_to to [test]. Tell the worker to run git cherry-pick <sha>, stop and report on conflicts, then git push origin HEAD:test on success.",
         json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["plan", "add", "update", "restart", "adopt_report", "cancel", "list", "get", "object", "accept", "settle", "end_review"] },
+                "action": { "type": "string", "enum": ["plan", "add", "update", "restart", "continue", "adopt_report", "cancel", "list", "get", "object", "accept", "settle", "end_review"] },
                 "title": { "type": "string", "description": "plan: the requirement's title." },
                 "goal": { "type": "string", "description": "plan: what it is for and what done looks like." },
                 "priority": { "type": "integer", "description": "plan: higher goes first. Default 0." },
@@ -112,7 +112,7 @@ pub fn tool_definition() -> Value {
                 "tickets": { "type": "array", "maxItems": TICKETS_LIMIT, "items": ticket, "description": "plan: the tickets." },
                 "ticket": ticket,
                 "requirement_id": { "type": "string", "description": "add, cancel, get." },
-                "ticket_id": { "type": "string", "description": "update, restart, adopt_report, cancel, get, accept, settle, end_review." },
+                "ticket_id": { "type": "string", "description": "update, restart, continue, adopt_report, cancel, get, accept, settle, end_review." },
                 "ticket_ids": { "type": "array", "maxItems": TICKETS_LIMIT, "uniqueItems": true, "items": { "type": "string" }, "description": "end_review: several delivered tickets at once." },
                 "reason": { "type": "string", "description": "settle: one line on why it counts as done; shown to the person, who must confirm an R2/R3 ticket." },
                 "report_id": { "type": "integer", "description": "accept: the ready report ID from get with fields: [delivery_report]. All acceptance conditions must already be met." },
@@ -124,6 +124,9 @@ pub fn tool_definition() -> Value {
                 "fields": { "type": "array", "items": { "type": "string", "enum": ["task", "acceptance_output", "report", "delivery_report", "acceptance", "details"] }, "description": "get: full selected fields for one ticket. delivery_report is the current ready report during review and the pinned report after delivery. With only requirement_id, use acceptance, acceptance_output or details for the requirement itself." },
                 "provider": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()), "description": "restart: the client to go on with. Default: the ticket's." },
                 "endpoint_id": { "type": "string", "description": "restart: the endpoint to go on with (tendly_list endpoints). Required when changing clients. With the same client, omission keeps the ticket's endpoint." },
+                "machine": { "type": "string", "description": "restart: where to go on, by name or id from tendly_machines, or an empty string for this machine. Required for a ticket that has a machine. A new machine needs an endpoint_id of its own." },
+                "message": { "type": "string", "description": "continue: what the worker is told. Omit to have it look at how far it got and go on." },
+                "resend": { "type": "string", "description": "continue: the id of a message that may not have arrived (remote.messages.uncertain), to send it once more as a new one instead of message." },
                 "model": { "type": "string", "description": "restart: a model from tendly_list endpoints; omit to use the endpoint configuration." },
                 "effort": { "type": "string", "enum": crate::providers::EFFORT_LEVELS },
             "codex_fast": { "type": "boolean", "description": "Request Codex Fast for this ticket only when the person asks. Uses more allowance. False selects Standard." },
@@ -162,6 +165,12 @@ enum Call {
         model: Option<String>,
         effort: Option<String>,
         codex_fast: Option<bool>,
+        machine: Option<String>,
+    },
+    Continue {
+        ticket_id: TicketId,
+        message: Option<String>,
+        resend: Option<Uuid>,
     },
     AdoptReport {
         ticket_id: TicketId,
@@ -1493,6 +1502,10 @@ async fn person_view_with(
                 .map_or(Value::Null, crate::progress_notes::view);
         let remote = crate::remote_dispatch::view(state, ticket).await?;
         view["tickets"][index]["remote"] = json!(remote);
+        let earlier = crate::remote_dispatch::earlier_runs(state, ticket).await?;
+        if !earlier.is_empty() {
+            view["tickets"][index]["remote_earlier"] = json!(earlier);
+        }
         let Some(session) = ticket.session_id else {
             continue;
         };
@@ -2232,15 +2245,17 @@ async fn brain_call(
         model,
         effort,
         codex_fast,
+        machine,
     } = call
     {
-        let to = RestartInput {
+        let mut to = RestartInput {
             provider,
             endpoint_id,
             model,
             effort,
             codex_fast,
             session_id: None,
+            machine,
         };
         let ticket = ticket_record(state, ticket_id).await?;
         owned(state, brain, ticket.requirement_id).await?;
@@ -2251,14 +2266,42 @@ async fn brain_call(
                 crate::scheduler::PAUSED_START
             )));
         }
+        let unchecked = check_elsewhere(state, &ticket, &mut to).await?;
         let restarted = restart(state, ticket_id, to, "brain", RestartMode::Manual).await?;
-        return Ok(json!({
+        let mut answer = json!({
             "restarted": restarted.id, "key": restarted.key, "session_id": restarted.session_id,
             "requirement_id": restarted.requirement_id, "previous_session_id": ticket.session_id,
             "provider": restarted.provider, "endpoint_id": restarted.endpoint_id,
             "model": restarted.model, "effort": restarted.effort, "codex_fast": restarted.codex_fast, "stage": restarted.stage,
             "warning": crate::quota_reserve::ticket_warning(state, &restarted).await,
-        }));
+        });
+        if let Some(note) =
+            crate::remote_dispatch::restarted_note(state, &ticket, &restarted).await?
+        {
+            answer["machine"] = json!(restarted.machine);
+            answer["note"] = json!(note);
+            if unchecked.is_some() {
+                answer["warning"] = json!(unchecked);
+            }
+        }
+        return Ok(answer);
+    }
+    if let Call::Continue {
+        ticket_id,
+        message,
+        resend,
+    } = call
+    {
+        let ticket = ticket_record(state, ticket_id).await?;
+        owned(state, brain, ticket.requirement_id).await?;
+        if crate::scheduler::dispatch_paused(state) {
+            return Err(ApiError::conflict(format!(
+                "{}; the ticket does not go on. Continue it after dispatch resumes, or ask the person to.",
+                crate::scheduler::PAUSED_START
+            )));
+        }
+        let how = crate::remote_dispatch::GoOn::new(message, resend);
+        return crate::remote_dispatch::go_on(state, &ticket, how).await;
     }
     if let Call::AdoptReport { ticket_id } = call {
         let ticket = ticket_record(state, ticket_id).await?;
@@ -2354,6 +2397,7 @@ async fn brain_call(
             Err(ApiError::internal("planning is handled before the lock"))
         }
         Call::Restart { .. } => Err(ApiError::internal("restart is handled before the lock")),
+        Call::Continue { .. } => Err(ApiError::internal("continue is handled before the lock")),
         Call::AdoptReport { .. } => Err(ApiError::internal(
             "adopt_report is handled before the lock",
         )),
@@ -2601,7 +2645,7 @@ async fn revise(
         // Queued again after a worker had it: its worktree is where it was.
         if ticket.session_id.is_some() || !ticket.restarts.is_empty() {
             return Err(ApiError::conflict(format!(
-                "Ticket {} has started, so its machine cannot change; cancel it and plan another",
+                "Ticket {} has started, so an update cannot change its machine; restart it with the machine it is to go on on",
                 ticket.key
             )));
         }
@@ -2954,13 +2998,15 @@ async fn stop_workers(state: &AppState, tickets: &[Ticket]) -> Result<Vec<Value>
             }
         }
         let checkout = record.checkout_path.clone();
+        let there = crate::remote_dispatch::stopped_there(state, session).await?;
+        let was_running = was_running || there.as_ref().is_some_and(|(working, _)| *working);
         workers.push(json!({
             "key": ticket.key,
             "session_id": session,
             "was_running": was_running,
             "checkout_path": checkout,
             "checkout_branch": record.checkout_branch,
-            "note": stopped_note(checkout.as_deref()),
+            "note": there.map_or_else(|| stopped_note(checkout.as_deref()), |(_, note)| note),
         }));
     }
     if !failed.is_empty() {
@@ -3246,6 +3292,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/orchestrator/tickets/{id}/restart",
             post(restart_route),
+        )
+        .route(
+            "/api/orchestrator/tickets/{id}/continue",
+            post(continue_route),
         )
         .route("/api/orchestrator/endpoint-holds", get(list_holds))
         .route(
@@ -3590,6 +3640,61 @@ pub(crate) struct RestartInput {
     /// now, an earlier click already did this and nothing more is started.
     #[serde(default)]
     session_id: Option<SessionId>,
+    /// The machine to go on on, by name or id; empty for this one. A ticket
+    /// that has a machine is only restarted with it named.
+    #[serde(default)]
+    machine: Option<String>,
+}
+
+impl RestartInput {
+    /// The machine named, if one is.
+    fn target(&self, state: &AppState) -> Result<Option<Uuid>, ApiError> {
+        crate::app::optional(self.machine.clone())
+            .map(|named| crate::peers::ticket_machine(state, &named))
+            .transpose()
+    }
+}
+
+/// The ticket as it is to go on on the machine a restart names, by the same
+/// rules as one planned for it. Not whether that machine takes it.
+fn moved_to(ticket: &Ticket, to: &RestartInput, machine: Uuid) -> Result<Ticket, ApiError> {
+    let mut next = ticket.clone();
+    next.machine = Some(machine);
+    if let Some(name) = to.provider.as_deref() {
+        next.provider = provider(name)?;
+    }
+    let same = next.machine == ticket.machine && next.provider == ticket.provider;
+    next.endpoint_id = to.endpoint_id.or(ticket.endpoint_id.filter(|_| same));
+    if next.endpoint_id.is_none() {
+        return Err(ApiError::bad(
+            "Name an endpoint_id of the machine the ticket goes on on: an endpoint belongs to one machine and one client",
+        ));
+    }
+    next.model = crate::app::optional(to.model.clone());
+    next.effort = crate::app::optional(to.effort.clone());
+    next.codex_fast = to
+        .codex_fast
+        .unwrap_or(ticket.codex_fast && same && next.endpoint_id == ticket.endpoint_id);
+    if let Some(why) = machine_refusal(&next) {
+        return Err(ApiError::bad(why));
+    }
+    Ok(next)
+}
+
+/// Check a restart on another machine with that machine, as planning does.
+/// That may take a while, so it is done before [`restart`], which holds the
+/// scheduler up. `Some` says what could not be checked.
+async fn check_elsewhere(
+    state: &AppState,
+    ticket: &Ticket,
+    to: &mut RestartInput,
+) -> Result<Option<String>, ApiError> {
+    let Some(machine) = to.target(state)? else {
+        return Ok(None);
+    };
+    to.machine = Some(machine.to_string());
+    let next = moved_to(ticket, to, machine)?;
+    check_machine(state, &next, &mut Hosts::new()).await
 }
 
 /// Tickets being restarted now: one restart of a ticket at a time.
@@ -3632,6 +3737,7 @@ pub(crate) async fn resume_restart(
             effort: ticket.effort.clone(),
             codex_fast: None,
             session_id: None,
+            machine: None,
         },
         "scheduler",
         RestartMode::Queued,
@@ -3696,6 +3802,7 @@ pub(crate) async fn check_restart(
             effort: current.effort.clone(),
             codex_fast: None,
             session_id: None,
+            machine: None,
         }
     } else {
         let limits = crate::scheduler::settings(state);
@@ -3714,6 +3821,7 @@ pub(crate) async fn check_restart(
             effort: None,
             codex_fast: None,
             session_id: None,
+            machine: None,
         }
     };
     restart(
@@ -3744,6 +3852,7 @@ pub(crate) async fn automatic_restart(
             effort: None,
             codex_fast: None,
             session_id: None,
+            machine: None,
         },
         "automatic",
         RestartMode::Automatic {
@@ -3756,7 +3865,7 @@ pub(crate) async fn automatic_restart(
 
 /// What a worker is told of the work it takes over when the person sent it
 /// back. Their own message reaches it as its next turn.
-fn rework_brief(ticket: &Ticket, message_waits: bool) -> String {
+pub(crate) fn rework_brief(ticket: &Ticket, message_waits: bool) -> String {
     let mut text = " The person sent the work back for changes, so that ready report, its review and its confirmations no longer count: report ready again when the changes are made and committed, and the checks and the review run again.".to_owned();
     let blockers: Vec<&str> = ticket
         .acceptance
@@ -3775,6 +3884,25 @@ fn rework_brief(ticket: &Ticket, message_waits: bool) -> String {
         text.push_str("\nThe person's message saying what to change is your next message. In this turn only look at where the work stands: change nothing, do not report ready, report progress and end the turn.");
     }
     text
+}
+
+/// Whether a worker reported its ticket ready, and whether a message of the
+/// person's waits for whoever has the ticket next.
+pub(crate) async fn handed_over(
+    state: &AppState,
+    ticket: TicketId,
+    session: SessionId,
+) -> Result<(bool, bool), ApiError> {
+    db(state, move |store| {
+        let ready = store.last_report_in_state(session, tendly_domain::ReportState::Ready)?;
+        let target = Ref::uuid(RefKind::Ticket, ticket);
+        let waits = store
+            .pending_messages(Some(&target), 4096)?
+            .iter()
+            .any(|message| message.refs.source_ref == Ref::person());
+        Ok((ready.is_some(), waits))
+    })
+    .await
 }
 
 async fn restart(
@@ -3804,12 +3932,14 @@ async fn restart(
     } else {
         None
     };
-    let ticket = ticket_record(state, id).await?;
-    // Everything below starts a worker on this machine, and a second one
-    // beside the one that may be at work there.
-    if ticket.machine.is_some() {
+    let mut ticket = ticket_record(state, id).await?;
+    if ticket.machine.is_some() && to.machine.is_none() {
         return Err(ApiError::conflict(crate::remote_dispatch::NO_RESTART));
     }
+    // The other machine is told to stop its worker once the ticket is saved:
+    // nothing here waits for it, and what it still reports does not count.
+    let target = to.target(state)?;
+    let elsewhere = ticket.machine.is_some() || target.is_some();
     // The person sends handed-over work back to a worker that has stopped;
     // one that still runs takes their message as it is.
     let rework = ticket.stage == TicketStage::Review;
@@ -3833,7 +3963,18 @@ async fn restart(
                 "The ticket's worker is still running; send it a message instead of restarting it.",
             ));
         }
+        TicketStage::Review
+            if ticket.machine.is_some()
+                && crate::remote_dispatch::at_work(state, &ticket).await? =>
+        {
+            return Err(ApiError::conflict(
+                "The ticket's worker is still running; send it a message instead of restarting it.",
+            ));
+        }
         TicketStage::Review => {}
+        // Restarted before, and still to be sent out: somewhere else, then.
+        TicketStage::Queued
+            if elsewhere && (ticket.session_id.is_some() || !ticket.restarts.is_empty()) => {}
         TicketStage::Draft | TicketStage::Queued => {
             return Err(ApiError::conflict(
                 "The ticket is not started yet or is queued; there is no worker to restart.",
@@ -3850,6 +3991,19 @@ async fn restart(
         .is_some_and(|seen| Some(seen) != ticket.session_id)
     {
         return Ok(ticket);
+    }
+    if let Some(machine) = target {
+        return restart_elsewhere(state, ticket, to, machine, rework, review_dispatch).await;
+    }
+    let returns = ticket.machine.is_some();
+    if returns {
+        // Its endpoint is the other machine's.
+        if to.endpoint_id.is_none() {
+            return Err(ApiError::bad(
+                "Name an endpoint_id of this machine for the ticket to go on here",
+            ));
+        }
+        ticket.machine = None;
     }
     let (automatic, check_reason) = match mode {
         RestartMode::Automatic { expected, reason } => {
@@ -3899,7 +4053,9 @@ async fn restart(
     };
     let mut queue = reserve
         .as_ref()
-        .is_some_and(|reserve| reserve.below_reserve);
+        .is_some_and(|reserve| reserve.below_reserve)
+        // One that waits to be sent out has no slot here.
+        || ticket.stage == TicketStage::Queued;
     if let Some(hold) = hold
         && !queue
     {
@@ -3979,7 +4135,11 @@ async fn restart(
         if rework {
             reopen_for_rework(&mut current);
         }
+        if current.stage == TicketStage::Queued && current.session_id.is_none() {
+            current.session_id = current.restarts.last().map(|restart| restart.to_session_id);
+        }
         current.stage = TicketStage::Queued;
+        current.machine = None;
         current.provider = provider;
         current.endpoint_id = Some(endpoint);
         current.model = model;
@@ -4018,19 +4178,7 @@ async fn restart(
     // Only a ticket sent back has a worker that reported ready; one that was
     // queued on the way still tells by it.
     let (handed_over, message_waits) = match ticket.session_id {
-        Some(session) => {
-            db(state, move |store| {
-                let ready =
-                    store.last_report_in_state(session, tendly_domain::ReportState::Ready)?;
-                let target = Ref::uuid(RefKind::Ticket, id);
-                let waits = store
-                    .pending_messages(Some(&target), 4096)?
-                    .iter()
-                    .any(|message| message.refs.source_ref == Ref::person());
-                Ok((ready.is_some(), waits))
-            })
-            .await?
-        }
+        Some(session) => handed_over(state, id, session).await?,
         None => (false, false),
     };
     let sent_back = if handed_over {
@@ -4038,8 +4186,15 @@ async fn restart(
     } else {
         String::new()
     };
+    let there = match ticket.session_id {
+        Some(session) => crate::remote_dispatch::run_of(state, session)
+            .await?
+            .map(|row| crate::remote_dispatch::ran_there(&row))
+            .unwrap_or_default(),
+        None => String::new(),
+    };
     let continuation = format!(
-        "\n\nYou take over this ticket from an earlier worker that {}{}. {} Begin with git status, git log and git diff to see how far it got, then go on from there rather than starting over.{sent_back}",
+        "\n\nYou take over this ticket from an earlier worker that {}{}. {} Begin with git status, git log and git diff to see how far it got, then go on from there rather than starting over.{there}{sent_back}",
         if handed_over {
             "handed it over as ready and has stopped since"
         } else {
@@ -4139,6 +4294,7 @@ async fn restart(
                 current.stage = TicketStage::Running;
             }
             current.session_id = Some(session);
+            current.machine = None;
             current.provider = provider;
             current.endpoint_id = Some(endpoint);
             current.model = model;
@@ -4159,23 +4315,98 @@ async fn restart(
     ticket_record(state, id).await
 }
 
-/// The person moves a started ticket to another client or endpoint.
+/// Put a ticket in the queue for another machine, or for the one it was on as
+/// a new run. As with one that waits to be restarted here, it keeps the session
+/// it goes on from until its new worker is there; `remote_dispatch` then does
+/// the rest. Nothing is asked of any machine: the caller holds the scheduler up.
+async fn restart_elsewhere(
+    state: &AppState,
+    ticket: Ticket,
+    to: RestartInput,
+    machine: Uuid,
+    rework: bool,
+    review_dispatch: Option<crate::verifier::ReviewDispatch>,
+) -> Result<Ticket, ApiError> {
+    moved_to(&ticket, &to, machine)?;
+    let reviewer = if rework {
+        crate::verifier::session_of(state, &ticket, AgentRole::Reviewer).await
+    } else {
+        None
+    };
+    // One worker at a time: the last one stops, if it runs here.
+    if let Some(old) = ticket.session_id
+        && crate::agent::live(state, old)
+    {
+        state.chats.stop(old).await?;
+    }
+    let queued = {
+        let _change = CHANGES.lock().await;
+        let current = ticket_record(state, ticket.id).await?;
+        if current.stage != ticket.stage || current.session_id != ticket.session_id {
+            return Err(ApiError::conflict("The ticket changed while restarting"));
+        }
+        let mut next = moved_to(&current, &to, machine)?;
+        if rework {
+            reopen_for_rework(&mut next);
+        }
+        next.stage = TicketStage::Queued;
+        next.stall = None;
+        save_ticket(state, next).await?
+    };
+    drop(review_dispatch);
+    settling::stop_reviewer_session(state, &ticket, reviewer).await;
+    // It is tried at once, whatever it waited for before.
+    crate::scheduler::started(ticket.id);
+    crate::remote_dispatch::open_gates();
+    crate::scheduler::wake();
+    Ok(queued)
+}
+
+/// The person moves a started ticket to another client, endpoint or machine.
 async fn restart_route(
     State(state): State<AppState>,
     Path(id): Path<TicketId>,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     // No body, or `null`: every default.
-    let to: RestartInput = if body.iter().all(u8::is_ascii_whitespace) {
+    let mut to: RestartInput = if body.iter().all(u8::is_ascii_whitespace) {
         RestartInput::default()
     } else {
         serde_json::from_slice::<Option<RestartInput>>(&body)
             .map_err(|error| ApiError::bad(error.to_string()))?
             .unwrap_or_default()
     };
+    let was = ticket_record(&state, id).await?;
+    let unchecked = check_elsewhere(&state, &was, &mut to).await?;
     let ticket = restart(&state, id, to, "person", RestartMode::Manual).await?;
     let (requirement, tickets) = load(&state, ticket.requirement_id).await?;
-    Ok(Json(person_view(&state, &requirement, &tickets).await?))
+    let mut view = person_view(&state, &requirement, &tickets).await?;
+    if let Some(note) = crate::remote_dispatch::restarted_note(&state, &was, &ticket).await? {
+        view["restart"] = json!({ "note": note, "warning": unchecked });
+    }
+    Ok(Json(view))
+}
+
+/// The person goes on with a ticket whose worker on another machine was
+/// interrupted, or may not have got a message.
+async fn continue_route(
+    State(state): State<AppState>,
+    Path(id): Path<TicketId>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let how = if body.iter().all(u8::is_ascii_whitespace) {
+        crate::remote_dispatch::GoOn::default()
+    } else {
+        serde_json::from_slice::<Option<crate::remote_dispatch::GoOn>>(&body)
+            .map_err(|error| ApiError::bad(error.to_string()))?
+            .unwrap_or_default()
+    };
+    let ticket = ticket_record(&state, id).await?;
+    let continued = crate::remote_dispatch::go_on(&state, &ticket, how).await?;
+    let (requirement, tickets) = load(&state, ticket.requirement_id).await?;
+    let mut view = person_view(&state, &requirement, &tickets).await?;
+    view["continued"] = continued;
+    Ok(Json(view))
 }
 
 /// The person adopts the last reply of a worker that never reported as its

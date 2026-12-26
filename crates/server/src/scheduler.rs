@@ -1548,6 +1548,14 @@ fn approval(item: &tendly_persistence::PendingReport) -> bool {
             .is_some_and(|detail| detail.starts_with(APPROVAL_DETAIL_PREFIX))
 }
 
+/// What the super agent is told of a ticket held up on another machine, from the
+/// detail of the report on it.
+fn held_up_elsewhere(detail: &str) -> Option<&str> {
+    detail
+        .strip_prefix(tendly_persistence::STALL_DETAIL_PREFIX)?
+        .strip_prefix(crate::remote_dispatch::HELD_UP)
+}
+
 fn decision(item: &tendly_persistence::PendingReport) -> bool {
     // Native approvals are a server-owned `progress` row, the one exception
     // to the progress rule; see `approval`.
@@ -1640,6 +1648,13 @@ async fn deliver(state: &AppState) -> Result<Duration, ApiError> {
         // What a question offers (replies, a command, an automatic check) goes with it.
         for item in decisions.iter_mut() {
             let id = item.report.id;
+            // Why a ticket on another machine is held up: the inbox leaves it out.
+            if item.report.state == ReportState::Blocked && item.report.detail.is_none() {
+                item.report.detail = db(state, move |store| store.report(id))
+                    .await?
+                    .and_then(|report| report.detail)
+                    .filter(|detail| held_up_elsewhere(detail).is_some());
+            }
             if item.report.question.is_some()
                 && let Some(ask) = db(state, move |store| store.report_ask(id)).await?
                 && let Some(question) = item.report.question.as_mut()
@@ -1842,7 +1857,10 @@ pub fn reports_message_with_failures(
                 ReportState::Blocked | ReportState::Failed
             )
         {
-            if item.report.summary.contains(crate::stall::UNREPORTED_MARK) {
+            if let Some(what) = item.report.detail.as_deref().and_then(held_up_elsewhere) {
+                let end = what.floor_char_boundary(what.len().min(3_000));
+                line.push_str(&format!("\n  On another machine: {}", &what[..end]));
+            } else if item.report.summary.contains(crate::stall::UNREPORTED_MARK) {
                 line.push_str("\n  Its worker ended its turns without calling tendly_report; the report's detail has its last reply. If that is the result: tendly_ticket adopt_report with this ticket_id files it as the ready report. Otherwise message the worker to report, or tendly_ticket restart.");
             } else {
                 line.push_str("\n  To go on elsewhere: tendly_ticket restart with another provider or endpoint_id keeps its worktree.");

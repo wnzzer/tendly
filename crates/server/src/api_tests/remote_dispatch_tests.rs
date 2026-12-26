@@ -519,9 +519,15 @@ impl Rig {
         git(&self.here.path.join("repo"), &["rev-parse", &name])
     }
 
+    /// What the worker reported, without what Tendly noted itself.
     fn reports(&self, key: &str) -> Vec<tendly_domain::AgentReport> {
         let session = self.row(key).session_id;
-        self.here.state.store.reports(session, 100).unwrap()
+        let mut reports = self.here.state.store.reports(session, 100).unwrap();
+        reports.retain(|report| {
+            let detail = report.detail.as_deref().unwrap_or_default();
+            !detail.starts_with(tendly_persistence::STALL_DETAIL_PREFIX)
+        });
+        reports
     }
 
     /// The runs the other machine was ever asked for.
@@ -2444,3 +2450,6 @@ async fn remote_dispatch_checks_a_report_it_has_while_the_machine_is_away() {
     assert!(store.unapplied_dispatch_reports(run).unwrap().is_empty());
     rig.end().await;
 }
+
+#[path = "remote_recovery_tests.rs"]
+mod remote_recovery_tests;

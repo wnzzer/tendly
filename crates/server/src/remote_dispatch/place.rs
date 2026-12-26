@@ -13,7 +13,8 @@ use crate::{
     ticket_git,
     workspace_io::{git_branches, valid_rev},
 };
-use tendly_domain::{AgentRole, Deliverable, InteractionMode, Requirement, Session};
+use recover::Before;
+use tendly_domain::{AgentRole, Deliverable, InteractionMode, Requirement, Restart, Session};
 
 /// The most the other machine takes as a task (`remote_runs`), should it not say.
 const MAX_TASK_BYTES: u64 = 30 * 1024;
@@ -167,6 +168,8 @@ fn settle(
 struct Origin {
     name: String,
     commit: String,
+    /// Not where an earlier worker of the ticket left off.
+    fresh: bool,
 }
 
 /// The commit the ticket's worktree is made from, the same as for a ticket that
@@ -178,35 +181,63 @@ async fn start_of(state: &AppState, ticket: &Ticket, repo: &std::path::Path) -> 
     isolated.isolated = true;
     let prepared = ticket_git::prepare(state, &isolated).await?;
     if let Some((name, commit)) = prepared.and_then(|prepared| prepared.base) {
-        return Ok(Origin { name, commit });
+        return Ok(Origin {
+            name,
+            commit,
+            fresh: true,
+        });
     }
     let name = git_branches(repo).await?.current.ok_or_else(|| {
         ApiError::bad("This checkout is on no branch. Name the branch the task starts from.")
     })?;
     let commit = valid_rev(repo, &format!("refs/heads/{name}")).await?;
-    Ok(Origin { name, commit })
+    Ok(Origin {
+        name,
+        commit,
+        fresh: true,
+    })
+}
+
+/// Where the last worker of a restarted ticket left off: what it committed, as
+/// far as it is here. `None` when its branch is gone.
+async fn left_off(ticket: &Ticket, repo: &std::path::Path, before: &Before) -> Option<Origin> {
+    let branch = before.branch()?;
+    let commit = valid_rev(repo, &format!("refs/heads/{branch}"))
+        .await
+        .ok()?;
+    let named = before
+        .session
+        .as_ref()
+        .and_then(|session| session.checkout_base.clone())
+        .or_else(|| ticket.base.clone());
+    Some(Origin {
+        name: named.unwrap_or_else(|| branch.to_owned()),
+        commit,
+        fresh: false,
+    })
 }
 
 /// Whether the ticket's run may be going on although the ticket waits in the
 /// queue. It is that run's again then: never two for one ticket.
 async fn adopted(state: &AppState, ticket: &Ticket) -> Result<bool> {
     let id = ticket.id;
-    let row = db(state, move |store| store.remote_dispatch_of_ticket(id)).await?;
+    let row = recover::current_of(state, ticket).await?;
     let Some(row) = row.filter(|row| {
         matches!(
             row.state,
             RemoteDispatchState::Starting | RemoteDispatchState::Running
-        ) && ticket.machine == Some(row.machine_id)
+        )
     }) else {
         return Ok(false);
     };
     let _change = CHANGES.lock().await;
     if let Some(mut current) = ticket_of(state, id).await?
         && current.stage == TicketStage::Queued
+        && !recover::superseded(&row, &current)
     {
         current.stage = TicketStage::Running;
         current.session_id = Some(row.session_id);
-        if current.deliverable == Deliverable::Code {
+        if current.deliverable == Deliverable::Code && current.review_base.is_none() {
             current.review_base = Some(row.base_commit.clone());
         }
         current.updated_at = Utc::now();
@@ -216,15 +247,16 @@ async fn adopted(state: &AppState, ticket: &Ticket) -> Result<bool> {
 }
 
 /// A stand-in made for an earlier try that never ran, which serves this one
-/// too: same machine, same start, and its worktree is still there.
+/// too: same machine, same start, and its worktree is still there, or was not
+/// made yet when Tendly ended.
 async fn earlier(
     state: &AppState,
     ticket: &Ticket,
     machine: Uuid,
 ) -> Result<Option<(RemoteDispatch, Session)>> {
-    let id = ticket.id;
+    let of = ticket.clone();
     let Some((row, session)) = db(state, move |store| {
-        let Some(row) = store.remote_dispatch_of_ticket(id)? else {
+        let Some(row) = recover::current(store, &of)? else {
             return Ok(None);
         };
         let session = store.get_session(row.session_id)?;
@@ -235,9 +267,12 @@ async fn earlier(
         return Ok(None);
     };
     let unused = row.head.is_none() && row.cursor == 0;
-    let there = session.checkout_path.as_deref().is_some_and(|path| {
-        std::path::Path::new(path).is_dir() && crate::worktree_cleanup::unclaimed(path).is_ok()
-    });
+    let there = match session.checkout_path.as_deref() {
+        Some(path) => {
+            std::path::Path::new(path).is_dir() && crate::worktree_cleanup::unclaimed(path).is_ok()
+        }
+        None => row.state == RemoteDispatchState::Placing && row.branch.is_empty(),
+    };
     Ok((unused
         && there
         && session.archived_at.is_none()
@@ -259,14 +294,30 @@ async fn send(
     if adopted(state, ticket).await? {
         return Ok(Placed::Out);
     }
-    let origin = match start_of(state, ticket, &repo).await {
-        Ok(origin) => origin,
-        Err(error) => {
-            return Ok(Placed::Failed {
-                why: error.message,
-                base: true,
-            });
-        }
+    let before = recover::before(state, ticket).await?;
+    if before.is_some()
+        && let Some(why) = recover::stop_earlier(state, ticket, machine).await?
+    {
+        return Ok(Placed::Later {
+            wait: Waiting::new("machine", why),
+            machine: false,
+        });
+    }
+    let left_off = match &before {
+        Some(before) => left_off(ticket, &repo, before).await,
+        None => None,
+    };
+    let origin = match left_off {
+        Some(origin) => origin,
+        None => match start_of(state, ticket, &repo).await {
+            Ok(origin) => origin,
+            Err(error) => {
+                return Ok(Placed::Failed {
+                    why: error.message,
+                    base: true,
+                });
+            }
+        },
     };
     // What it starts from may have moved on since the last try.
     let earlier = earlier(state, ticket, machine)
@@ -338,8 +389,21 @@ async fn send(
         .as_u64()
         .unwrap_or(MAX_TASK_BYTES)
         .min(MAX_TASK_BYTES) as usize;
-    let context = scheduler::task_context(state, requirement, ticket).await?;
-    let task = scheduler::task_message_within(requirement, ticket, &context, "", budget)
+    let mut context = scheduler::task_context(state, requirement, ticket).await?;
+    let mut continuation = String::new();
+    if let Some(before) = &before {
+        continuation =
+            recover::continuation(state, ticket, before, &origin.commit, origin.fresh).await?;
+        let directory = before
+            .session
+            .as_ref()
+            .and_then(|session| session.checkout_path.clone())
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_dir());
+        context.handoff =
+            Some(crate::progress_notes::load_handoff(state, ticket.id, directory).await);
+    }
+    let task = scheduler::task_message_within(requirement, ticket, &context, &continuation, budget)
         .replace('\0', "?");
     if task.len() > budget {
         return Ok(Placed::Held(format!(
@@ -359,80 +423,117 @@ async fn send(
     })
     .to_string();
 
-    // From here on the ticket is taken.
-    if !claim(state, ticket).await? {
-        return Ok(Placed::Changed);
-    }
-    let made = stand_in(state, requirement, ticket, &name, &origin, &earlier).await;
-    let session = match made {
-        Ok(Some(session)) => session,
-        Ok(None) => return Ok(Placed::Changed),
-        Err(error) => {
-            requeue(state, ticket.id, Uuid::nil()).await?;
-            return Ok(Placed::Failed {
-                why: error.message,
-                base: true,
-            });
+    let (mut row, mut session) = match earlier {
+        // Never started under this id, so it can be.
+        Some((row, session)) if row.state == RemoteDispatchState::Placing => (row, session),
+        earlier => {
+            let session = match earlier {
+                Some((_, session)) => session,
+                None => stand_in(state, requirement, ticket, &name).await?,
+            };
+            let now = Utc::now();
+            let row = RemoteDispatch {
+                run_id: Uuid::new_v4(),
+                ticket_id: ticket.id,
+                machine_id: machine,
+                machine_name: name.clone(),
+                session_id: session.id,
+                workspace_id: ticket.workspace_id,
+                branch: session.checkout_branch.clone().unwrap_or_default(),
+                base_name: ticket.base.clone(),
+                base_commit: origin.commit.clone(),
+                state: RemoteDispatchState::Placing,
+                workspace: Value::Null,
+                other_workspaces: json!([]),
+                request: None,
+                status: None,
+                view: Value::Null,
+                answered_at: None,
+                problem: None,
+                lost: false,
+                head: None,
+                fetch_error: None,
+                cursor: 0,
+                notes_revision: 0,
+                told: None,
+                acknowledged_at: None,
+                kept: Value::Null,
+                created_at: now,
+                updated_at: now,
+            };
+            // Before its worktree is made: whatever happens, the next try
+            // finds both.
+            save(state, &row).await?;
+            (row, session)
         }
     };
-    let now = Utc::now();
-    let mut row = match earlier {
-        // Never started under this id, so it can be.
-        Some((row, _)) if row.state == RemoteDispatchState::Placing => row,
-        _ => RemoteDispatch {
-            run_id: Uuid::new_v4(),
-            ticket_id: ticket.id,
-            machine_id: machine,
-            machine_name: String::new(),
-            session_id: session.id,
-            workspace_id: ticket.workspace_id,
-            branch: session.checkout_branch.clone().unwrap_or_default(),
-            base_name: ticket.base.clone(),
-            base_commit: origin.commit.clone(),
-            state: RemoteDispatchState::Placing,
-            workspace: Value::Null,
-            other_workspaces: json!([]),
-            request: None,
-            status: None,
-            view: Value::Null,
-            answered_at: None,
-            problem: None,
-            lost: false,
-            head: None,
-            fetch_error: None,
-            cursor: 0,
-            notes_revision: 0,
-            told: None,
-            acknowledged_at: None,
-            kept: Value::Null,
-            created_at: now,
-            updated_at: now,
-        },
-    };
-    let _turn = turn(row.run_id).await;
+    let run = row.run_id;
+    let _turn = turn(run).await;
+    // Whoever follows the runs may have found it over meanwhile.
+    if !db(state, move |store| store.remote_dispatch(run))
+        .await?
+        .is_some_and(|now| now.state == RemoteDispatchState::Placing)
+    {
+        return Ok(Placed::Changed);
+    }
     // The code uploaded for a run belongs to one workspace.
     if row.workspace["id"].is_string() && row.workspace["id"] != workspace["id"] {
         row.state = RemoteDispatchState::Closing;
         save(state, &row).await?;
-        requeue(state, ticket.id, session.id).await?;
         return Ok(Placed::Failed {
             why: format!("The workspace chosen on {name} before is gone; another is used"),
             base: false,
         });
     }
+    if session.checkout_path.is_none() {
+        let checkout = TicketCheckout {
+            ticket: Some(ticket.id),
+            base: Some((origin.name.clone(), origin.commit.clone())),
+            push_to: Vec::new(),
+        };
+        let made =
+            crate::checkouts::isolate_child(state, session.id, None, None, Some(checkout)).await;
+        session = match made {
+            Ok(session) => session,
+            Err(error) => {
+                row.state = RemoteDispatchState::Closed;
+                save(state, &row).await?;
+                let id = session.id;
+                db(state, move |store| store.delete_session(id)).await?;
+                return Ok(Placed::Failed {
+                    why: error.message,
+                    base: true,
+                });
+            }
+        };
+    }
+    row.branch = session.checkout_branch.clone().unwrap_or_default();
     row.machine_name = name.clone();
     row.workspace = workspace.clone();
     row.other_workspaces = found["other_workspaces"].clone();
     row.request = Some(request);
     save(state, &row).await?;
 
-    if !has_commit
-        && let Err(placed) = upload(state, &row, &repo, &have, workspace_id, &found).await?
-    {
-        requeue(state, ticket.id, session.id).await?;
-        return Ok(placed);
+    // From here on the ticket is taken.
+    if !take(state, ticket, &session, &origin).await? {
+        return Ok(Placed::Changed);
     }
-    start(state, &mut row).await
+    let placed = async {
+        if !has_commit
+            && let Err(placed) = upload(state, &row, &repo, &have, workspace_id, &found).await?
+        {
+            requeue(state, ticket.id, session.id).await?;
+            return Ok(placed);
+        }
+        start(state, &mut row).await
+    }
+    .await;
+    if placed.is_err() {
+        // Asked about under its id if it may have been started, and put back
+        // in the queue if not (`follow::poll`).
+        look_at(run);
+    }
+    placed
 }
 
 /// Send the commits that are missing there. Nothing is started by that.
@@ -506,6 +607,7 @@ pub(super) async fn start(state: &AppState, row: &mut RemoteDispatch) -> Result<
             return Ok(Placed::Changed);
         }
         row.state = RemoteDispatchState::Starting;
+        row.view["asked"] = json!(true);
         save(state, row).await?;
     }
     let path = format!("{}/start", row.run_id);
@@ -545,13 +647,12 @@ pub(super) async fn start(state: &AppState, row: &mut RemoteDispatch) -> Result<
         }
         // It says nothing of what an earlier request came to.
         Err(Trouble::Refused(refused)) if !never_started(&refused, asked_before) => {
-            row.problem = Some(refused.message);
+            recover::note(state, row, Trouble::Refused(refused)).await;
             save(state, row).await?;
             return Ok(Placed::Unsure { away: false });
         }
-        Err(Trouble::Unpaired(why)) if asked_before => {
-            row.problem = Some(why);
-            row.lost = true;
+        Err(trouble @ Trouble::Unpaired(_)) if asked_before => {
+            recover::note(state, row, trouble).await;
             save(state, row).await?;
             return Ok(Placed::Unsure { away: false });
         }
@@ -565,6 +666,9 @@ pub(super) async fn start(state: &AppState, row: &mut RemoteDispatch) -> Result<
         RemoteDispatchState::Placing
     };
     row.problem = None;
+    // Nothing of it is there.
+    row.view = Value::Null;
+    row.status = None;
     save(state, row).await?;
     requeue(state, row.ticket_id, row.session_id).await?;
     Ok(placed)
@@ -658,9 +762,17 @@ fn one_line(text: &str) -> String {
         .to_owned()
 }
 
-/// Take the ticket from the queue, if it is still what was looked at and its
-/// requirement may run one more.
-async fn claim(state: &AppState, before: &Ticket) -> Result<bool> {
+/// Take the ticket from the queue for the session that stands in for its
+/// worker, if it is still what was looked at and its requirement may run one
+/// more. One that was restarted gets its new worker in the same step: until
+/// then it is queued with the one before, which no longer counts.
+async fn take(
+    state: &AppState,
+    before: &Ticket,
+    session: &Session,
+    origin: &Origin,
+) -> Result<bool> {
+    let replaced = replaced(state, before, session.id).await?;
     let limits: Settings = scheduler::settings(state);
     let _admission = state.slots.admission().await;
     let pool = Pool::load(state).await?;
@@ -683,74 +795,86 @@ async fn claim(state: &AppState, before: &Ticket) -> Result<bool> {
     }
     ticket.stage = TicketStage::Running;
     ticket.updated_at = Utc::now();
+    ticket.session_id = Some(session.id);
+    if ticket.deliverable == Deliverable::Code && (origin.fresh || ticket.review_base.is_none()) {
+        ticket.review_base = Some(origin.commit.clone());
+    }
+    ticket.restarts.extend(replaced);
     db(state, move |store| store.update_ticket(&ticket)).await?;
     Ok(true)
 }
 
-/// The session that stands in for the worker, in the worktree the result will
-/// go to, bound to the ticket. `None` when the ticket was cancelled meanwhile.
+/// The entry for a restarted ticket's new worker. `None` for a ticket that was
+/// not restarted, and for a stand-in it had already, which was put back.
+async fn replaced(
+    state: &AppState,
+    ticket: &Ticket,
+    session: SessionId,
+) -> Result<Option<Restart>> {
+    let last = ticket.restarts.last().map(|restart| restart.to_session_id);
+    let Some(from) = ticket
+        .session_id
+        .or_else(|| last.filter(|last| *last != session))
+    else {
+        return Ok(None);
+    };
+    let (record, run) = db(state, move |store| {
+        Ok((
+            store.get_session(from)?,
+            store.remote_dispatch_of_session(from)?,
+        ))
+    })
+    .await?;
+    let there = run
+        .as_ref()
+        .and_then(|run| run.request.as_deref())
+        .and_then(|request| serde_json::from_str::<Value>(request).ok())
+        .and_then(|request| request["endpoint_id"].as_str()?.parse().ok());
+    Ok(Some(Restart {
+        from_session_id: Some(from),
+        from_provider: record
+            .as_ref()
+            .map_or(ticket.provider, |record| record.provider),
+        from_endpoint_id: record
+            .and_then(|record| record.endpoint_profile_id)
+            .or(there),
+        to_session_id: session,
+        to_provider: ticket.provider,
+        to_endpoint_id: ticket.endpoint_id,
+        // It waited in the queue, as one that is restarted here may.
+        by: "scheduler".into(),
+        reason: recover::why_stopped(state, from).await?,
+        at: Utc::now(),
+    }))
+}
+
+/// A session that stands in for the worker. It gets its worktree, which the
+/// result will go to, once its run is written down.
 async fn stand_in(
     state: &AppState,
     requirement: &Requirement,
     ticket: &Ticket,
     machine: &str,
-    origin: &Origin,
-    earlier: &Option<(RemoteDispatch, Session)>,
-) -> Result<Option<Session>> {
-    let session = match earlier {
-        Some((_, session)) => session.clone(),
-        None => {
-            let (workspace, provider) = (ticket.workspace_id, ticket.provider);
-            let (model, effort) = (ticket.model.clone(), ticket.effort.clone());
-            let title = format!("{} · {} @ {machine}", ticket.key, ticket.title);
-            let brain = requirement.brain_session_id;
-            let session = db(state, move |store| {
-                let session = store.create_session_with_configuration(
-                    workspace,
-                    provider,
-                    &title,
-                    None,
-                    model,
-                    effort,
-                    Default::default(),
-                    false,
-                )?;
-                store.set_interaction_mode(session.id, InteractionMode::Structured)?;
-                store.set_session_role(session.id, Some(AgentRole::Worker))?;
-                store.set_agent_parent(session.id, brain)?;
-                Ok(session)
-            })
-            .await?;
-            let checkout = TicketCheckout {
-                ticket: Some(ticket.id),
-                base: Some((origin.name.clone(), origin.commit.clone())),
-                push_to: Vec::new(),
-            };
-            let made =
-                crate::checkouts::isolate_child(state, session.id, None, None, Some(checkout))
-                    .await;
-            match made {
-                Ok(session) => session,
-                Err(error) => {
-                    let id = session.id;
-                    db(state, move |store| store.delete_session(id)).await?;
-                    return Err(error);
-                }
-            }
-        }
-    };
-    let _change = CHANGES.lock().await;
-    let Some(mut current) = ticket_of(state, ticket.id)
-        .await?
-        .filter(|ticket| ticket.stage == TicketStage::Running && ticket.session_id.is_none())
-    else {
-        return Ok(None);
-    };
-    current.session_id = Some(session.id);
-    if current.deliverable == Deliverable::Code {
-        current.review_base = Some(origin.commit.clone());
-    }
-    current.updated_at = Utc::now();
-    db(state, move |store| store.update_ticket(&current)).await?;
-    Ok(Some(session))
+) -> Result<Session> {
+    let (workspace, provider) = (ticket.workspace_id, ticket.provider);
+    let (model, effort) = (ticket.model.clone(), ticket.effort.clone());
+    let title = format!("{} · {} @ {machine}", ticket.key, ticket.title);
+    let brain = requirement.brain_session_id;
+    db(state, move |store| {
+        let session = store.create_session_with_configuration(
+            workspace,
+            provider,
+            &title,
+            None,
+            model,
+            effort,
+            Default::default(),
+            false,
+        )?;
+        store.set_interaction_mode(session.id, InteractionMode::Structured)?;
+        store.set_session_role(session.id, Some(AgentRole::Worker))?;
+        store.set_agent_parent(session.id, brain)?;
+        Ok(session)
+    })
+    .await
 }

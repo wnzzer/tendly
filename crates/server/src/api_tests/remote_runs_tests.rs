@@ -1914,3 +1914,70 @@ async fn a_message_cut_off_on_its_way_to_the_client_is_not_taken_for_delivered()
     assert_eq!(view["uncertain_messages"], json!([]));
     rig.end().await;
 }
+
+#[tokio::test]
+async fn remote_recovery_delivers_the_next_message_after_one_the_worker_had_begun() {
+    let database = "begun.sqlite";
+    let mut rig = Rig::on(peers::Grant::Spawn, Some(database)).await;
+    let (run, session, _) = rig.finished("result").await;
+    // The client went to work on it, and Tendly ended before that was noted.
+    let id = Uuid::new_v4();
+    let text = "SIMULATE_APPROVAL begun";
+    let store = &rig.there.state.store;
+    store.queue_remote_message(run, id, text).unwrap();
+    let system = tendly_domain::Ref::system();
+    store
+        .submit_chat_message_from(session, &id.to_string(), text, false, &system)
+        .unwrap();
+    let turn = json!({ "type": "turn", "id": id, "status": "running" });
+    crate::conversations::persist(&rig.there.state, session, turn)
+        .await
+        .unwrap();
+    rig.restart(database, true).await;
+    let view = rig.view(run).await;
+    assert_eq!(view["status"], "interrupted", "{view}");
+    assert_eq!(view["queued_messages"], 0, "it is not to be sent any more");
+    // One message is enough to go on, and it is the new one that arrives.
+    let next = "SIMULATE_APPROVAL next";
+    let body = json!({ "message_id": Uuid::new_v4(), "text": next, "resume": true });
+    let sent = rig.ok("POST", &format!("runs/{run}/messages"), body).await;
+    assert_eq!(sent["delivery"], "delivered", "{sent}");
+    rig.status(run, "waiting_for_approval").await;
+    let events = rig.there.state.store.conversation(session).unwrap().events;
+    let times = |text: &str| events.iter().filter(|event| event["text"] == text).count();
+    assert_eq!((times(text), times(next)), (1, 1));
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_recovery_says_that_the_first_task_was_turned_away() {
+    let database = "turned-away.sqlite";
+    let mut rig = Rig::on(peers::Grant::Spawn, Some(database)).await;
+    let (run, view) = rig.start("SIMULATE_STALL").await;
+    let session = Rig::session(&view);
+    rig.restart(database, true).await;
+    // As it is left when the client turns the task away and Tendly ends before
+    // it says that the start failed.
+    let file = rusqlite::Connection::open(rig.there.path.join(database)).unwrap();
+    file.execute(
+        "DELETE FROM conversation_events WHERE session_id=?1 AND seq>
+         (SELECT min(seq) FROM conversation_events WHERE session_id=?1
+          AND event_json->>'type'='message' AND event_json->>'role'='user')",
+        [session.to_string()],
+    )
+    .unwrap();
+    file.execute(
+        "UPDATE remote_runs SET state='starting' WHERE id=?1",
+        [run.to_string()],
+    )
+    .unwrap();
+    let turn = json!({ "type": "turn", "id": run, "status": "failed" });
+    crate::conversations::persist(&rig.there.state, session, turn)
+        .await
+        .unwrap();
+    rig.restart(database, false).await;
+    let view = rig.view(run).await;
+    assert_eq!(view["status"], "start_failed", "never `finished`: {view}");
+    assert!(view["error"].is_string(), "{view}");
+    rig.end().await;
+}
