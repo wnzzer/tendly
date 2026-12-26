@@ -232,3 +232,83 @@ test('known to go one way while the Tailscale card stood in front, it is said on
     await until(() => pairs === 1, 5000, 'the next press to pair');
   } finally { await browser.close(); await alone.stop(); }
 });
+
+/** Makes an invite on the page, and gives the rows of links it shows: what each is for, and the link. */
+async function inviteOn(page) {
+  const side = page.locator('.machine-invite-side');
+  await side.getByRole('button', { name: '生成邀请链接' }).click();
+  await side.locator('.machine-links > li').first().waitFor();
+  const links = await side.locator('.machine-links > li').evaluateAll(rows => rows.map(row => [row.querySelector('.machine-link-kind')?.textContent.trim(), row.querySelector('code').textContent.trim()]));
+  return { side, links, code: (await side.locator('.machine-code').innerText()).trim() };
+}
+/** Nothing in the invite is wider than the page or its card, at a phone's widths. */
+async function fitsPhones(page) {
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.waitForTimeout(200);
+    const over = await page.evaluate(() => {
+      const side = document.querySelector('.machine-invite-side').getBoundingClientRect();
+      return document.documentElement.scrollWidth > innerWidth || [...document.querySelectorAll('.machine-invite-side *')].filter(e => !e.closest('code')).some(e => e.getBoundingClientRect().right > side.right + 1);
+    });
+    assert.equal(over, false, `fits ${width}`);
+  }
+  await page.setViewportSize({ width: 1600, height: 1000 });
+}
+
+test('an invite made at localhost has a LAN and a Tailscale link with one code, each copied by its own button', { skip }, async () => {
+  const page = await machinesPage(mine, here);
+  const { side, links, code } = await inviteOn(page);
+  assert.deepEqual(links.map(([kind]) => kind), ['同一内网', '经 Tailscale']);
+  const port = new URL(here.base).port;
+  assert.match(links[0][1], new RegExp(`^http://[\\d.]+:${port}/#tendly-pair=${code}$`));
+  assert.equal(links[1][1], `https://mac-here.tail0.ts.net/#tendly-pair=${code}`);
+  assert.equal(await side.locator('.machine-no-lan').count(), 0);
+  await page.evaluate(() => { window.taken = []; Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async text => { window.taken.push(text); } } }); });
+  for (const row of await side.locator('.machine-links > li').all()) await row.getByRole('button').click();
+  assert.deepEqual(await page.evaluate(() => window.taken), links.map(([, link]) => link));
+  await fitsPhones(page);
+  await side.scrollIntoViewIfNeeded();
+  await shoot(page, 'invite-links');
+
+  // The LAN one works from the other machine.
+  for (const known of (await theirs.api('/peers')).peers) if (known.name === 'mac-here') await theirs.api(`/peers/${known.id}`, undefined, 'DELETE');
+  const paired = await theirs.api('/peers', { address: links[0][1], grant: 'view' });
+  assert.equal(paired.name, 'mac-here');
+  await theirs.api(`/peers/${paired.id}`, undefined, 'DELETE');
+});
+
+test('on Tailscale alone, the invite says why it has no LAN link, and the list that the other comes back over Tailscale', { skip }, async () => {
+  const alone = await startGateway({ env: machine('mac-quiet', '127.0.0.1', await tailscale('mac-quiet')) });
+  const browser = await openBrowser(alone);
+  try {
+    await until(async () => (await browser.api('/tailnet')).phase === 'live', 10000, 'the stand-in tailnet');
+    const page = await machinesPage(browser, alone);
+    const { side, links } = await inviteOn(page);
+    assert.deepEqual(links.map(([kind]) => kind), ['经 Tailscale']);
+    assert.match(await side.locator('.machine-no-lan').innerText(), /只监听本机[\s\S]*lan = true[\s\S]*tendly --lan[\s\S]*会话/);
+    await fitsPhones(page);
+    await side.scrollIntoViewIfNeeded();
+    await shoot(page, 'invite-tailscale-only');
+
+    const { link } = await theirs.api('/peers/invite', { grant: 'view', origin: there.base });
+    await page.locator('.pair-address input').fill(link);
+    await page.locator('.pair-go').click();
+    const row = await rowSaying(page, 'box-there', /可访问/);
+    assert.match(await row.innerText(), /对方只能经 Tailscale 连回这台机器/);
+    await page.evaluate(() => document.querySelector('.machine-row').scrollIntoView({ block: 'center' }));
+    await shoot(page, 'list-back-by-tailscale');
+  } finally { await browser.close(); await alone.stop(); }
+});
+
+test('a machine reached over Tailscale has the reason on its row only when it gave one', { skip }, async () => {
+  const page = await theirs.newPage();
+  // Its tailnet name leads nowhere here, so the answer is a stand-in.
+  const peer = (id, more) => ({ id, name: id, url: `https://${id}.tail0.ts.net/`, via: 'tailnet', grant: 'view', granted: 'view', paired_at: '2026-01-01T00:00:00Z', online: true, version: '0.0.0', ...more });
+  await page.route(/\/api\/peers$/, route => route.fulfill({ json: { name: 'box-there', peers: [peer('mac-quiet', { loopback_only: true, back_by_tailnet: false }), peer('mac-older', {})] } }));
+  await page.goto(there.base + '/settings/machines');
+  const row = name => page.locator('.machine-row').filter({ hasText: name });
+  await row('mac-quiet').waitFor();
+  assert.match(await row('mac-quiet').innerText(), /它只监听本机，内网连不到/);
+  assert.equal(await row('mac-older').locator('.machine-route').count(), 0);
+  await shoot(page, 'list-listens-on-itself');
+});

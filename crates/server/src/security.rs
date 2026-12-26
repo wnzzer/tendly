@@ -198,6 +198,10 @@ impl Security {
     pub fn listens_beyond_loopback(&self) -> bool {
         !self.bound.is_loopback()
     }
+    /// The address this server was bound to; unspecified for all of them.
+    pub fn bound(&self) -> std::net::IpAddr {
+        self.bound
+    }
     /// This server at `own`, one of this machine's LAN addresses, if it
     /// listens there.
     pub fn lan_url(&self, own: std::net::IpAddr) -> Option<String> {

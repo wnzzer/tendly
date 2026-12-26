@@ -1225,3 +1225,79 @@ async fn a_paired_machine_cannot_pair_again_through_its_channel_as_another_accou
     assert_eq!(kept.len(), 1);
     assert!(peers::allowed(&kept[0], peers::Grant::Spawn).is_err());
 }
+
+#[tokio::test]
+async fn an_invite_answers_with_a_link_for_each_address_and_one_code() {
+    let invite = json!({ "grant": "view", "origin": "http://localhost:8787" });
+    let mut alone = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (status, answer) = call(alone.app(), "POST", "/api/peers/invite", invite.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+
+    // Tailscale is all there is, and the answer has why.
+    alone.state.tailnet = crate::tailscale::Tailnet::new(&alone.path, 8787);
+    alone.state.tailnet.live();
+    let (status, answer) = call(alone.app(), "POST", "/api/peers/invite", invite.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (url, code) = (
+        "https://here.tail1.ts.net/",
+        answer["code"].as_str().unwrap(),
+    );
+    let link = format!("{url}#tendly-pair={code}");
+    assert_eq!(
+        (&answer["url"], &answer["link"]),
+        (&json!(url), &json!(link))
+    );
+    assert_eq!(
+        answer["links"],
+        json!([{ "kind": "tailnet", "url": url, "link": link }])
+    );
+    assert_eq!(answer["loopback_only"], true);
+
+    // Listening on the LAN as well, a page open at localhost has both.
+    let mut both = Fixture::new("192.168.0.5:8787".parse().unwrap(), Some("there-token"));
+    both.state.tailnet = crate::tailscale::Tailnet::new(&both.path, 8787);
+    both.state.tailnet.live();
+    let at = "192.168.0.5:8787".parse().unwrap();
+    let (status, answer) = call_on(&both, at, "POST", "/api/peers/invite", invite).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let code = answer["code"].as_str().unwrap();
+    let links = answer["links"].as_array().unwrap();
+    let kinds: Vec<_> = links.iter().map(|link| &link["kind"]).collect();
+    assert_eq!(kinds, ["lan", "tailnet"]);
+    assert_eq!(links[0]["url"], "http://192.168.0.5:8787/");
+    for link in links {
+        let ends = format!("#tendly-pair={code}");
+        assert!(link["link"].as_str().unwrap().ends_with(&ends), "{link}");
+    }
+    assert_eq!(answer["url"], url, "the one it always was");
+    assert_eq!(answer["loopback_only"], false);
+}
+
+#[tokio::test]
+async fn a_machine_on_this_lan_is_said_to_come_back_only_over_tailscale_when_it_is_so() {
+    let (there, _, main) = proving().await;
+    let (lan, server) = serve_at(&there, 0).await;
+    let mut here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    here.state.tailnet = crate::tailscale::Tailnet::new(&here.path, 8787);
+    let (id, _) = paired(&here, &there, lan, peers::Grant::View).await;
+    // Met nowhere near, there is nothing to say of it.
+    here.state.tailnet.live();
+    assert_eq!(listed(&here).await["back_by_tailnet"], false);
+    // As if paired at its LAN address, served on loopback here.
+    here.state.peers.amend(id.parse().unwrap(), move |peer| {
+        peer.url = Some("http://192.168.0.9:1/".into());
+        peer.lan = Some(format!("http://{lan}/"));
+    });
+    let peer = listed(&here).await;
+    assert_eq!(
+        (&peer["online"], &peer["back_by_tailnet"]),
+        (&json!(true), &json!(true)),
+        "{peer}"
+    );
+    assert_eq!(peer["loopback_only"], false, "{peer}");
+    // Without Tailscale it cannot come back at all, which is another matter.
+    here.state.tailnet = crate::tailscale::Tailnet::new(&here.path, 8787);
+    assert_eq!(listed(&here).await["back_by_tailnet"], false);
+    stop(server).await;
+    stop(main).await;
+}

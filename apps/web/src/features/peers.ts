@@ -21,6 +21,10 @@ export interface Peer {
   url: string | null;
   /** What that address is; only while it answers, and not from an older server. */
   via?: "lan" | "tailnet" | "other" | null;
+  /** It said that it listens on loopback only, which is why it is reached over Tailscale. */
+  loopback_only?: boolean;
+  /** The two share a LAN, but this machine listens on loopback only: Tailscale is its only way back. */
+  back_by_tailnet?: boolean;
   /** What it may do here. */
   grant: Grant;
   /** What it lets this machine do there, as it last said. */
@@ -40,6 +44,16 @@ export interface Invite {
   code: string;
   url: string;
   expires_in: number;
+  /** The same invite at each address this machine has; not from an older server. */
+  links?: InviteLink[];
+  /** This machine listens on loopback only, so there is no LAN link. */
+  loopback_only?: boolean;
+}
+export interface InviteLink {
+  /** `page` is the address the page is open at, when it is none of the others. */
+  kind: "public" | "lan" | "tailnet" | "page";
+  url: string;
+  link: string;
 }
 export interface Discovered {
   name: string;
@@ -209,6 +223,27 @@ export function reachedAt(peer: Pick<Peer, "url" | "via">): { key: string; host:
   if (peer.via === "tailnet") return { key: "Tailscale {host}", host: url.hostname };
   return { key: "{host}", host: url.host };
 }
+/** Why a machine is reached the way it is, as keys to translate: only what the machines said themselves. */
+export function routeNotes(peer: Pick<Peer, "loopback_only" | "back_by_tailnet">): string[] {
+  const notes: string[] = [];
+  if (peer.loopback_only) notes.push("It listens on itself only, so the LAN does not reach it.");
+  if (peer.back_by_tailnet)
+    notes.push("This machine does not listen on the LAN, so that one can reach it back only over Tailscale.");
+  return notes;
+}
+/** What each link of an invite is for, as a key to translate. */
+export const INVITE_LINK_LABELS: Record<InviteLink["kind"], string> = {
+  public: "Public address",
+  lan: "On the same LAN",
+  tailnet: "Over Tailscale",
+  page: "The address open here",
+};
+/** The links of an invite; an older server gives one, and does not say what it is. */
+export const inviteLinks = (invite: Invite): (Omit<InviteLink, "kind"> & { kind?: InviteLink["kind"] })[] =>
+  invite.links?.length ? invite.links : [{ url: invite.url, link: invite.link }];
+/** Whether to say why there is no LAN link: Tailscale is all there is, as this machine listens on loopback only. */
+export const lacksLan = (invite: Invite): boolean =>
+  !!invite.loopback_only && inviteLinks(invite).every(({ kind }) => kind === "tailnet");
 /** Whether a pasted text is an invite link, its code inside, before asking the server. */
 export function looksLikeInvite(text: string): boolean {
   try {
