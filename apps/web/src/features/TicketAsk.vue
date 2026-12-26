@@ -235,4 +235,11 @@ async function copy() {
     min-height: 30px;
   }
 }
+/* A long reply is cut off at its edge, and with it what is unseen around it: it is drawn as large as a finger takes. */
+@media (max-width: 760px) {
+  .ask-option {
+    min-width: 40px;
+    min-height: 40px;
+  }
+}
 </style>

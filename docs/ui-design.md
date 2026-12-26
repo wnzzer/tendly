@@ -320,7 +320,7 @@ TENDLY_E2E_SHOTS=/tmp/interaction pnpm test:interaction
 
 页面清单取自 `router.ts`，新路由自动进入检查。新弹窗要登记到 `tests/e2e/interaction.mjs` 的 `DIALOGS`，写明怎么打开；打不开的写理由。漏登记时 `pnpm test` 会失败。改用 `InlineError` 的地方登记到 `tests/e2e/interaction.e2e.mjs` 的 `FAILURES`，写明操作、接口和服务端的值。CI 的 `input-focus` 任务每次推送也跑这项检查，和输入框聚焦检查共用一次构建。
 
-手机热区由 `styles.css` 末尾的一条规则统一补到 40×40：按钮外面加一圈看不见的 `::after`，图标和桌面布局不变。两个控件离得比这近时，在它们自己的组件里（`@media (max-width: 760px)`）留出位置，不让两圈重叠。外框 `overflow` 会剪掉这一圈，这时直接把按钮做到 40px。检查量的是手指真正点得到的范围。页面和弹窗自动进入检查；手机上另有样子的视图（抽屉、菜单、面板）登记到 `interaction.mjs` 的 `PHONE_VIEWS`；确实要更小的登记到 `SMALL` 并写理由，现在只有正文里的链接和终端接收按键的隐藏输入框。
+手机热区由 `styles.css` 末尾的一条规则统一补到 40×40：按钮外面加一圈看不见的 `::after`，图标和桌面布局不变。两个控件离得比这近时，在它们自己的组件里（`@media (max-width: 760px)`）留出位置，不让两圈重叠。外框 `overflow` 会剪掉这一圈，这时直接把按钮做到 40px（例如工单的快捷回答）。检查量的是手指真正点得到的范围。页面和弹窗自动进入检查；手机上另有样子的视图（抽屉、菜单、面板）登记到 `interaction.mjs` 的 `PHONE_VIEWS`；确实要更小的登记到 `SMALL` 并写理由，现在只有正文里的链接和终端接收按键的隐藏输入框。
 
 ## 5.1 Workspace canvas
 

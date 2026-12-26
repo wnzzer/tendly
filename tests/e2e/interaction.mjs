@@ -165,6 +165,9 @@ export const PHONE_VIEWS = [
   { name: 'a super agent', on: 'brain' },
   { name: 'its tickets', on: 'brain', open: page => page.locator('.orch-sheet-handle').click(), within: '.orch-drawer' },
   { name: 'what waits for the person', on: 'brain', open: page => page.locator('.att-toggle').click() },
+  // Last: the question stays on for what comes after it.
+  { name: 'the quick replies to a question', on: 'brain', open: async (page, { ask }) => { await ask(); await page.locator('.att-toggle').click(); await page.locator('.orch-att .ask-option').nth(3).waitFor(); }, within: '.orch-att' },
+  { name: 'the quick replies among its tickets', on: 'brain', open: async (page, { ask }) => { await ask(); await page.locator('.orch-sheet-handle').click(); await page.locator('.orch-drawer .ask-option').nth(3).waitFor(); }, within: '.orch-drawer' },
 ];
 
 // ------------------------------------------------------------- in the page

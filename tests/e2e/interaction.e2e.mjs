@@ -69,6 +69,15 @@ async function stand() {
   const shared = await browser.browser.newContext({ viewport: VIEWPORT, locale: 'zh-CN', reducedMotion: 'reduce', storageState: await browser.context.storageState() });
   return {
     gateway, browser, api, workspace, chat, others, brain, working,
+    /** A worker asks the person something that a press answers, once. */
+    async ask() {
+      const asking = async () => (await api(`/orchestrator/requirements/${working}`)).tickets[0];
+      const ticket = await asking();
+      if (ticket.last_report?.state === 'waiting') return;
+      const call = { name: 'tendly_report', arguments: { state: 'waiting', summary: 'Two ways', question: '走哪条路？', options: ['A', 'B', 'One', 'Two'], command: 'git status' } };
+      await api(`/sessions/${ticket.session_id}/conversation/message`, { id: randomUUID(), content: `tendly-call ${JSON.stringify(call)}`, target_ref: { kind: 'ticket', id: ticket.id } });
+      await until(async () => (await asking()).last_report?.state === 'waiting', 30000, 'the question');
+    },
     /** What the canvas shows. */
     async show(what = 'chat', session = chat) {
       if (what === 'task') {
