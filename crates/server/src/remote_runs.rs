@@ -1118,7 +1118,13 @@ pub(crate) async fn reconcile_after_restart(state: &AppState) -> std::result::Re
                 )?;
             }
         }
-        store.fail_unfinished_remote_starts("That machine restarted before the run had started")
+        store.fail_unfinished_remote_starts("That machine restarted before the run had started")?;
+        for id in store.runs_with_queued_messages()? {
+            if let Some(session) = store.remote_run(id)?.and_then(|run| run.session_id) {
+                fail_untaken(store, id, session)?;
+            }
+        }
+        Ok(())
     })
     .await?;
     left_behind(state);
@@ -1775,6 +1781,70 @@ async fn in_its_worktree(state: &AppState, run: &RemoteRun) -> std::result::Resu
     Ok(session.is_some_and(|session| session.checkout_path.as_deref() == worktree.to_str()))
 }
 
+/// Why a message that is still queued did not reach the client although the
+/// conversation has it: this process, or the one before, tried to hand it over
+/// and did not get to record what came of that. None when it was not tried yet,
+/// or the client went to work on it.
+fn untaken(
+    store: &tendly_persistence::Store,
+    session: SessionId,
+    sent_as: Uuid,
+) -> std::result::Result<Option<&'static str>, tendly_persistence::DbError> {
+    let sent_as = sent_as.to_string();
+    if !store.chat_submitted(session, &sent_as)? {
+        return Ok(None);
+    }
+    // Of the turns after the message last looked at, going back.
+    let (mut worked, mut failed) = (false, false);
+    let mut before = None;
+    loop {
+        let page = store.conversation_page(session, before, 200)?;
+        for event in page.events.iter().rev() {
+            match event["type"].as_str() {
+                // A client says that a turn runs before it ends it.
+                Some("turn") if event["status"] == "failed" => failed = true,
+                Some("turn") => worked = true,
+                Some("message") if event["role"] == "user" => {
+                    if event["id"] == sent_as.as_str() {
+                        return Ok(match (worked, failed) {
+                            (true, _) => None,
+                            (false, true) => Some("The client could not take it"),
+                            (false, false) => {
+                                Some("Tendly ended there before the client was known to have it")
+                            }
+                        });
+                    }
+                    (worked, failed) = (false, false);
+                }
+                _ => {}
+            }
+        }
+        match page.older {
+            Some(older) => before = Some(older),
+            None => return Ok(None),
+        }
+    }
+}
+
+/// Record the queued messages of a run that were tried and never reached the
+/// client as failed, which gives them another id to be sent again under. With
+/// the one they have, the conversation would take them for sent.
+fn fail_untaken(
+    store: &tendly_persistence::Store,
+    run: Uuid,
+    session: SessionId,
+) -> std::result::Result<(), tendly_persistence::DbError> {
+    for message in store.remote_messages(run)? {
+        if message.delivery == RemoteDelivery::Queued
+            && let Some(why) = untaken(store, session, message.sent_as)?
+        {
+            let failed = RemoteDelivery::Failed;
+            store.set_remote_delivery(run, message.message_id, failed, Some(why))?;
+        }
+    }
+    Ok(())
+}
+
 /// Give the worker the oldest message it has not had, if it can take one now.
 /// `resume` goes on with a run that was interrupted. It is good for this call
 /// alone and kept nowhere, so nothing goes on again by it after the next
@@ -1791,8 +1861,12 @@ async fn deliver_next(
     if run.state != RemoteRunState::Running || !takes() {
         return Ok(());
     }
-    let Some(next) = db(state, move |store| store.remote_messages(id))
-        .await?
+    let messages = db(state, move |store| {
+        fail_untaken(store, id, session)?;
+        store.remote_messages(id)
+    })
+    .await?;
+    let Some(next) = messages
         .into_iter()
         .find(|message| message.delivery == RemoteDelivery::Queued)
     else {
@@ -2051,6 +2125,13 @@ impl Kept {
             files: Vec::new(),
         }
     }
+
+    fn unknown_worktree() -> Self {
+        Self::new(
+            "unknown_worktree",
+            "A worktree is in the place or on the branch of this run and is not known to be the run's own, so nothing was deleted. The person at that machine can remove it",
+        )
+    }
 }
 
 /// What a run left in the repository: only what was recorded for it, which is
@@ -2137,10 +2218,7 @@ impl Remains {
             )));
         };
         if self.unclear {
-            return Ok(Some(Kept::new(
-                "unknown_worktree",
-                "A worktree is in the place or on the branch of this run and is not known to be the run's own, so nothing was deleted. The person at that machine can remove it",
-            )));
+            return Ok(Some(Kept::unknown_worktree()));
         }
         if let (Some((branch, tip)), Some(head)) = (&self.branch, head) {
             let within = ["merge-base", "--is-ancestor", tip, head];
@@ -2178,10 +2256,16 @@ impl Remains {
                     ),
                 )));
             }
+            crate::worktree_cleanup::reached("sealing", path);
             let seal = match crate::worktree_cleanup::confirmation(path).await {
                 Ok(seal) => seal,
                 Err(error) => return Ok(Some(Kept::new("failed", error.message))),
             };
+            // Another may have been put there since it was looked for. One put
+            // there from here on is not what the seal is of.
+            if seal != "missing" && !is_marked(FsPath::new(path), run.id).await {
+                return Ok(Some(Kept::unknown_worktree()));
+            }
             if let Some(directory) = self.directory() {
                 let files = uncommitted(directory).await?;
                 if !files.is_empty() {

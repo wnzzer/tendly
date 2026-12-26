@@ -1267,6 +1267,32 @@ async fn a_worktree_that_is_not_the_runs_own_is_never_deleted() {
     rig.end().await;
 }
 
+#[tokio::test]
+async fn a_worktree_put_in_the_place_of_the_runs_own_meanwhile_is_kept() {
+    let rig = Rig::new(peers::Grant::Spawn).await;
+    let repo = rig.there.path.join("repo");
+    let (run, _, head) = rig.finished("result").await;
+    let work = rig.worktree(run);
+    let branch = format!("tendly/run-{run}");
+    // Found to be the run's own, and then another one: same path, same branch,
+    // same commit and nothing in it.
+    let (at, on, from) = (work.clone(), branch.clone(), repo.clone());
+    crate::worktree_cleanup::STEPS.lock().unwrap().insert(
+        (work.to_str().unwrap().to_owned(), "sealing"),
+        Box::new(move || {
+            git(&from, &["worktree", "remove", at.to_str().unwrap()]);
+            git(&from, &["worktree", "add", "-q", at.to_str().unwrap(), &on]);
+        }),
+    );
+    let ended = rig.acknowledge(run, &head).await;
+    assert_eq!(ended["cleaned"], false, "{ended}");
+    assert_eq!(ended["kept"]["reason"], "unknown_worktree", "{ended}");
+    assert!(work.join(".git").exists());
+    assert_eq!(git(&work, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&repo, &["rev-parse", &branch]), head);
+    rig.end().await;
+}
+
 /// A pairing asked for by a machine reached at `url`.
 async fn pair_again(rig: &Rig, url: &str) {
     let code = rig.there.state.peers.invite(peers::Grant::Spawn);
@@ -1770,5 +1796,66 @@ async fn a_message_the_client_never_got_is_really_sent_again() {
     let events = state.store.conversation(session).unwrap().events;
     let times = events.iter().filter(|event| event["text"] == text).count();
     assert_eq!(times, 2, "the try that failed and the one that did not");
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn a_message_cut_off_on_its_way_to_the_client_is_not_taken_for_delivered() {
+    let database = "cut-off.sqlite";
+    let mut rig = Rig::on(peers::Grant::Spawn, Some(database)).await;
+    let (run, session, _) = rig.finished("result").await;
+    let path = format!("runs/{run}/messages");
+    // It ended before the failure was recorded with the message, or before
+    // anything was known: what the conversation has after it, and how it stands.
+    for (turn, status) in [
+        (Some("failed"), "delivery_failed"),
+        (None, "interrupted"),
+        (Some("running"), "interrupted"),
+    ] {
+        let id = Uuid::new_v4();
+        let text = format!("SIMULATE_APPROVAL {turn:?}");
+        let state = &rig.there.state;
+        state.store.queue_remote_message(run, id, &text).unwrap();
+        let system = tendly_domain::Ref::system();
+        state
+            .store
+            .submit_chat_message_from(session, &id.to_string(), &text, false, &system)
+            .unwrap();
+        if let Some(turn) = turn {
+            let turn = json!({ "type": "turn", "id": id, "status": turn });
+            crate::conversations::persist(state, session, turn)
+                .await
+                .unwrap();
+        }
+        rig.restart(database, true).await;
+        let view = rig.view(run).await;
+        assert_eq!(view["status"], status, "{view}");
+        if turn == Some("running") {
+            // The client had it: it is not to be sent again.
+            assert_eq!(view["failed_messages"], json!([]), "{view}");
+            assert_eq!(view["queued_messages"], 1);
+            continue;
+        }
+        assert_eq!(view["failed_messages"][0]["message_id"], json!(id));
+        assert_eq!(view["queued_messages"], 0);
+        // Nothing sends it by itself.
+        crate::remote_runs::deliver_queued(&rig.there.state).await;
+        assert_eq!(rig.view(run).await["status"], status);
+
+        let again = json!({ "message_id": id, "text": text, "resume": turn.is_none() });
+        let sent = rig.ok("POST", &path, again).await;
+        assert_eq!(sent["delivery"], "delivered");
+        // Only a client that got it asks for this.
+        rig.status(run, "waiting_for_approval").await;
+        rig.approve(session).await;
+        let view = rig.status(run, "finished").await;
+        assert_eq!(view["failed_messages"], json!([]));
+        let events = rig.there.state.store.conversation(session).unwrap().events;
+        let times = events.iter().filter(|event| event["text"] == text).count();
+        assert_eq!(
+            times, 2,
+            "the try that was cut off and the one that was not"
+        );
+    }
     rig.end().await;
 }
