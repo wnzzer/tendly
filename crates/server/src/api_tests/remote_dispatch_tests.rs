@@ -424,6 +424,20 @@ impl Rig {
         }
     }
 
+    /// The run's newest commit as it is kept here, on no branch.
+    fn kept(&self, run: Uuid) -> String {
+        let kept = format!("refs/tendly/in/{run}");
+        git(&self.here.path.join("repo"), &["rev-parse", &kept])
+    }
+
+    async fn until_held_up(&self, what: &str) {
+        self.until("A", "says why", |view| {
+            let why = view["remote"]["fetch_error"].as_str();
+            why.is_some_and(|why| why.contains(what))
+        })
+        .await;
+    }
+
     /// The session that stands in for the worker here, and its worktree.
     fn stand_in(&self, key: &str) -> tendly_domain::Session {
         let id = self.row(key).session_id;
@@ -1747,11 +1761,17 @@ async fn remote_dispatch_keeps_its_branch_out_of_the_clean_up() {
 
 #[tokio::test]
 async fn remote_dispatch_judges_nothing_in_the_main_directory() {
+    for deliverable in ["code", "conclusion", "file"] {
+        judged_nowhere_else(deliverable).await;
+    }
+}
+
+async fn judged_nowhere_else(deliverable: &str) {
     let mut rig = Rig::new().await;
     // True of the code before the work, so of the main directory.
     let changes = json!({ "acceptance":
         [{ "label": "None", "kind": "command", "run": "test ! -f feature.txt" }] });
-    let run = rig.sent("A", "code", changes).await;
+    let run = rig.sent("A", deliverable, changes).await;
     commit(&rig.worktree(run), "feature.txt", "good\n");
     rig.ready(run, "Done").await;
     rig.until("A", "failed", |view| {
@@ -2195,5 +2215,232 @@ async fn remote_dispatch_asks_a_machine_that_is_away_no_more_often_for_a_message
         Box::pin(crate::conversations::drain_agent_queue(&rig.here.state)).await;
         assert_eq!(ask().await, 1, "it is not due yet");
     }
+    rig.end().await;
+}
+
+// ---- Commits whose report could not be taken yet.
+
+/// A ticket in review with one commit handed in, and what is there of it: its
+/// run, its worktree here, that commit, and one more that the worker reported
+/// while the worktree here was on another branch.
+async fn second_round_held_up(rig: &mut Rig) -> (Uuid, PathBuf, String, String) {
+    let run = rig.sent("A", "code", json!({})).await;
+    let first = commit(&rig.worktree(run), "feature.txt", "good\n");
+    rig.ready(run, "Done").await;
+    rig.stage("A", "review").await;
+    let place = PathBuf::from(rig.here_worktree("A"));
+    git(&place, &["checkout", "-q", "-b", "elsewhere", &rig.base]);
+    let second = commit(&rig.worktree(run), "more.txt", "later\n");
+    rig.ready(run, "Done again").await;
+    rig.until_held_up("is on elsewhere now").await;
+    rig.steps().await;
+    // The branch stays; what came is kept at the run's own ref.
+    assert_eq!(rig.branch("A"), first);
+    assert_eq!(rig.kept(run), second);
+    assert_eq!(rig.row("A").head.as_ref(), Some(&first));
+    assert_eq!(rig.reports("A").len(), 1);
+    assert_eq!(rig.ticket("A").stage, TicketStage::Review);
+    (run, place, first, second)
+}
+
+#[tokio::test]
+async fn remote_dispatch_leaves_the_branch_while_its_worktree_is_elsewhere() {
+    let mut rig = Rig::new().await;
+    let (_, place, _, second) = second_round_held_up(&mut rig).await;
+    let branch = rig.row("A").branch;
+    git(&place, &["checkout", "-q", &branch]);
+    rig.until("A", "is taken", |view| {
+        view["last_report"]["summary"] == "Done again"
+    })
+    .await;
+    assert_eq!(rig.ticket("A").stage, TicketStage::Review);
+    assert_eq!(rig.branch("A"), second);
+    assert_eq!(git(&place, &["rev-parse", "HEAD"]), second);
+    rig.accept("A").await;
+    rig.closed("A").await;
+    assert_eq!(rig.branch("A"), second);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_delivers_the_round_that_was_accepted_and_no_later_one() {
+    let mut rig = Rig::new().await;
+    let (run, _, first, second) = second_round_held_up(&mut rig).await;
+    rig.accept("A").await;
+    assert_eq!(rig.ticket("A").stage, TicketStage::Delivered);
+    assert_eq!(rig.branch("A"), first);
+    rig.closed("A").await;
+    assert_eq!(rig.branch("A"), first);
+    let late = format!("refs/heads/tendly/late-{run}");
+    let repo = rig.here.path.join("repo");
+    assert_eq!(git(&repo, &["rev-parse", &late]), second);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_delivers_nothing_while_its_branch_is_ahead_of_the_report() {
+    let mut rig = Rig::new().await;
+    let run = rig.sent("A", "code", json!({})).await;
+    commit(&rig.worktree(run), "feature.txt", "good\n");
+    rig.ready(run, "Done").await;
+    rig.stage("A", "review").await;
+    // The worktree is switched right after the branch moved: the report is not
+    // taken, and the branch has the commits all the same.
+    let place = PathBuf::from(rig.here_worktree("A"));
+    let there = git(&place, &["rev-parse", "--show-toplevel"]);
+    let step = {
+        let place = place.clone();
+        move || {
+            git(&place, &["checkout", "-q", "-b", "elsewhere"]);
+        }
+    };
+    crate::worktree_cleanup::STEPS
+        .lock()
+        .unwrap()
+        .insert((there, "fast-forwarded"), Box::new(step));
+    let second = commit(&rig.worktree(run), "more.txt", "later\n");
+    rig.ready(run, "Done again").await;
+    rig.until_held_up("is on elsewhere now").await;
+    assert_eq!(rig.branch("A"), second);
+    assert_eq!(rig.reports("A").len(), 1);
+
+    // Not by the person, whatever they pass over, nor by itself.
+    let seen = rig.view("A").await["delivery_report"]["id"].clone();
+    for (call_to, body) in [
+        ("accept", json!({ "report_id": seen })),
+        ("accept", json!({ "report_id": seen, "force": true })),
+        ("settle", json!({ "reason": "Enough", "confirmed": true })),
+    ] {
+        let path = format!("/api/orchestrator/tickets/{}/{call_to}", rig.ids["A"]);
+        let (status, said) = call(rig.here.app(), "POST", &path, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{call_to}: {said}");
+        let why = said["error"].as_str().unwrap();
+        assert!(why.contains("their report was not taken yet"), "{why}");
+    }
+    let store = &rig.here.state.store;
+    let mut met = rig.ticket("A");
+    met.acceptance[0].met = true;
+    met.acceptance[0].status = tendly_domain::AcceptanceStatus::Passed;
+    store.update_ticket(&met).unwrap();
+    crate::orchestrator::evaluate_ticket(&rig.here.state, met.id, false)
+        .await
+        .map_err(|error| error.message)
+        .unwrap();
+    crate::orchestrator::condition_met(&rig.here.state, met.clone())
+        .await
+        .map_err(|error| error.message)
+        .unwrap();
+    assert_eq!(rig.ticket("A").stage, TicketStage::Review);
+    met.acceptance[0].met = false;
+    met.acceptance[0].status = tendly_domain::AcceptanceStatus::Pending;
+    store.update_ticket(&met).unwrap();
+
+    // Put back, the report is taken and it goes on as ever.
+    let branch = rig.row("A").branch;
+    git(&place, &["checkout", "-q", &branch]);
+    rig.until("A", "is taken", |view| {
+        view["last_report"]["summary"] == "Done again"
+    })
+    .await;
+    assert_eq!(rig.row("A").head, Some(second.clone()));
+    rig.accept("A").await;
+    assert_eq!(rig.ticket("A").stage, TicketStage::Delivered);
+    assert_eq!(rig.branch("A"), second);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_compares_the_commits_of_whatever_is_delivered() {
+    for deliverable in ["conclusion", "file"] {
+        let mut rig = Rig::new().await;
+        let acceptance = json!([
+            { "label": "Feature", "kind": "command", "run": "grep -q good feature.txt" },
+            { "label": "Looked at", "kind": "person" },
+        ]);
+        let changes = json!({ "acceptance": acceptance });
+        let run = rig.sent("A", deliverable, changes).await;
+        let place = PathBuf::from(rig.here_worktree("A"));
+        git(&place, &["checkout", "-q", "-b", "elsewhere"]);
+        let head = commit(&rig.worktree(run), "feature.txt", "good\n");
+        rig.ready(run, "Done").await;
+        rig.until_held_up("is on elsewhere now").await;
+        assert_eq!(rig.ticket("A").stage, TicketStage::Running, "{deliverable}");
+        assert_eq!(rig.branch("A"), rig.base, "{deliverable}");
+        assert!(rig.reports("A").is_empty());
+        let branch = rig.row("A").branch;
+        git(&place, &["checkout", "-q", &branch]);
+        rig.until("A", "passed its command", |view| {
+            view["acceptance"][0]["status"] == "passed"
+        })
+        .await;
+        assert_eq!(rig.ticket("A").stage, TicketStage::Review);
+        assert_eq!(git(&place, &["rev-parse", "HEAD"]), head);
+        rig.end().await;
+    }
+}
+
+#[tokio::test]
+async fn remote_dispatch_compares_the_start_of_whatever_is_delivered_without_commits() {
+    for deliverable in ["conclusion", "file"] {
+        let mut rig = Rig::new().await;
+        // True only of what someone else committed here.
+        let changes = json!({ "acceptance":
+            [{ "label": "Else", "kind": "command", "run": "test -f someone.txt" }] });
+        let run = rig.sent("A", deliverable, changes).await;
+        let place = PathBuf::from(rig.here_worktree("A"));
+        let branch = rig.row("A").branch;
+        git(&place, &["checkout", "-q", "-b", "elsewhere"]);
+        rig.ready(run, "Done").await;
+        rig.until_held_up("is on elsewhere now").await;
+        git(&place, &["checkout", "-q", &branch]);
+        let other = commit(&place, "someone.txt", "else\n");
+        rig.until_held_up(&other).await;
+        assert_eq!(rig.ticket("A").stage, TicketStage::Running, "{deliverable}");
+        assert!(rig.reports("A").is_empty());
+        git(&place, &["reset", "-q", "--hard", &rig.base]);
+        rig.until("A", "failed its command", |view| {
+            view["acceptance"][0]["status"] == "failed"
+        })
+        .await;
+        assert_eq!(rig.ticket("A").stage, TicketStage::Review);
+        rig.end().await;
+    }
+}
+
+#[tokio::test]
+async fn remote_dispatch_checks_a_report_it_has_while_the_machine_is_away() {
+    let mut rig = Rig::new().await;
+    let mut acceptance = feature();
+    let person = json!({ "label": "Looked at", "kind": "person" });
+    acceptance.as_array_mut().unwrap().push(person);
+    let changes = json!({ "acceptance": acceptance });
+    let run = rig.sent("A", "code", changes).await;
+    commit(&rig.worktree(run), "feature.txt", "good\n");
+    rig.ready(run, "Done").await;
+    let view = rig
+        .until("A", "passed its command", |view| {
+            view["acceptance"][0]["status"] == "passed"
+        })
+        .await;
+    rig.stop_there().await;
+    // Tendly ended right after it wrote the next report down.
+    let again = tendly_persistence::NewReport {
+        state: tendly_domain::ReportState::Ready,
+        summary: "Done again",
+        detail: None,
+        question: None,
+    };
+    let store = &rig.here.state.store;
+    let session = rig.row("A").session_id;
+    store
+        .add_dispatch_report(run, 1_000, session, again, None, None)
+        .unwrap();
+    let before = view["acceptance"][0]["checked_at"].clone();
+    rig.until("A", "is checked again", |view| {
+        let condition = &view["acceptance"][0];
+        condition["status"] == "passed" && condition["checked_at"] != before
+    })
+    .await;
+    assert!(store.unapplied_dispatch_reports(run).unwrap().is_empty());
     rig.end().await;
 }

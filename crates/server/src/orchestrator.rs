@@ -4997,6 +4997,9 @@ fn apply_delivery_preference(ticket: &mut Ticket, enabled: bool) -> bool {
 }
 
 async fn deliver_if_met(state: &AppState, mut ticket: Ticket) -> Result<bool, ApiError> {
+    if !crate::remote_dispatch::may_deliver(state, &ticket).await {
+        return Ok(false);
+    }
     let changed = apply_delivery_preference(&mut ticket, auto_delivery(state).await);
     if ticket.stage == TicketStage::Review && ticket_conditions_met(&ticket) {
         ticket.stage = TicketStage::Delivered;
@@ -5032,6 +5035,7 @@ async fn confirm_ticket_report(
 ) -> Result<bool, ApiError> {
     let delivered = ticket_conditions_met(&ticket);
     if delivered {
+        crate::remote_dispatch::refuse_unreported(state, &ticket).await?;
         ticket.stage = TicketStage::Delivered;
     }
     ticket.updated_at = Utc::now();
@@ -5421,6 +5425,7 @@ impl CheckedReport {
         if ticket.session_id != self.session {
             return Ok(None);
         }
+        let deliver = deliver && crate::remote_dispatch::may_deliver(state, &ticket).await;
         if deliver {
             apply_delivery_preference(&mut ticket, auto_delivery(state).await);
         }

@@ -3618,6 +3618,8 @@ export const zhCN: Readonly<Record<string, string>> = {
     "另一台机器上的工单，结果要放进这个工作树，而那边还没有结束并清理。请取消工单，或等那边结束。",
   "The result of a ticket on another machine goes to this branch, and that machine has not finished and cleaned up yet. Cancel the ticket, or wait until it is over there.":
     "另一台机器上的工单，结果要放进这个分支，而那边还没有结束并清理。请取消工单，或等那边结束。",
+  "The ticket's branch has newer commits from the other machine, and their report was not taken yet. Wait for that report; if the ticket's worktree here is on another branch, switch it back.":
+    "工单分支上已有另一台机器的新提交，但对应的汇报还没有收下。请等那份汇报；如果工单在本机的工作树切到了别的分支，请切回来。",
   "The worktree the other machine's work was brought to is gone, so the work cannot be checked here.":
     "放另一台机器成果的工作树已经不在，无法在本机检查这张工单。",
   "The machine this ticket names is no longer paired with this one. Change the ticket's machine.":

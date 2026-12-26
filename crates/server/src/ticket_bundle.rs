@@ -1221,7 +1221,7 @@ pub(crate) async fn import_result(
 ) -> Result<String> {
     branch_tip(&Repo::of(repo).await?, repo, branch).await?;
     let kept = keep_result(repo, run, base, head, bundle).await?;
-    advance_branch(repo, run, head, branch).await?;
+    advance_branch(repo, run, head, branch, None).await?;
     Ok(kept)
 }
 
@@ -1285,8 +1285,15 @@ async fn branch_tip(real: &Repo, repo: &Path, branch: &str) -> Result<String> {
 }
 
 /// The second half: fast-forward `branch` to a result that is kept, or leave it
-/// alone and say why it cannot be.
-pub(crate) async fn advance_branch(repo: &Path, run: Uuid, head: &str, branch: &str) -> Result<()> {
+/// alone and say why it cannot be. With `at`, a worktree, only while that is on
+/// the branch: it moves with it or neither does.
+pub(crate) async fn advance_branch(
+    repo: &Path,
+    run: Uuid,
+    head: &str,
+    branch: &str,
+    at: Option<&Path>,
+) -> Result<()> {
     let head = checked_oid(head)?;
     let real = Repo::of(repo).await?;
     let tip = branch_tip(&real, repo, branch).await?;
@@ -1302,15 +1309,21 @@ pub(crate) async fn advance_branch(repo: &Path, run: Uuid, head: &str, branch: &
             kept,
         });
     }
-    let listing = real.said(&["worktree", "list", "--porcelain"]).await?;
-    let checkout = parse_worktrees(&listing.text())
-        .into_iter()
-        .find(|tree| tree.branch.as_deref() == Some(branch));
+    let checkout = match at {
+        Some(path) => Some(path.to_string_lossy().into_owned()),
+        None => {
+            let listing = real.said(&["worktree", "list", "--porcelain"]).await?;
+            parse_worktrees(&listing.text())
+                .into_iter()
+                .find(|tree| tree.branch.as_deref() == Some(branch))
+                .map(|tree| tree.path)
+        }
+    };
     let moved = if let Some(checkout) = checkout {
-        crate::worktree_cleanup::reached("fast-forwarding", &checkout.path);
+        crate::worktree_cleanup::reached("fast-forwarding", &checkout);
         // A merge moves whatever is checked out there, so what was found is
         // looked at once more right before it.
-        if let Some(reason) = moved_on(Path::new(&checkout.path), branch, &tip).await? {
+        if let Some(reason) = moved_on(Path::new(&checkout), branch, &tip).await? {
             return Err(BundleError::BranchBlocked {
                 branch: branch.to_owned(),
                 reason,
@@ -1320,7 +1333,7 @@ pub(crate) async fn advance_branch(repo: &Path, run: Uuid, head: &str, branch: &
         // Merging there moves the files with the branch, and refuses to write
         // over anything uncommitted, untracked or ignored.
         run_in(
-            Path::new(&checkout.path),
+            Path::new(&checkout),
             &[
                 "merge",
                 "--ff-only",
@@ -1357,6 +1370,37 @@ pub(crate) async fn advance_branch(repo: &Path, run: Uuid, head: &str, branch: &
         });
     }
     Ok(())
+}
+
+/// Whether `branch` has commits that are kept for a run and are not in
+/// `known`, the last of its commits that were reported here.
+pub(crate) async fn ahead_of_report(
+    repo: &Path,
+    run: Uuid,
+    branch: &str,
+    known: &str,
+) -> Result<bool> {
+    let known = checked_oid(known)?;
+    let real = Repo::of(repo).await?;
+    let mut tips = Vec::new();
+    for name in [
+        format!("refs/tendly/in/{run}^{{commit}}"),
+        format!("refs/heads/{branch}^{{commit}}"),
+    ] {
+        let tip = real
+            .run(&["rev-parse", "--verify", "--quiet", &name])
+            .await?;
+        if !tip.ok {
+            return Ok(false);
+        }
+        tips.push(tip.text());
+    }
+    if tips.iter().any(|tip| tip == known) {
+        return Ok(false);
+    }
+    // The newest of the run's commits that the branch has.
+    let shared = real.run(&["merge-base", &tips[0], &tips[1]]).await?;
+    Ok(shared.ok && !real.is_ancestor(&shared.text(), known).await?)
 }
 
 /// What a worktree is at, if not at `tip` on `branch` any more.

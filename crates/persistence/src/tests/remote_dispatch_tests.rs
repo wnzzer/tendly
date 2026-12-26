@@ -120,7 +120,7 @@ fn a_report_from_elsewhere_is_taken_once_and_stays_until_it_is_applied() {
     let (row, session) = fixture(&store);
     let take = |remote, state| {
         store
-            .add_dispatch_report(row.run_id, remote, session, news(state, None), None)
+            .add_dispatch_report(row.run_id, remote, session, news(state, None), None, None)
             .unwrap()
     };
     let first = take(41, ReportState::Progress).unwrap();
@@ -136,6 +136,7 @@ fn a_report_from_elsewhere_is_taken_once_and_stays_until_it_is_applied() {
             session,
             news(ReportState::Waiting, Some("A?")),
             Some(&ask),
+            None,
         )
         .unwrap()
         .unwrap();
@@ -163,6 +164,7 @@ fn a_report_from_elsewhere_is_taken_once_and_stays_until_it_is_applied() {
                 41,
                 session,
                 news(ReportState::Ready, None),
+                None,
                 None
             )
             .unwrap()
@@ -179,6 +181,20 @@ fn a_report_from_elsewhere_is_taken_once_and_stays_until_it_is_applied() {
     let numbers: Vec<i64> = waiting().into_iter().map(|(remote, _)| remote).collect();
     assert_eq!(numbers, [41, 43, 45]);
     assert_eq!(waiting()[0].1, first.id);
+    // The commit goes with the report that brings it, and stays with one that
+    // brings none; a report that is here already moves neither.
+    let head = || store.remote_dispatch(row.run_id).unwrap().unwrap().head;
+    let before = head();
+    let add = |remote, head| {
+        let ready = news(ReportState::Ready, None);
+        let added = store.add_dispatch_report(row.run_id, remote, session, ready, None, head);
+        store.dispatch_report_applied(row.run_id, remote).unwrap();
+        added.unwrap().is_some()
+    };
+    assert!(!add(41, Some("c1")));
+    assert_eq!(head(), before);
+    assert!(add(46, Some("c1")) && head().as_deref() == Some("c1"));
+    assert!(add(47, None) && head().as_deref() == Some("c1"));
     // Known by its run and number, applied or not.
     assert!(store.has_dispatch_report(row.run_id, 41).unwrap());
     assert!(!store.has_dispatch_report(row.run_id, 9999).unwrap());
@@ -313,7 +329,14 @@ fn dispatches_come_with_an_upgrade_from_52_and_outlive_a_restart() {
         .queue_dispatch_message(row.run_id, message, "Go on")
         .unwrap();
     store
-        .add_dispatch_report(row.run_id, 1, session, news(ReportState::Ready, None), None)
+        .add_dispatch_report(
+            row.run_id,
+            1,
+            session,
+            news(ReportState::Ready, None),
+            None,
+            None,
+        )
         .unwrap();
 
     connection = store.connection.into_inner().unwrap();

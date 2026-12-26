@@ -403,15 +403,15 @@ pub async fn session_cwd(state: &AppState, session: &Session) -> Result<PathBuf>
 }
 
 /// The directory a ticket's work is judged in: its worker's. A worker on another
-/// machine has none here but the worktree its code is brought to. Without that
-/// nothing can be judged; the workspace directory does not have the work.
+/// machine has none here but the worktree its commits are brought to, whatever
+/// the ticket delivers. Without that nothing can be judged; the workspace
+/// directory does not have the work.
 pub(crate) async fn work_cwd(
     state: &AppState,
     ticket: &tendly_domain::Ticket,
     worker: &Session,
 ) -> Result<PathBuf> {
     if ticket.machine.is_some()
-        && ticket.deliverable == tendly_domain::Deliverable::Code
         && ticket.stage != tendly_domain::TicketStage::Delivered
         && worker.checkout_path.is_none()
     {

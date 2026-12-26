@@ -127,6 +127,8 @@ async fn follow(state: &AppState, row: &mut RemoteDispatch) -> Result<Polled> {
         Ok(view) => view,
         Err(trouble) => {
             let polled = missed(state, row, trouble).await?;
+            // What a report here still asks for needs no other machine.
+            catch_up(state, row).await?;
             tell(state, row, false).await?;
             return Ok(polled);
         }
@@ -432,13 +434,16 @@ impl Taken {
         self
     }
 
-    /// Into the ledger, once. The question goes with what it offers, except for
-    /// a check: no command of the other machine's is run here.
+    /// Into the ledger, once, with the commit its work is at. The question goes
+    /// with what it offers, except for a check: no command of the other
+    /// machine's is run here.
     async fn store(
         self,
         state: &AppState,
         row: &mut RemoteDispatch,
+        head: Option<String>,
     ) -> Result<Option<AgentReport>> {
+        let at = head.clone();
         let (run, session, id) = (row.run_id, row.session_id, self.id);
         let stored = db(state, move |store| {
             let ask = NewAsk {
@@ -457,9 +462,13 @@ impl Taken {
                     question: self.question.as_deref(),
                 },
                 self.question.is_some().then_some(&ask),
+                at.as_deref(),
             )
         })
         .await?;
+        if stored.is_some() && head.is_some() {
+            row.head = head;
+        }
         row.cursor = row.cursor.max(id);
         Ok(stored)
     }
@@ -486,6 +495,18 @@ async fn next_reports(
     Ok((found, more))
 }
 
+/// Do what follows from the reports that are here and was not done: Tendly
+/// ended in between. Whether there was any.
+async fn catch_up(state: &AppState, row: &RemoteDispatch) -> Result<bool> {
+    let run = row.run_id;
+    let unapplied = db(state, move |store| store.unapplied_dispatch_reports(run)).await?;
+    let any = !unapplied.is_empty();
+    for (id, report) in unapplied {
+        apply(state, row, id, report.state).await?;
+    }
+    Ok(any)
+}
+
 /// Take the reports that are not here yet, oldest first. A ready one whose
 /// code cannot be had stops the line: it, and all after it, are asked for again.
 async fn take_reports(
@@ -494,11 +515,7 @@ async fn take_reports(
     changed: &mut bool,
 ) -> Result<std::result::Result<(), Trouble>> {
     let run = row.run_id;
-    let unapplied = db(state, move |store| store.unapplied_dispatch_reports(run)).await?;
-    for (id, report) in unapplied {
-        apply(state, row, id, report.state).await?;
-        *changed = true;
-    }
+    *changed |= catch_up(state, row).await?;
     loop {
         let (found, more) = match next_reports(state, row).await {
             Ok(page) => page,
@@ -515,7 +532,7 @@ async fn take_reports(
                 continue;
             }
             if kind != ReportState::Ready {
-                report.store(state, row).await?;
+                report.store(state, row, None).await?;
                 apply(state, row, id, kind).await?;
                 continue;
             }
@@ -581,13 +598,15 @@ async fn take_ready(state: &AppState, row: &mut RemoteDispatch, report: Taken) -
         let change = CHANGES.lock().await;
         let ticket = ticket_of(state, row.ticket_id).await?;
         if let Some(ticket) = ticket.as_ref().filter(|ticket| open(row, ticket)) {
-            if let Err(why) = bring_in(state, row, ticket, head).await? {
+            if let Err(why) = bring_in(state, row, ticket, head.as_deref()).await? {
                 return Ok(Readied::Later(why));
             }
+            let paths = scheduler::ready_paths_held(state, row.session_id).await?;
+            // From the moment the branch moved to here, `unreported` keeps the
+            // ticket from being delivered with it.
+            report.store(state, row, head).await?;
             row.fetch_error = None;
             save(state, row).await?;
-            let paths = scheduler::ready_paths_held(state, row.session_id).await?;
-            report.store(state, row).await?;
             let ready = scheduler::ready_transition(state, row.session_id, &paths).await?;
             drop(change);
             Box::pin(scheduler::reported(
@@ -621,50 +640,41 @@ async fn take_ready(state: &AppState, row: &mut RemoteDispatch, report: Taken) -
 /// Take a ready report as news only.
 async fn told(state: &AppState, row: &mut RemoteDispatch, report: Taken, why: &str) -> Result<()> {
     let id = report.id;
-    report.told_only(why).store(state, row).await?;
+    report.told_only(why).store(state, row, None).await?;
     save(state, row).await?;
     apply(state, row, id, ReportState::Progress).await
 }
 
-/// Move the ticket's branch to a run's result, and see that the worktree the
-/// work is judged in is at it. `Err` says what is in the way. Call it under
-/// `CHANGES`.
+/// Move the ticket's branch to a run's result, together with the worktree it is
+/// judged in, whatever the ticket delivers. The branch moves only while that
+/// worktree is on it; without a result both have to be at the start. `Err` says
+/// what is in the way. Call it under `CHANGES`.
 async fn bring_in(
     state: &AppState,
-    row: &mut RemoteDispatch,
+    row: &RemoteDispatch,
     ticket: &Ticket,
-    head: Option<String>,
+    head: Option<&str>,
 ) -> Result<std::result::Result<(), String>> {
-    if let Some(head) = &head {
+    let session = crate::session_record(state, row.session_id).await?;
+    let place = match crate::checkouts::work_cwd(state, ticket, &session).await {
+        Ok(place) => place,
+        Err(error) => return Ok(Err(error.message)),
+    };
+    let (run, branch) = (row.run_id, &row.branch);
+    if let Some(head) = head {
         let repo = crate::root(state, row.workspace_id).await?;
-        let moved = ticket_bundle::advance_branch(&repo, row.run_id, head, &row.branch).await;
+        let moved = ticket_bundle::advance_branch(&repo, run, head, branch, Some(&place)).await;
         if let Err(error) = moved {
             return Ok(Err(error.to_string()));
         }
+        crate::worktree_cleanup::reached("fast-forwarded", &place.to_string_lossy());
     }
-    if ticket.deliverable == tendly_domain::Deliverable::Code {
-        let session = row.session_id;
-        let path = db(state, move |store| store.get_session(session))
-            .await?
-            .and_then(|session| session.checkout_path);
-        let Some(path) = path else {
-            return Ok(Err(format!(
-                "the worktree of branch {} on this machine is gone",
-                row.branch
-            )));
-        };
-        let at = head.as_ref().unwrap_or(&row.base_commit);
-        let there = ticket_bundle::moved_on(std::path::Path::new(&path), &row.branch, at).await;
-        match there {
-            Ok(None) => {}
-            Ok(Some(why)) => return Ok(Err(format!("{why}; the work is judged there"))),
-            Err(error) => return Ok(Err(error.to_string())),
-        }
-    }
-    if head.is_some() {
-        row.head = head;
-    }
-    Ok(Ok(()))
+    let at = head.unwrap_or(&row.base_commit);
+    Ok(match ticket_bundle::moved_on(&place, branch, at).await {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) => Err(format!("{why}; the work is judged there")),
+        Err(error) => Err(error.to_string()),
+    })
 }
 
 /// What follows from a report that is in the ledger. Done again when Tendly
@@ -970,7 +980,7 @@ async fn wind_up(
         for report in found {
             let id = report.id;
             let report = report.told_only("Reported after the ticket was over.");
-            report.store(state, row).await?;
+            report.store(state, row, None).await?;
             db(state, move |store| store.dispatch_report_applied(run, id)).await?;
         }
         if !more {
@@ -1075,7 +1085,7 @@ async fn keep_late(
     let own = format!("refs/heads/{}", row.branch);
     let exists = git(&repo, &["show-ref", "--verify", &own]).await.is_ok();
     let put = if exists && !delivered {
-        ticket_bundle::advance_branch(&repo, row.run_id, &head, &row.branch)
+        ticket_bundle::advance_branch(&repo, row.run_id, &head, &row.branch, None)
             .await
             .map_err(|error| error.to_string())
     } else {
@@ -1108,7 +1118,7 @@ async fn put_beside(
         let from = row.head.as_ref().unwrap_or(&row.base_commit);
         git(&repo, &["update-ref", &there, from, ""]).await?;
     }
-    if let Err(error) = ticket_bundle::advance_branch(&repo, row.run_id, &head, &late).await {
+    if let Err(error) = ticket_bundle::advance_branch(&repo, row.run_id, &head, &late, None).await {
         return Ok(Err(error.to_string()));
     }
     row.head = Some(head);

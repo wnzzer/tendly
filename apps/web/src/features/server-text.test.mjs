@@ -39,6 +39,7 @@ test("the reasons a ticket is not restarted are said in the page's language", ()
     "The result of a ticket on another machine goes to this worktree, and that machine has not finished and cleaned up yet. Cancel the ticket, or wait until it is over there.",
     "The result of a ticket on another machine goes to this branch, and that machine has not finished and cleaned up yet. Cancel the ticket, or wait until it is over there.",
     "The worktree the other machine's work was brought to is gone, so the work cannot be checked here.",
+    "The ticket's branch has newer commits from the other machine, and their report was not taken yet. Wait for that report; if the ticket's worktree here is on another branch, switch it back.",
     "The machine this ticket names is no longer paired with this one. Change the ticket's machine.",
   ])
     assert.match(serverText(reason, zh), /工单/);

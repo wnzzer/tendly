@@ -470,6 +470,45 @@ pub(crate) const WORKTREE_KEPT: &str = "The result of a ticket on another machin
 
 const BRANCH_KEPT: &str = "The result of a ticket on another machine goes to this branch, and that machine has not finished and cleaned up yet. Cancel the ticket, or wait until it is over there.";
 
+/// Whether the ticket's branch has commits of its run whose report is not in the
+/// ledger: something came in between when they were brought in (`take_ready`).
+/// What was accepted or checked so far is not what is there then. Call it under
+/// `CHANGES`.
+async fn unreported(state: &AppState, ticket: &Ticket) -> Result<bool> {
+    if ticket.machine.is_none() {
+        return Ok(false);
+    }
+    let id = ticket.id;
+    let Some(row) = db(state, move |store| store.remote_dispatch_of_ticket(id)).await? else {
+        return Ok(false);
+    };
+    let repo = crate::root(state, row.workspace_id).await?;
+    let known = row.head.as_ref().unwrap_or(&row.base_commit);
+    Ok(crate::ticket_bundle::ahead_of_report(&repo, row.run_id, &row.branch, known).await?)
+}
+
+/// Refuse to deliver a ticket with commits nobody was told of.
+pub(crate) async fn refuse_unreported(state: &AppState, ticket: &Ticket) -> Result<()> {
+    if unreported(state, ticket).await? {
+        return Err(ApiError::conflict(UNREPORTED));
+    }
+    Ok(())
+}
+
+/// The same for a ticket that would be delivered by itself: it waits, also when
+/// that cannot be told.
+pub(crate) async fn may_deliver(state: &AppState, ticket: &Ticket) -> bool {
+    match unreported(state, ticket).await {
+        Ok(unreported) => !unreported,
+        Err(error) => {
+            tracing::warn!(ticket = %ticket.id, "a ticket is not delivered by itself: {}", error.message);
+            false
+        }
+    }
+}
+
+const UNREPORTED: &str = "The ticket's branch has newer commits from the other machine, and their report was not taken yet. Wait for that report; if the ticket's worktree here is on another branch, switch it back.";
+
 // ---- What is shown.
 
 /// What the other machine's status reads as for a session of this one.

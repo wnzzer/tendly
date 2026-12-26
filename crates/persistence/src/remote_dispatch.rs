@@ -305,7 +305,8 @@ impl Store {
     }
 
     /// Take a report of a run into the ledger, once: `None` when it is here
-    /// already. The cursor moves with it.
+    /// already. The cursor moves with it, and so does `head`, the commit its
+    /// work is at: neither is ever there without the other.
     pub fn add_dispatch_report(
         &self,
         run: Uuid,
@@ -313,6 +314,7 @@ impl Store {
         session: SessionId,
         report: NewReport<'_>,
         ask: Option<&NewAsk<'_>>,
+        head: Option<&str>,
     ) -> Result<Option<AgentReport>> {
         let mut connection = self.connection.lock().expect("sqlite lock");
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -331,8 +333,8 @@ impl Store {
             params![run.to_string(), remote_id, stored.id],
         )?;
         tx.execute(
-            "UPDATE remote_dispatches SET cursor=max(cursor,?2) WHERE run_id=?1",
-            params![run.to_string(), remote_id],
+            "UPDATE remote_dispatches SET cursor=max(cursor,?2),head=coalesce(?3,head) WHERE run_id=?1",
+            params![run.to_string(), remote_id, head],
         )?;
         tx.commit()?;
         Ok(Some(stored))
