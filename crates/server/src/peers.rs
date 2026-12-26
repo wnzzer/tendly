@@ -176,10 +176,21 @@ struct Inner {
     lines: peer_route::Lines,
     /// The app itself, which `peer_proxy` hands what it lets through to.
     app: std::sync::OnceLock<Router>,
+    /// An address a test has [`Peers::via`] call the tailnet's: it has no
+    /// tailnet to reach a machine over.
+    #[cfg(test)]
+    as_tailnet: std::sync::OnceLock<String>,
 }
 
 #[derive(Clone, Default)]
 pub struct Peers(Arc<Inner>);
+
+#[cfg(test)]
+impl Peers {
+    pub(crate) fn take_as_tailnet(&self, base: String) {
+        self.0.as_tailnet.set(base).expect("set once");
+    }
+}
 
 fn secret(prefix: &str) -> String {
     format!(
@@ -439,6 +450,10 @@ impl Peers {
 
     /// What to call the way it is reached.
     fn via(&self, peer: &Peer, base: &str) -> &'static str {
+        #[cfg(test)]
+        if self.0.as_tailnet.get().is_some_and(|stands| stands == base) {
+            return "tailnet";
+        }
         // A name on the LAN is one all the same: it was met there.
         match peer_route::kind(base) {
             "other" if self.lines().met_at(peer.id, base) => "lan",

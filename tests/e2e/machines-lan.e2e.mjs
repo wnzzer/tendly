@@ -288,7 +288,7 @@ test('on Tailscale alone, the invite says why it has no LAN link, and the list t
     const page = await machinesPage(browser, alone);
     const { side, links } = await inviteOn(page);
     assert.deepEqual(links.map(([kind]) => kind), ['经 Tailscale']);
-    assert.match(await side.locator('.machine-no-lan').innerText(), /只监听本机[\s\S]*lan = true[\s\S]*tendly --lan[\s\S]*会话/);
+    assert.match(await side.locator('.machine-no-lan').innerText(), /只监听本机[\s\S]*lan = true[\s\S]*系统终端[\s\S]*tendly restart[\s\S]*tendly --lan[\s\S]*会话/);
     await fitsPhones(page);
     await shoot(page, 'invite-tailscale-only', side);
 
@@ -296,7 +296,7 @@ test('on Tailscale alone, the invite says why it has no LAN link, and the list t
     await page.locator('.pair-address input').fill(link);
     await page.locator('.pair-go').click();
     const row = await rowSaying(page, 'box-there', /可访问/);
-    assert.match(await row.innerText(), /对方只能经 Tailscale 连回这台机器/);
+    assert.match(await row.innerText(), /对方要连回这台机器，只能经 Tailscale/);
     await page.evaluate(() => document.querySelector('.machine-row').scrollIntoView({ block: 'center' }));
     await shoot(page, 'list-back-by-tailscale');
   } finally { await browser.close(); await alone.stop(); }

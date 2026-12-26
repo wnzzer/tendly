@@ -280,6 +280,6 @@ test("an invite shows every link it came with, and says why there is no LAN one"
 test("why a machine is reached over Tailscale is said only when it is known", () => {
   const said = peer => routeNotes(peer).map(note => zhCN[note]);
   assert.deepEqual(said({ loopback_only: true, back_by_tailnet: false }), ["它只监听本机，内网连不到。"]);
-  assert.deepEqual(said({ back_by_tailnet: true }), ["这台机器没有监听内网，对方只能经 Tailscale 连回这台机器。"]);
+  assert.deepEqual(said({ back_by_tailnet: true }), ["这台机器没有监听内网，对方要连回这台机器，只能经 Tailscale。"]);
   assert.deepEqual(said({}), []);
 });

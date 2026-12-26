@@ -1301,3 +1301,53 @@ async fn a_machine_on_this_lan_is_said_to_come_back_only_over_tailscale_when_it_
     stop(server).await;
     stop(main).await;
 }
+
+#[tokio::test]
+async fn a_listing_says_that_a_machine_listens_on_itself_only_when_it_said_so() {
+    let listener = listen(SocketAddr::from(([127, 0, 0, 1], 0))).await;
+    let address = listener.local_addr().unwrap();
+    // On loopback only, and served with the channel its word is proved on.
+    let there = Fixture::new(address, Some("there-token"));
+    let app = crate::peer_route::listening(there.app());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    paired(&here, &there, address, peers::Grant::View).await;
+    here.state.peers.take_as_tailnet(only(&here).url.unwrap());
+    let peer = listed(&here).await;
+    assert_eq!(
+        (&peer["online"], &peer["via"]),
+        (&json!(true), &json!("tailnet")),
+        "{peer}"
+    );
+    assert_eq!(
+        (&peer["loopback_only"], &peer["back_by_tailnet"]),
+        (&json!(true), &json!(false)),
+        "{peer}"
+    );
+    stop(server).await;
+}
+
+#[tokio::test]
+async fn an_invite_spent_through_one_link_is_spent_for_the_others() {
+    let (mut there, address) = serve(Some("there-token")).await;
+    there.state.tailnet = crate::tailscale::Tailnet::new(&there.path, address.port());
+    there.state.tailnet.live();
+    let body = json!({ "grant": "view", "origin": "http://192.168.0.9:8787" });
+    let (status, invite) = call_on(&there, address, "POST", "/api/peers/invite", body).await;
+    assert_eq!(status, StatusCode::OK, "{invite}");
+    let links = invite["links"].as_array().unwrap();
+    assert_eq!(links.len(), 2, "{invite}");
+    // Neither address leads anywhere in a test: each link's code is used here.
+    let mut answers = Vec::new();
+    for link in links {
+        let (_, code) = link["link"].as_str().unwrap().split_once('#').unwrap();
+        let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+        let body = json!({ "invite": format!("http://{address}/#{code}"), "grant": "view" });
+        let (status, answer) = call(here.app(), "POST", "/api/peers", body).await;
+        answers.push((status.is_success(), answer));
+    }
+    assert!(answers[0].0 && !answers[1].0, "{answers:?}");
+    let refused = answers[1].1["error"].as_str().unwrap();
+    assert!(refused.contains("invite"), "{refused}");
+    assert_eq!(there.state.peers.list().len(), 1);
+}

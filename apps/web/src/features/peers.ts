@@ -23,7 +23,7 @@ export interface Peer {
   via?: "lan" | "tailnet" | "other" | null;
   /** It said that it listens on loopback only, which is why it is reached over Tailscale. */
   loopback_only?: boolean;
-  /** The two share a LAN, but this machine listens on loopback only: Tailscale is its only way back. */
+  /** The two share a LAN, but this machine listens on loopback only: Tailscale is the only way back there may be. */
   back_by_tailnet?: boolean;
   /** What it may do here. */
   grant: Grant;
@@ -228,7 +228,9 @@ export function routeNotes(peer: Pick<Peer, "loopback_only" | "back_by_tailnet">
   const notes: string[] = [];
   if (peer.loopback_only) notes.push("It listens on itself only, so the LAN does not reach it.");
   if (peer.back_by_tailnet)
-    notes.push("This machine does not listen on the LAN, so that one can reach it back only over Tailscale.");
+    notes.push(
+      "This machine does not listen on the LAN, so for that one to connect back to it, Tailscale is the only way.",
+    );
   return notes;
 }
 /** What each link of an invite is for, as a key to translate. */

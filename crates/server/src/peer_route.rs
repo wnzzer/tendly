@@ -150,14 +150,18 @@ pub(crate) fn local_ip(to: IpAddr) -> Option<IpAddr> {
 
 /// Interfaces of tunnels, containers and virtual machines on this one: another
 /// machine on the network reaches none of their addresses.
-const VIRTUAL: [&str; 14] = [
+const VIRTUAL: [&str; 23] = [
     "docker",
-    "br-",
+    "podman",
+    "lxc",
+    "lxd",
     "bridge",
     "veth",
     "virbr",
     "vmnet",
     "vboxnet",
+    "vmware",
+    "virtualbox",
     "cni",
     "flannel",
     "utun",
@@ -165,7 +169,30 @@ const VIRTUAL: [&str; 14] = [
     "tap",
     "wg",
     "tailscale",
+    "ppp",
+    "ipsec",
+    "nordlynx",
+    "zt",
+    "zerotier",
 ];
+
+/// Whether an interface of this name is one of those.
+fn is_virtual(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    // Windows: an external Hyper-V switch is where this machine's LAN address
+    // is; the switches Hyper-V, WSL and Docker make for themselves are not.
+    if let Some(switch) = name.strip_prefix("vethernet (") {
+        return ["default switch", "wsl", "dockernat", "nat)"]
+            .iter()
+            .any(|own| switch.starts_with(own));
+    }
+    // Docker names a network's bridge `br-` and 12 hex digits; `br-lan` and the
+    // like are real ones.
+    let docker = name
+        .strip_prefix("br-")
+        .is_some_and(|id| id.len() == 12 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    docker || VIRTUAL.iter().any(|prefix| name.starts_with(prefix))
+}
 
 /// This server's address on the LAN when no other machine there is known yet,
 /// as for an invite; `None` when it does not listen on one.
@@ -192,12 +219,9 @@ fn pick_lan<'a>(
     own: impl Iterator<Item = (&'a str, IpAddr)>,
     out: Option<IpAddr>,
 ) -> Option<IpAddr> {
-    own.filter(|(name, ip)| {
-        let name = name.to_ascii_lowercase();
-        is_lan(*ip) && !VIRTUAL.iter().any(|virt| name.starts_with(virt))
-    })
-    .map(|(_, ip)| ip)
-    .min_by_key(|ip| (Some(*ip) != out, ip.is_ipv6(), *ip))
+    own.filter(|(name, ip)| is_lan(*ip) && !is_virtual(name))
+        .map(|(_, ip)| ip)
+        .min_by_key(|ip| (Some(*ip) != out, ip.is_ipv6(), *ip))
 }
 
 fn local_toward(base: &str) -> Option<IpAddr> {
@@ -991,6 +1015,70 @@ mod tests {
         assert_eq!(pick(Some("10.8.0.2")), Some(ip("192.168.0.5")), "a VPN");
         assert_eq!(pick(Some("100.64.0.1")), Some(ip("192.168.0.5")));
         assert_eq!(pick_lan(own[..4].iter().copied(), None), None);
+    }
+
+    #[test]
+    fn no_interface_of_a_tunnel_or_a_virtual_machine_gives_the_lan_address() {
+        let vpn: IpAddr = "10.8.0.2".parse().unwrap();
+        let lan: IpAddr = "192.168.0.5".parse().unwrap();
+        // Whether an address on `name` is taken, going out from it or not.
+        let taken = |name: &str| {
+            let alone = pick_lan([(name, vpn)].into_iter(), Some(vpn));
+            let beside = pick_lan([(name, vpn), ("en0", lan)].into_iter(), Some(vpn));
+            assert_eq!(
+                beside,
+                Some(if alone.is_some() { vpn } else { lan }),
+                "{name}"
+            );
+            alone.is_some()
+        };
+        for name in [
+            "ppp0",
+            "ipsec0",
+            "nordlynx",
+            "ztabcd1234",
+            "ZeroTier One [abcdef]",
+            "wg0",
+            "tun0",
+            "tap0",
+            "utun4",
+            "Tailscale",
+            "docker0",
+            "br-0123456789ab",
+            "podman0",
+            "cni-podman0",
+            "lxcbr0",
+            "lxdbr0",
+            "virbr0",
+            "veth1a2b3c4",
+            "vethXy12Ab",
+            "bridge100",
+            "vmnet8",
+            "VMware Network Adapter VMnet8",
+            "VirtualBox Host-Only Network",
+            "vEthernet (Default Switch)",
+            "vEthernet (WSL)",
+            "vEthernet (WSL (Hyper-V firewall))",
+            "vEthernet (DockerNAT)",
+            "vEthernet (nat)",
+        ] {
+            assert!(!taken(name), "{name}");
+        }
+        for name in [
+            "eth0",
+            "enp3s0",
+            "wlan0",
+            "br0",
+            "br-lan",
+            "br-guest",
+            "Ethernet",
+            "Wi-Fi",
+            "以太网",
+            "vEthernet (External Switch)",
+            "vEthernet (外部交换机)",
+        ] {
+            assert!(taken(name), "{name}");
+        }
     }
 
     #[test]

@@ -952,7 +952,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
           <p v-if="lacksLan(invite)" class="machine-hint machine-no-lan">
             {{
               t(
-                "There is no LAN link, as this machine listens on itself only. To have one, put lan = true in config.toml in the state directory (~/.tendly unless set otherwise) and restart Tendly; where it is not installed as a service, stopping it and starting it with tendly --lan does as well. A restart stops the sessions that are running.",
+                "There is no LAN link, as this machine listens on itself only. To have one, put lan = true in config.toml in the state directory (~/.tendly unless set otherwise), then run tendly restart in a terminal of that machine itself, not in one opened in Tendly; where it is not installed as a service, stopping it and starting it there with tendly --lan does as well. A restart stops the sessions that are running.",
               )
             }}
           </p>
