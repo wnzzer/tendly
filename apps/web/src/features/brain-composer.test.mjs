@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { brainCandidates, brainTargets, choiceStands } from "./brain-targets.ts";
+import { brainCandidates, brainTargets, choiceStands, replyTo } from "./brain-targets.ts";
 import { brainReceipts, deliveryToast, withBrainReceipts, withdrawable } from "./brain-delivery.ts";
 
 const at = minutes => new Date(Date.UTC(2026, 11, 1, 0, minutes)).toISOString();
@@ -180,8 +180,49 @@ test("an explicit choice of a ticket lapses once the brain speaks after it", () 
   assert.equal(choiceStands({ value: "ticket:tz", brainTurn: "" }, "a1"), false, "its first words count");
   // Choosing the super agent itself never lapses.
   assert.equal(choiceStands({ value: "", brainTurn: "a1" }, "a2"), true);
-  // Written before another message was sent on to the brain: its reply is not to these words.
-  assert.equal(choiceStands({ value: "ticket:tz", brainTurn: "a1", held: true }, "a2"), true);
+});
+
+const said = (id, role = "assistant", extra) => ({ type: "message", id, role, text: id, ...extra });
+const turn = (id, status = "running") => ({ type: "turn", id, status });
+const steered = id => said(id, "user", { steered: true });
+
+test("a choice held for a message sent on to the brain stands through the reply to it, and no further", () => {
+  const held = { value: "ticket:tz", brainTurn: "a1", held: ["m1"] },
+    stands = (events, last) => choiceStands(held, last, [replyTo(events, "m1")]);
+  const before = [turn("m0"), said("a1"), turn("m0", "completed")],
+    asked = [...before, said("m1", "user"), turn("m1")],
+    answered = [...asked, said("a2"), said("a3"), turn("m1", "completed")];
+  assert.equal(stands([...before, turn("r1"), said("a2"), turn("r1", "completed")], "a2"), true, "not there yet");
+  assert.equal(stands([...asked, said("a2")], "a2"), true, "being answered");
+  assert.equal(stands(answered, "a3"), true, "answered");
+  assert.equal(stands([...answered, said("m2", "user"), turn("m2"), said("a4")], "a4"), false, "something else");
+  // Nothing was said to it: what is said next is no reply to it either.
+  const silent = [...asked, turn("m1", "failed")];
+  assert.equal(stands([...silent, turn("m2"), said("a2")], "a2"), false);
+});
+
+test("the reply to a message read into a running turn ends with the turn that read it", () => {
+  const into = [turn("m0"), said("a1"), steered("s1"), steered("m1"), said("a2"), turn("m0", "completed")];
+  assert.deepEqual(replyTo(into, "m1"), { over: true, last: "a2" });
+  // Left unread, it is a turn of its own, or goes along with the one left before it.
+  for (const opened of ["m1", "s1"]) {
+    const next = [...into, turn(opened), said("a3")];
+    assert.deepEqual(replyTo(next, "m1"), { over: false, last: "a3" }, opened);
+    assert.deepEqual(replyTo([...next, turn(opened, "completed"), said("a4")], "m1"), { over: true, last: "a3" });
+  }
+  // A client that went away never ends its turn.
+  assert.equal(replyTo([steered("m1"), { type: "exit" }], "m1").over, true);
+  assert.equal(replyTo([steered("m1"), turn("m2"), said("a5")], "m1").over, true);
+});
+
+test("a message further back than what is read was answered, by the turn of its id if that ends here", () => {
+  assert.deepEqual(replyTo([], "m1"), { over: false, last: undefined });
+  assert.deepEqual(replyTo([said("a9")], "m1", true), { over: true, last: undefined });
+  assert.deepEqual(replyTo([said("a2"), turn("m1", "completed"), turn("m2"), said("a3")], "m1", true), {
+    over: true,
+    last: "a2",
+  });
+  assert.deepEqual(replyTo([turn("m1"), said("a2")], "m1", true), { over: false, last: "a2" });
 });
 
 test("a ticket-directed message can be withdrawn only while Tendly still holds it", () => {

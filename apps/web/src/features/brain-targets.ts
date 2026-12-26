@@ -6,6 +6,7 @@
  * pronoun's fixed meaning. A candidate is only ever offered; binding it is the
  * person's click or key, and the composer sends to the super agent otherwise.
  */
+import type { ChatEvent } from "./chat-model";
 import type { ObjectRef, RequirementView } from "./orchestrator";
 
 export interface BrainTarget {
@@ -89,8 +90,18 @@ export interface ComposerChoice {
   brainTurn?: string;
   /** What it was called, to name it when it cannot be found any more. */
   label?: string;
-  /** The words for it were there before another message went to the brain from the conversation: a reply to that one does not end it. */
-  held?: boolean;
+  /** Messages sent on to the brain from the conversation (ChatDraft.redirected) whose replies do not end it. */
+  held?: string[];
+}
+/** A message sent on to the brain from the conversation, and the last event there was before it. */
+export interface Redirected {
+  id: string;
+  after?: number;
+}
+/** What the brain made of a message: whether it is through with it, and the last thing it said to it. */
+export interface Reply {
+  over: boolean;
+  last?: string;
 }
 /** Whom the draft was written for, when that is not where it goes now, and why. */
 export interface PassedOver {
@@ -104,13 +115,59 @@ export interface PassedOver {
  * Whether an explicit choice of a requirement or ticket still stands. Once the
  * brain has said something after it, what the person types next is most
  * likely a reply to the brain, so the composer goes back to the super agent
- * (and says so) instead of sending a follow-up to a ticket unseen.
+ * (and says so) instead of sending a follow-up to a ticket unseen. `replies`
+ * are those the choice is held for: it stands until each has been given, and
+ * then for as long as nothing else is said.
  */
-export function choiceStands(choice: ComposerChoice | undefined, brainTurn: string | undefined) {
+export function choiceStands(
+  choice: ComposerChoice | undefined,
+  brainTurn: string | undefined,
+  replies: readonly Reply[] = [],
+) {
   if (!choice) return false;
-  if (choice.held) return true;
+  if (replies.some(({ over, last }) => !over || (!!last && last === brainTurn))) return true;
   // Before its conversation is read, nothing says that the brain replied.
   return choice.value === "" || !brainTurn || choice.brainTurn === undefined || choice.brainTurn === brainTurn;
+}
+
+/**
+ * How far the brain is with the message `id`: its reply is what it says from
+ * reading it to the end of that turn. A client opens a turn under its message's
+ * id. One steered into a running turn is answered there, or, left unread, by
+ * a turn of its own or of the first left unread before it. `missed` says that
+ * the message is further back than `events` begin.
+ */
+export function replyTo(events: readonly ChatEvent[], id: string, missed = false): Reply {
+  const steered: string[] = [];
+  let open = false,
+    read = false,
+    arrived = missed,
+    last: string | undefined,
+    said: string | undefined;
+  for (const event of events) {
+    if (event.type === "message" && event.role === "assistant") {
+      said = event.id;
+      if (open) last = said;
+    } else if (event.type === "message") {
+      if (event.steered && !steered.includes(event.id)) steered.push(event.id);
+      if (event.id !== id) continue;
+      arrived = true;
+      if (event.steered) open = read = true;
+    } else if (event.type === "turn" && event.status === "running") {
+      const first = event.id === undefined ? -1 : steered.indexOf(event.id);
+      open = event.id === id || (first >= 0 && steered.indexOf(id) > first);
+      read ||= open;
+    } else if (event.type === "turn") {
+      // Its turn began further back: what it said here is the reply.
+      if (missed && !read && event.id === id) last = said;
+      if (event.id === id) read = true;
+      open = false;
+    } else if (event.type === "exit" || event.type === "cleared" || event.type === "configuration") {
+      read ||= arrived;
+      open = false;
+    }
+  }
+  return { over: !open && (read || missed), last };
 }
 
 const text = (value: unknown) => (typeof value === "string" ? value : undefined);
@@ -120,7 +177,11 @@ const isTarget = (value: unknown): value is string =>
 export function keptChoice(kept: unknown): ComposerChoice | undefined {
   const { value, brainTurn, label, held } = (kept ?? {}) as Record<string, unknown>;
   if (!isTarget(value)) return undefined;
-  return { value, brainTurn: text(brainTurn), label: text(label), ...(held === true ? { held } : {}) };
+  const ids = Array.isArray(held) ? held.filter(id => typeof id === "string") : [];
+  return { value, brainTurn: text(brainTurn), label: text(label), ...(ids.length ? { held: ids } : {}) };
+}
+export function keptRedirected(kept: unknown): Redirected[] | undefined {
+  return Array.isArray(kept) ? kept.filter(one => typeof one?.id === "string") : undefined;
 }
 export function keptPassedOver(kept: unknown): PassedOver | undefined {
   const { value, label, why } = (kept ?? {}) as Record<string, unknown>;

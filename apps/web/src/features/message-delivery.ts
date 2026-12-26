@@ -111,6 +111,7 @@ export function step(
     from = stageOf(draft, id);
   if (!message || !from) return undefined;
   const to = after(from, happened);
+  if (to === "returned" || to === "removed" || to === "aside") noReplyTo(draft, id);
   if (to === "returned" || to === "arrived" || to === "removed") {
     if (message === draft.pending) {
       draft.pending = undefined;
@@ -141,6 +142,10 @@ export function step(
     keepSent(draft, { id, content, state: "aside", uncertain: true, note, place, mentions, request });
   }
   return to;
+}
+/** It did not get there, or nothing waits for it any more: no reply to it is to come. */
+function noReplyTo(draft: ChatDraft, id: string) {
+  if (draft.redirected) draft.redirected = draft.redirected.filter(message => message.id !== id);
 }
 /** A message in flight as one that waits: its words as they were written, its files and what it names. */
 function itemOf(pending: Pending): QueuedMessage {
@@ -415,5 +420,6 @@ export function refuseSent(draft: ChatDraft, reason: string) {
   draft.pending = undefined;
   draft.notice = undefined;
   const { id, content, mentions } = pending;
+  noReplyTo(draft, id);
   keepSent(draft, { id, content, state: "failed", reason, ...(mentions?.length ? { mentions } : {}) });
 }

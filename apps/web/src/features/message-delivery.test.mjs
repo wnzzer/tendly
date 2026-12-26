@@ -177,6 +177,26 @@ test("a refused message of files alone comes back as files, not as the header th
   assert.equal(wordsOf(retried, "m1").item.text, "");
 });
 
+test("a message sent on that does not go through has no reply to wait for", () => {
+  const redirect = () => ({
+    text: "next",
+    redirected: [{ id: "m0" }, { id: "m1", after: 4 }],
+    pending: { ...pendingMessage("m1", "hello", "hello", session), again: true },
+  });
+  const left = draft => draft.redirected.map(({ id }) => id);
+  const turnedDown = redirect();
+  settleFailed(turnedDown, "m1", "hello", refused);
+  assert.deepEqual(left(turnedDown), ["m0"]);
+  const lost = redirect();
+  settleFailed(lost, "m1", "hello", new ApiConnectionError("POST"));
+  assert.deepEqual(left(lost), ["m0", "m1"], "it may have arrived");
+  step(lost, "m1", "absent");
+  assert.deepEqual(left(lost), ["m0"]);
+  const sent = redirect();
+  settleAccepted(sent, "m1", "hello", { accepted: true, id: "m1" });
+  assert.deepEqual(left(sent), ["m0", "m1"]);
+});
+
 test("a failed turn's message sent again never touches the composer", () => {
   const wire = "Attached file in this workspace:\n- .tendly-files/a.png\n\nlook";
   const again = (text = "") => ({ text, pending: { ...pendingMessage("m1", wire, wire, session), again: true } });

@@ -2,7 +2,14 @@ import { reactive } from "vue";
 import type { ObjectRef } from "./orchestrator";
 import type { EndpointProfile, Session } from "@tendly/protocol";
 import type { Attachment } from "./attachment-state";
-import { keptChoice, keptPassedOver, type ComposerChoice, type PassedOver } from "./brain-targets";
+import {
+  keptChoice,
+  keptPassedOver,
+  keptRedirected,
+  type ComposerChoice,
+  type PassedOver,
+  type Redirected,
+} from "./brain-targets";
 import { validMentions, type MessageMention } from "./brain-mentions";
 import { dropKept, keep, readKept } from "./chat-storage";
 import type { ComposerReference } from "./composer-references";
@@ -987,17 +994,19 @@ export interface ChatDraft {
   recipient?: ComposerChoice;
   /** Whom it was written for, while it goes to someone else; said above the composer. */
   passedOver?: PassedOver;
+  /** Messages sent on to the super agent from the conversation, until it has replied: whom the person chooses meanwhile outlives that. */
+  redirected?: Redirected[];
   /** Messages `pending` is through with that the conversation still lacks, oldest first; only ever shown. */
   sent?: SentMessage[];
 }
 /** What a reload must not lose of a draft; nothing when there is nothing. */
 function draftToKeep(draft: ChatDraft): ChatDraft | undefined {
-  const { text, references, attachments, pending, notice, recipient, passedOver } = draft;
+  const { text, references, attachments, pending, notice, recipient, passedOver, redirected } = draft;
   // One the server took is in the conversation, and one it refused has its words back in the composer.
   const sent = draft.sent?.filter(({ request, state }) => request && ["sending", "unknown", "aside"].includes(state));
   // A ticket chosen before the first word is kept as well: the words come next.
   const empty = !text && !references?.length && !attachments?.length;
-  if (empty && !pending && !sent?.length && !recipient?.value) return undefined;
+  if (empty && !pending && !sent?.length && !recipient?.value && !redirected?.length) return undefined;
   return {
     text,
     references,
@@ -1006,6 +1015,7 @@ function draftToKeep(draft: ChatDraft): ChatDraft | undefined {
     sent,
     recipient,
     passedOver: empty ? undefined : passedOver,
+    redirected,
     ...(pending ? { notice } : {}),
   };
 }
@@ -1019,6 +1029,7 @@ function keptDraft(id: string): ChatDraft {
   // A draft kept before these were has neither, and goes to the super agent as it did.
   kept.recipient = keptChoice(kept.recipient);
   kept.passedOver = keptPassedOver(kept.passedOver);
+  kept.redirected = keptRedirected(kept.redirected);
   const { pending } = kept;
   if (pending?.state === "sending") {
     pending.state = "unknown";

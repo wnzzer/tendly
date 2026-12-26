@@ -93,8 +93,10 @@ import {
   choiceStands,
   closedTarget,
   refKey,
+  replyTo,
   targetState,
   type BrainTarget,
+  type ComposerChoice,
 } from "./brain-targets";
 import { loadMessageDelivery, loadRecentRefs, withdrawBrainMessage } from "./orchestrator";
 import { loadPreferences } from "./preferences";
@@ -427,22 +429,43 @@ const brainSpokeLast = computed(() => {
   }
   return false;
 });
+/** How far the super agent is with each message sent on to it from the conversation; none while that is not read. */
+const redirects = computed(
+  () =>
+    new Map(
+      (conversationRead.value ? (draft.value.redirected ?? []) : []).map(({ id, after }) => {
+        const missed = !stageOf(draft.value, id) && older.value !== undefined && older.value > (after ?? 0) + 1;
+        return [id, replyTo(events.value, id, missed)];
+      }),
+    ),
+);
+const repliesFor = (choice?: ComposerChoice) => (choice?.held ?? []).flatMap(id => redirects.value.get(id) ?? []);
 // The person's explicit choice of target, kept with the draft. Without one the
 // composer sends to the super agent (a focused requirement is the super agent's too).
 const composerTargetValue = computed(() =>
-  choiceStands(draft.value.recipient, brainTurn.value)
+  choiceStands(draft.value.recipient, brainTurn.value, repliesFor(draft.value.recipient))
     ? draft.value.recipient!.value
     : orchestrator?.focusedRequirement?.value
       ? `requirement:${orchestrator.focusedRequirement?.value}`
       : "",
 );
 watch(
-  [brainTurn, () => draft.value.recipient],
+  [brainTurn, () => draft.value.recipient, redirects],
   ([turn, choice]) => {
-    if (!orchestrator || !choice?.value || turn === undefined) return;
+    if (!orchestrator || turn === undefined) return;
+    // Replied to, one matters only to a choice held for it: that is where it is told what else was said.
+    const { redirected } = draft.value,
+      left = redirected?.filter(({ id }) => !redirects.value.get(id)?.over || choice?.held?.includes(id));
+    if (left?.length !== redirected?.length) draft.value.redirected = left;
+    if (!choice?.value) return;
     // Chosen, or put back, before the conversation was here to say what the brain said last.
     if (choice.brainTurn === undefined) return void (choice.brainTurn = turn);
-    if (choiceStands(choice, turn)) return;
+    const replies = repliesFor(choice);
+    if (choiceStands(choice, turn, replies)) {
+      // The reply it was held for is as far as it goes, also once that is further back than what is read.
+      if (replies.length && replies.every(({ over }) => over)) choice.brainTurn = turn;
+      return;
+    }
     draft.value.recipient = undefined;
     draft.value.passedOver = { value: choice.value, label: choice.label, why: "replied" };
   },
@@ -458,19 +481,12 @@ function address(target: ChatDraft, value: string, known?: string) {
     value,
     brainTurn: target === draft.value ? brainTurn.value : undefined,
     label: found ? targetName(found) : known,
+    held: target.redirected?.filter(({ id }) => !redirects.value.get(id)?.over).map(({ id }) => id),
   };
   target.passedOver = undefined;
 }
 const isEmptyDraft = (target: ChatDraft) =>
   !target.text.trim() && !target.references?.length && !target.attachments?.length;
-// Sent or cleared, what is written next is another message: the choice lapses as any other.
-watch(
-  () => isEmptyDraft(draft.value),
-  empty => {
-    const choice = draft.value.recipient;
-    if (empty && choice?.held) draft.value.recipient = { ...choice, held: undefined, brainTurn: brainTurn.value };
-  },
-);
 /**
  * A message's words are back in the composer. Alone there, they go where they
  * went before, be it closed by now: that is said above the composer, and
@@ -690,6 +706,7 @@ async function sendToBrainInstead(id: string) {
     pending = pendingMessage(randomId(), text, text, props.session, lastChatSeq(events.value) ?? 0);
   // Into the running turn, or a turn of its own when there is none.
   target.pending = { ...pending, again: true, steer: true, mentions: receipt.mentions?.map(({ ref }) => ref) };
+  target.redirected = [...(target.redirected ?? []), { id: pending.id, after: pending.after }];
   target.notice = undefined;
   forgetFailed(target);
   error.value = "";
@@ -698,7 +715,9 @@ async function sendToBrainInstead(id: string) {
     return;
   }
   receipt.resend = false;
-  if (target.recipient && !isEmptyDraft(target)) target.recipient.held = true;
+  // Whom the next message was for already stays as well.
+  if (target.recipient && !isEmptyDraft(target))
+    target.recipient.held = [...new Set([...(target.recipient.held ?? []), pending.id])];
   showSent();
   await deliver(props.session.id, target);
   // Turned down, its words are only here: the button stays for another try.

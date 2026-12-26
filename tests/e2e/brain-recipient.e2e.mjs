@@ -319,3 +319,36 @@ test('a redirect that does not go through leaves the box alone and can be tried 
   assert.deepEqual(again.sends.map(({ to }) => to), ['', '']);
   assert.equal(await again.row.getByRole('button', { name: REDIRECT }).count(), 0, 'nothing left to send on');
 });
+
+const toBrain = (content, how = 'message') => browser.api(`/sessions/${brain.id}/conversation/${how}`, { id: randomUUID(), target_ref: { kind: 'session', id: brain.id }, content });
+/** `hold` keeps the super agent working until it is told to `join`: then it answers. */
+async function redirected() {
+  const view = await parked('hold');
+  await view.row.getByRole('button', { name: REDIRECT }).click();
+  await view.pane.locator('.chat-stop').waitFor();
+  return { ...view, async answered() { await toBrain('join', 'steer'); await view.pane.locator('.chat-stop').waitFor({ state: 'detached' }); } };
+}
+
+for (const [when, reload] of [['before', false], ['after', false], ['before', true], ['after', true]])
+  test(`a recipient chosen ${when} writing, while a redirect is answered, outlives that answer${reload ? ' and a reload' : ''}, and no other`, async () => {
+    const view = await redirected(), { page, pane, input, sends, pick, write, holds, answered, answers } = view;
+    if (when === 'after') await write('only for the second');
+    await pick('Second ticket');
+    if (when === 'before') await write('only for the second');
+    if (reload) { await page.reload(); await holds('only for the second', /Second ticket/, 'reloaded while it works'); }
+    await answered();
+    await holds('only for the second', /Second ticket/, 'answered');
+    if (reload) { await page.reload(); await holds('only for the second', /Second ticket/, 'reloaded once answered'); }
+    assert.equal(await pane.getByText('超级 Agent 刚回复过').count(), 0);
+    answers(route => route.fulfill({ json: { accepted: true, delivery: 'queued' } }));
+    await input.click();
+    await page.keyboard.press('Enter');
+    await until(() => sends.length === 2, 5000, 'the message to go');
+    assert.deepEqual(sends[1], { content: 'only for the second', to: `ticket:${(await ticketOf('TWO')).id}` });
+    assert.equal((await inConversation('only for the second')).length, 0);
+    // What the super agent says after that ends the choice, as ever, and says so.
+    await write('a second one');
+    await toBrain('Say something else');
+    await until(async () => /超级 Agent/.test(await view.chip.innerText()), 10000, 'the choice to lapse');
+    await pane.getByText('超级 Agent 刚回复过').waitFor();
+  });
