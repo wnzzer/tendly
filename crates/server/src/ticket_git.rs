@@ -16,7 +16,13 @@ pub async fn prepare(
     let base = if let Some(name) = &ticket.base {
         let repo = crate::root(state, ticket.workspace_id).await?;
         let commit = fetch_base(&repo, name).await?;
-        let checkout_base = name.strip_prefix("refs/heads/").unwrap_or(name).to_owned();
+        // Where the remote has moved a tag, its name still means the old commit
+        // here; the work is told from the base recorded, so that is the commit.
+        let checkout_base = if valid_rev(&repo, name).await.ok().as_ref() == Some(&commit) {
+            name.strip_prefix("refs/heads/").unwrap_or(name).to_owned()
+        } else {
+            commit.clone()
+        };
         Some((checkout_base, commit))
     } else {
         None
@@ -99,12 +105,77 @@ async fn fetch_base(repo: &Path, base: &str) -> Result<String> {
             error.message
         ))
     })?;
-    valid_rev(repo, base).await.map_err(|error| {
+    let here = valid_rev(repo, base).await;
+    let tag = tag_ref(base);
+    // Only a base that means the tag here, or nothing yet, is looked up as one.
+    let names_tag = match &here {
+        Ok(commit) => valid_rev(repo, &tag).await.ok().as_ref() == Some(commit),
+        Err(_) => true,
+    };
+    if names_tag && let Some(commit) = remote_tag(repo, &tag).await? {
+        return Ok(commit);
+    }
+    here.map_err(|error| {
         ApiError::conflict(format!(
             "Ticket base {base} is unavailable after fetch: {}",
             error.message
         ))
     })
+}
+
+fn tag_ref(base: &str) -> String {
+    if base.starts_with("refs/") {
+        base.to_owned()
+    } else {
+        format!("refs/tags/{}", base.strip_prefix("tags/").unwrap_or(base))
+    }
+}
+
+/// The commit a remote points `tag` at now, origin asked first; none when no
+/// remote has it. A fetch leaves a tag that is here already where it was, so
+/// this one goes to a ref of its own for as long as it takes to read it.
+async fn remote_tag(repo: &Path, tag: &str) -> Result<Option<String>> {
+    if !tag.starts_with("refs/tags/") {
+        return Ok(None);
+    }
+    let failed = |error: ApiError| {
+        ApiError::conflict(format!(
+            "Could not fetch ticket base {tag}: {}",
+            error.message
+        ))
+    };
+    let remotes = git(repo, &["remote"]).await?;
+    let mut remotes: Vec<&str> = remotes.lines().collect();
+    remotes.sort_by_key(|remote| *remote != "origin");
+    for remote in remotes {
+        let listed = git(repo, &["ls-remote", "--tags", remote, tag])
+            .await
+            .map_err(failed)?;
+        if !listed
+            .lines()
+            .any(|line| line.split('\t').nth(1) == Some(tag))
+        {
+            continue;
+        }
+        let own = format!("refs/tendly/base/{}", uuid::Uuid::new_v4());
+        let fetched = git(
+            repo,
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                remote,
+                &format!("+{tag}:{own}"),
+            ],
+        )
+        .await;
+        let commit = valid_rev(repo, &own).await;
+        let removed = git(repo, &["update-ref", "-d", &own]).await;
+        fetched.map_err(failed)?;
+        removed?;
+        return Ok(Some(commit?));
+    }
+    Ok(None)
 }
 
 async fn git(repo: &Path, args: &[&str]) -> Result<String> {

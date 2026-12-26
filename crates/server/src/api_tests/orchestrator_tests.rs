@@ -2257,6 +2257,116 @@ async fn an_isolated_ticket_starts_offline_only_from_a_commit_it_has() {
     f.state.chats.shutdown().await;
 }
 
+/// A tag can be moved on the remote, and a fetch leaves the one here where it
+/// was. The ticket starts from where the remote's points now, and the
+/// repository's own tag is not touched.
+#[tokio::test]
+async fn an_isolated_ticket_starts_from_where_the_remote_points_a_tag_now() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let repo = f.path.join("repo");
+    let origin = ticket_origin(&f);
+    let old = revision(&repo, "main");
+    let new = revision(&repo, "test");
+    for tag in ["latest", "nested/latest", "both", "mine"] {
+        git(&repo, &["tag", tag, &old]);
+    }
+    git(&repo, &["tag", "-a", "signed", "-m", "signed", &old]);
+    git(&repo, &["branch", "both", &old]);
+    let kept = revision(&repo, "signed");
+    for tag in ["latest", "nested/latest", "both"] {
+        git(&origin, &["tag", tag, &new]);
+    }
+    // Work no branch has, so no fetch of the branches brings its tag along.
+    git(&origin, &["tag", "-a", "signed", "-m", "moved", &new]);
+    let aside = Command::new("git")
+        .args([
+            "-c",
+            "user.name=Tendly",
+            "-c",
+            "user.email=tendly@example.invalid",
+        ])
+        .args([
+            "commit-tree",
+            "-p",
+            &new,
+            "-m",
+            "aside",
+            "refs/heads/test^{tree}",
+        ])
+        .current_dir(&origin)
+        .output()
+        .unwrap();
+    assert!(aside.status.success(), "{aside:?}");
+    let aside = String::from_utf8(aside.stdout).unwrap().trim().to_owned();
+    git(&origin, &["tag", "elsewhere", &aside]);
+    let tags = |repo: &std::path::Path| {
+        let output = Command::new("git")
+            .args(["for-each-ref", "refs/tags", "refs/tendly"])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let before = tags(&repo);
+
+    let wanted = [
+        ("latest", &new),
+        ("refs/tags/latest", &new),
+        ("nested/latest", &new),
+        ("signed", &new),
+        // Git reads a name both have as the tag.
+        ("both", &new),
+        ("refs/heads/both", &old),
+        ("elsewhere", &aside),
+        // The remote has no such tag.
+        ("mine", &old),
+    ];
+    let tickets: Vec<Value> = wanted
+        .iter()
+        .enumerate()
+        .map(|(index, (base, _))| {
+            let mut entry = ticket(&f, &format!("tag-{index}"), &[], "code");
+            entry["base"] = json!(base);
+            entry
+        })
+        .collect();
+    let (requirement, _) = approved(&f, &token, json!(tickets)).await;
+    let view = view_of(&f, &requirement).await;
+    for (index, (base, commit)) in wanted.iter().enumerate() {
+        let id = view["tickets"][index]["id"].as_str().unwrap();
+        let ticket = f.state.store.ticket(id.parse().unwrap()).unwrap().unwrap();
+        let made = crate::ticket_git::prepare(&f.state, &ticket)
+            .await
+            .unwrap_or_else(|error| panic!("{base}: {}", error.message))
+            .unwrap();
+        let (recorded, start) = made.base.unwrap();
+        assert_eq!(&start, *commit, "{base}");
+        if *base != "refs/heads/both" {
+            // What is reviewed is told from the recorded base.
+            assert_eq!(
+                revision(&repo, &format!("{recorded}^{{commit}}")),
+                **commit,
+                "{base}"
+            );
+        }
+    }
+    // Once its commit is here, Git's own fetch brings a new tag along.
+    let after: String = tags(&repo)
+        .split_inclusive('\n')
+        .filter(|line| !line.ends_with("/elsewhere\n"))
+        .collect();
+    assert_eq!(after, before, "the repository's tags are as they were");
+    assert_eq!(revision(&repo, "signed"), kept);
+
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let started = &view["tickets"][0];
+    let worktree = started["checkout_path"].as_str();
+    let worktree = PathBuf::from(worktree.unwrap_or_else(|| panic!("{started}")));
+    assert_eq!(revision(&worktree, "HEAD"), new);
+    f.state.chats.shutdown().await;
+}
+
 #[tokio::test]
 async fn isolated_ticket_fetches_its_base_and_allows_only_authorized_fast_forward_pushes() {
     let (f, _, token, _, _) = stall_fixture().await;
