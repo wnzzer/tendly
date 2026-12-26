@@ -352,3 +352,33 @@ for (const [when, reload] of [['before', false], ['after', false], ['before', tr
     await until(async () => /超级 Agent/.test(await view.chip.innerText()), 10000, 'the choice to lapse');
     await pane.getByText('超级 Agent 刚回复过').waitFor();
   });
+
+test('put back after a redirect that lost its connection, a message has its file and what it names', async () => {
+  const view = await open(), { page, pane, input, sends, answers, pick, write, files = pane.locator('.chat-attachments li') } = view;
+  answers(route => route.continue());
+  await pick('First ticket');
+  await attach(view, 'named.txt');
+  await write('concerning #TWO');
+  await pane.locator('.chat-ref-picker').getByText('Second ticket').first().click();
+  await page.keyboard.type(' as agreed');
+  await page.keyboard.press('Enter');
+  const row = pane.locator('.chat-message.user').filter({ hasText: 'concerning' });
+  await row.getByRole('button', { name: REDIRECT }).waitFor();
+  answers(route => route.abort('connectionfailed'));
+  await row.getByRole('button', { name: REDIRECT }).click();
+  const lost = pane.locator('.chat-outgoing.is-unknown');
+  await lost.waitFor();
+  await page.reload();
+  await lost.getByRole('button', { name: '放回输入框' }).click();
+  await until(async () => (await boxText(input)).includes('concerning'), 5000, 'the words to be back');
+  assert.equal(await input.locator('.chat-inline-reference').count(), 1, 'and what they name');
+  assert.match(await files.innerText(), /named/);
+  assert.equal(sends.length, 2, 'nothing is sent by itself');
+  assert.equal((await inConversation('concerning')).length, 0);
+  answers(route => route.continue());
+  await input.click();
+  await page.keyboard.press('Enter');
+  await until(async () => (await inConversation('concerning')).length === 1, 10000, 'the super agent to have it, once');
+  assert.equal(sends.length, 3);
+  assert.equal(sends[2].to, '');
+});

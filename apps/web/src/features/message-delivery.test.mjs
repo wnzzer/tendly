@@ -177,6 +177,30 @@ test("a refused message of files alone comes back as files, not as the header th
   assert.equal(wordsOf(retried, "m1").item.text, "");
 });
 
+test("a message sent on from the conversation has back what it names, below what is being written", () => {
+  const one = { kind: "ticket", id: "t1" },
+    two = { kind: "ticket", id: "t2" };
+  const wire = "Attached file in this working directory:\n- /up/a.png\n\nlook at";
+  const draft = {
+    text: "next ",
+    references: [{ offset: 5, ref: two }],
+    pending: { ...pendingMessage("m1", wire, wire, session), again: true, steer: true, mentions: [one] },
+  };
+  settleFailed(draft, "m1", wire, new ApiConnectionError("POST"));
+  const { item } = wordsOf(draft, "m1");
+  assert.deepEqual(item.references, [{ offset: "look at".length, ref: one }]);
+  assert.equal(putInComposer(draft, item), true);
+  assert.equal(draft.text, "next \nlook at");
+  assert.deepEqual(draft.references, [
+    { offset: 5, ref: two },
+    { offset: draft.text.length, ref: one },
+  ]);
+  assert.deepEqual(
+    draft.attachments.map(({ path }) => path),
+    ["/up/a.png"],
+  );
+});
+
 test("a message sent on that does not go through has no reply to wait for", () => {
   const redirect = () => ({
     text: "next",

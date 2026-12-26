@@ -153,12 +153,16 @@ function itemOf(pending: Pending): QueuedMessage {
   const { id, content, text, references, attachments, targetRef, profileId, configurationRevision } = pending;
   return {
     id,
-    // One sent again from the conversation was never written here: only its wire form is known.
-    ...(pending.again ? parseMessage(content) : { text, references, attachments }),
+    ...(pending.again ? sentAgain(pending) : { text, references, attachments }),
     targetRef,
     profileId,
     configurationRevision,
   };
+}
+/** One sent again from the conversation was never written here: only its wire form is known, and what it names, not where. */
+function sentAgain({ content, mentions }: Pending) {
+  const { text, attachments } = parseMessage(content);
+  return { text, attachments, references: mentions?.map(ref => ({ offset: text.length, ref })) };
 }
 /** The words of a message the draft still tracks, and whether the queue is where they came from. */
 export function wordsOf(draft: ChatDraft, id: string): { item: QueuedMessage; queued: boolean } | undefined {
