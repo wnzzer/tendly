@@ -85,7 +85,7 @@ fn allow_only(refs: &[String], deny_message: &str) -> String {
     }
 }
 
-async fn fetch_base(repo: &Path, base: &str) -> Result<String> {
+pub(crate) async fn fetch_base(repo: &Path, base: &str) -> Result<String> {
     // A full commit ID cannot move, so one the repository has needs no remote.
     // Only that resolves to itself: a branch, a tag (even by its object ID) or
     // a short ID does not, and is fetched first.
@@ -94,9 +94,17 @@ async fn fetch_base(repo: &Path, base: &str) -> Result<String> {
     {
         return Ok(commit);
     }
+    // Told to prune tags by its configuration, Git would delete those only here
+    // and refuse to go on for one that moved.
     git(
         repo,
-        &["fetch", "--all", "--prune", "--no-recurse-submodules"],
+        &[
+            "fetch",
+            "--all",
+            "--prune",
+            "--no-prune-tags",
+            "--no-recurse-submodules",
+        ],
     )
     .await
     .map_err(|error| {

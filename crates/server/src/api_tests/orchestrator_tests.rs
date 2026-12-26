@@ -2367,6 +2367,44 @@ async fn an_isolated_ticket_starts_from_where_the_remote_points_a_tag_now() {
     f.state.chats.shutdown().await;
 }
 
+/// Git can be set to delete the tags a remote does not have, and then also
+/// refuses one that moved there. Starting a ticket is no request for either.
+async fn a_ticket_starts_and_leaves_the_tags_here(setting: &str) {
+    let (f, _, _, _, _) = stall_fixture().await;
+    let repo = f.path.join("repo");
+    let origin = ticket_origin(&f);
+    // Every remote is fetched, not only the one that has the tag.
+    git(&repo, &["remote", "add", "other", origin.to_str().unwrap()]);
+    let old = revision(&repo, "main");
+    let new = revision(&repo, "test");
+    for tag in ["local-only", "moved"] {
+        git(&repo, &["tag", tag, &old]);
+    }
+    git(&origin, &["tag", "moved", &new]);
+    git(&repo, &["config", setting, "true"]);
+    for (base, commit) in [("local-only", &old), ("moved", &new)] {
+        let start = crate::ticket_git::fetch_base(&repo, base)
+            .await
+            .unwrap_or_else(|error| panic!("{setting}, {base}: {}", error.message));
+        assert_eq!(&start, commit, "{setting}, {base}");
+        for tag in ["local-only", "moved"] {
+            assert_eq!(revision(&repo, tag), old, "{setting}, {base}: {tag}");
+        }
+    }
+    f.state.chats.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_isolated_ticket_leaves_local_tags_where_every_fetch_prunes_them() {
+    a_ticket_starts_and_leaves_the_tags_here("fetch.pruneTags").await;
+}
+
+#[tokio::test]
+async fn an_isolated_ticket_leaves_local_tags_where_a_remote_prunes_them() {
+    a_ticket_starts_and_leaves_the_tags_here("remote.origin.pruneTags").await;
+    a_ticket_starts_and_leaves_the_tags_here("remote.other.pruneTags").await;
+}
+
 #[tokio::test]
 async fn isolated_ticket_fetches_its_base_and_allows_only_authorized_fast_forward_pushes() {
     let (f, _, token, _, _) = stall_fixture().await;
