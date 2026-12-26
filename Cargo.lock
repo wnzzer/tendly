@@ -2542,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "tendly-domain"
-version = "0.1.172"
+version = "0.1.173"
 dependencies = [
  "chrono",
  "serde",
@@ -2553,7 +2553,7 @@ dependencies = [
 
 [[package]]
 name = "tendly-persistence"
-version = "0.1.172"
+version = "0.1.173"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -2566,7 +2566,7 @@ dependencies = [
 
 [[package]]
 name = "tendly-runtime"
-version = "0.1.172"
+version = "0.1.173"
 dependencies = [
  "libc",
  "portable-pty",
@@ -2579,7 +2579,7 @@ dependencies = [
 
 [[package]]
 name = "tendly-server"
-version = "0.1.172"
+version = "0.1.173"
 dependencies = [
  "axum",
  "base64",
