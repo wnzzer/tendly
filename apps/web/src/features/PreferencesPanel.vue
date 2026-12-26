@@ -15,6 +15,8 @@ import {
   schedulerReady,
   schedulerSaving,
   schedulerSettings,
+  slotsForOthers,
+  slotsForOthersText,
   updateSchedulerSettings,
   type SchedulerSettings,
 } from "./orchestrator";
@@ -373,6 +375,12 @@ const offered = (key: keyof SchedulerSettings) => !schedulerReady.value || sched
         <span>
           <strong>{{ t("Concurrent workers") }}</strong>
           <small>{{ t("Reviews count too. Reducing the limit lets running work finish.") }}</small>
+          <small v-if="slotsForOthers()" data-remote-runs>{{
+            t("{total} in use now, {remote}", {
+              total: schedulerSettings.slots_in_use?.total ?? 0,
+              remote: slotsForOthersText(t),
+            })
+          }}</small>
         </span>
         <SlotStepper />
       </div>

@@ -4,6 +4,14 @@
  * Everything here is computed by the server or derived from what it sent;
  * nothing is read out of the brain's replies.
  */
+import {
+  machineHeld,
+  machineName,
+  machineWaiting,
+  remoteText,
+  remoteTrouble,
+  type TicketRemote,
+} from "./ticket-remote";
 import { serverText } from "./server-text";
 import type { EndpointProfile, ProviderKind, Session } from "@tendly/protocol";
 import { computed, reactive, ref, shallowRef } from "vue";
@@ -270,7 +278,12 @@ export interface Waiting {
     | "native_chat_slots"
     | "switch_slot"
     | "review_first"
-    | "quota_reserve";
+    | "quota_reserve"
+    // For a ticket that goes to another machine: what that machine lacks.
+    | "machine"
+    | "machine_away"
+    | "machine_endpoint"
+    | "machine_slots";
   endpoint?: string | null;
   used?: number | null;
   limit?: number | null;
@@ -286,8 +299,20 @@ type Translate = (source: string, values?: Record<string, string>) => string;
 export const reviewWaiting = (ticket: Pick<Ticket, "stage" | "waiting_for">) =>
   ticket.stage === "review" || ticket.stage === "delivered" ? (ticket.waiting_for ?? undefined) : undefined;
 
+/** How many of the slots taken now are runs other machines sent here, or none. */
+export const slotsForOthers = () => schedulerSettings.value.slots_in_use?.remote_runs ?? 0;
+/** What a slot count says of them; empty when there are none, which is what most machines have. */
+export function slotsForOthersText(t: Translate): string {
+  const n = slotsForOthers();
+  return n ? t("{n} of them for tickets other machines sent here", { n: String(n) }) : "";
+}
+
 /** What a queued ticket waits for, in a sentence: "Waiting for a free slot on claude code max (3/3)". */
-export function waitingText(waiting: Waiting, t: Translate): string {
+export function waitingText(
+  waiting: Waiting,
+  t: Translate,
+  ticket?: Pick<Ticket, "machine" | "machine_name" | "remote">,
+): string {
   const count = waiting.used != null && waiting.limit != null ? ` (${waiting.used}/${waiting.limit})` : "";
   const endpoint = waiting.endpoint ?? "";
   switch (waiting.kind) {
@@ -296,7 +321,7 @@ export function waitingText(waiting: Waiting, t: Translate): string {
     case "endpoint_slots":
       return t("Waiting for a free slot on {endpoint}", { endpoint }) + count;
     case "global_slots":
-      return t("Waiting for a free worker slot") + count;
+      return [t("Waiting for a free worker slot") + count, slotsForOthersText(t)].filter(Boolean).join(" · ");
     case "requirement_slots":
       return t("Waiting for a free slot in this requirement") + count;
     case "native_chat_slots":
@@ -307,6 +332,8 @@ export function waitingText(waiting: Waiting, t: Translate): string {
       return t("Free slots go to waiting reviews and repairs first");
     case "quota_reserve":
       return t("Waiting for {endpoint} quota to reset", { endpoint });
+    default:
+      return machineWaiting(waiting, ticket ? machineName(ticket, t) : t("another machine"), t) ?? waiting.reason;
   }
 }
 
@@ -406,6 +433,8 @@ export interface Ticket {
   machine?: string;
   /** Null when it is no longer paired. */
   machine_name?: string | null;
+  /** How its run there stands; absent before it was sent. */
+  remote?: TicketRemote | null;
   fallback_endpoints?: string[];
   providers?: ProviderKind[];
   fallback_options?: { id: string; name: string | null }[];
@@ -521,6 +550,11 @@ export interface TicketSessionMark {
   session_id: string;
   ticket_key: string;
   role: "worker" | "reviewer" | "verifier";
+  /** Of a session that only stands in for the worker on another machine: that machine, and the ticket to open. */
+  machine?: string;
+  machine_name?: string | null;
+  ticket_id?: string;
+  requirement_id?: string;
 }
 
 export interface BrainSummary {
@@ -680,6 +714,8 @@ export interface SchedulerSettings {
     total: number;
     reviews?: number;
     repairs?: number;
+    /** Of `total`, runs for tickets of other machines; absent when there are none. */
+    remote_runs?: number;
     by_endpoint: Record<string, number>;
     tickets?: SlotHolder[];
   };
@@ -1114,6 +1150,7 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
     return ticket.activity === "waiting_for_approval" ? { kind: "approval", text: "" } : undefined;
   }
   const report = ticket.last_report;
+  if (remoteTrouble(ticket)?.yours) return { kind: "stuck", text: ticket.remote!.message };
   if (ticket.stage === "queued" && ticket.start_error) return { kind: "start_failed", text: ticket.start_error };
   // A queued ticket below its endpoint's reserve only waits (`waiting_for`); a running one is the person's to move.
   if (
@@ -1136,19 +1173,17 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
   if (ticket.quota_exhausted) return { kind: "stuck", text: report?.summary ?? "" };
   if (report?.state === "waiting" && !questionAnswered(report))
     return { kind: "question", text: report.question ?? report.summary };
-  if (ticket.activity === "waiting_for_approval") return { kind: "approval", text: report?.summary ?? "" };
+  if (ticket.activity === "waiting_for_approval")
+    return { kind: "approval", text: ticket.remote?.message ?? report?.summary ?? "" };
   if (report?.state === "blocked" || report?.state === "failed") return { kind: "stuck", text: report.summary };
   if (ticket.watchdog_warning) return { kind: "watchdog", text: ticket.watchdog_warning };
   return undefined;
 }
 
 /** What a ticket needs, translated when they are the server's words; a worker's own stay as written. */
-export function attentionText(
-  ticket: Ticket,
-  need: { text: string } | undefined,
-  t: (source: string) => string,
-): string {
+export function attentionText(ticket: Ticket, need: { text: string } | undefined, t: Translate): string {
   if (!need?.text) return "";
+  if (ticket.remote && need.text === ticket.remote.message) return remoteText(ticket, t);
   const server = [
     ticket.start_error,
     ticket.blocked,
@@ -1156,8 +1191,11 @@ export function attentionText(
     ticket.quota_reserve?.message,
     ticket.watchdog_warning,
   ];
-  return server.includes(need.text) ? serverText(need.text, t) : need.text;
+  return server.includes(need.text) ? heldText(ticket, need.text, t) : need.text;
 }
+/** The server's words about a ticket: one for another machine may be held by what only that has. */
+export const heldText = (ticket: Pick<Ticket, "machine">, text: string | null | undefined, t: Translate): string =>
+  (ticket.machine && text ? machineHeld(text, t) : undefined) ?? serverText(text, t);
 
 /**
  * What a waiting row says under its title: the question or the reason itself,
@@ -1174,7 +1212,9 @@ export function attentionLine(
     if (failed || rest) return { state: false, failed, text: rest };
   }
   const text = oneLine(item.ticket ? attentionText(item.ticket, item, t) : item.text);
-  return { state: !text || !["question", "stuck", "ready"].includes(item.kind), failed: "", text };
+  // A sentence about another machine says the state itself.
+  const whole = ["question", "stuck", "ready"].includes(item.kind) || item.text === item.ticket?.remote?.message;
+  return { state: !text || !whole, failed: "", text };
 }
 
 /** All the client said when its worker stopped, when the one-line reason leaves some of it out. */
@@ -1299,6 +1339,7 @@ const ROW = {
   swapRunning: { id: "swap", label: "Continue on another endpoint" },
   executor: { id: "executor", label: "Change executor" },
   open: { id: "open", label: "Open session" },
+  openThere: { id: "open", label: "Open its session there" },
   message: { id: "message", label: "Send message" },
   answer: { id: "answer", label: "Answer" },
   /** Only opens the details, where the button that accepts is: named apart from it. */
@@ -1326,6 +1367,21 @@ export const isPillAction = (action: RowAction): boolean =>
  * Only cancelling asks first; every other action is one click.
  */
 export function ticketRowActions(ticket: Ticket, context: { session: boolean }): RowActions {
+  const actions = localRowActions(ticket, context);
+  if (!ticket.machine) return actions;
+  // Its worker is on another machine: an endpoint of this one does not run it, and it is not started or
+  // stopped from here. One that was cut off takes no message either.
+  const cut = remoteTrouble(ticket)?.kind;
+  const offered = (action: RowAction) =>
+    !ONLY_HERE.includes(action.id) && !(action.id === "message" && (cut === "interrupted" || cut === "lost"));
+  const named = (action: RowAction) => (action.id === "open" ? ROW.openThere : action);
+  return {
+    primary: actions.primary && offered(actions.primary) ? named(actions.primary) : undefined,
+    menu: actions.menu.filter(offered).map(named),
+  };
+}
+const ONLY_HERE: readonly RowActionId[] = ["swap", "executor", "restart", "interrupt"];
+function localRowActions(ticket: Ticket, context: { session: boolean }): RowActions {
   const open: RowAction[] = context.session ? [ROW.open] : [];
   const endReview = reviewEndable(ticket) ? [ROW.endReview] : [];
   if (workingAfterDelivery(ticket) && context.session && ticket.activity !== "starting") {
@@ -1556,14 +1612,19 @@ export function ticketStatus(ticket: Ticket): TicketStatus {
   }
   if (need) {
     const status = ATTENTION_STATUS[need.kind];
-    const label =
-      need.kind === "held" && ticket.base_error
+    const trouble = remoteTrouble(ticket);
+    const label = trouble?.yours
+      ? trouble.label
+      : need.kind === "held" && ticket.base_error
         ? "Base unavailable"
-        : need.kind === "stuck" && ticket.stall?.kind === "exited"
-          ? "Stuck (worker exited)"
-          : status.label;
+        : need.kind === "held" && ticket.machine
+          ? "Cannot be sent"
+          : need.kind === "stuck" && ticket.stall?.kind === "exited"
+            ? "Stuck (worker exited)"
+            : status.label;
     return {
       ...status,
+      tone: trouble?.yours ? trouble.tone : status.tone,
       label: need.kind === "watchdog" ? need.text : label,
       waiting: true,
       running:
@@ -1571,6 +1632,8 @@ export function ticketStatus(ticket: Ticket): TicketStatus {
     };
   }
   const quiet = (label: string, tone: TicketTone = "idle") => ({ tone, label, waiting: false, running: false });
+  const trouble = remoteTrouble(ticket);
+  if (trouble) return quiet(trouble.label, trouble.tone);
   switch (ticket.stage) {
     case "running":
     case "review":
@@ -1692,7 +1755,7 @@ export function ticketBranches(ticket: Ticket, t: (source: string, values?: Reco
 }
 
 /** The line under a ticket: what needs the person, else what its worker last said. */
-export function ticketNote(ticket: Ticket, t: (source: string) => string = source => source): string {
+export function ticketNote(ticket: Ticket, t: Translate = source => source): string {
   const said = (text: string | null | undefined) => serverText(text, t);
   if (ticket.start_error) return oneLine(said(ticket.start_error));
   if (ticket.stall?.pending_failover)

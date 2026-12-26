@@ -14,6 +14,7 @@ import { sessionMenu } from "./session-menu";
 import SessionRunInfo from "./SessionRunInfo.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import { isBrain, ticketMarks } from "./orchestrator";
+import { standInMachine } from "./ticket-remote";
 import { STATE_HINT, STATE_LABEL, sessionState, type SessionState } from "./session-badge";
 import SessionBadge from "./SessionBadge.vue";
 
@@ -59,7 +60,8 @@ const menuItems = () =>
       open: () => emit("open", props.session),
       info: () => (showInfo.value = true),
       rename: beginRename,
-      environment: () => emit("environment", props.session.id),
+      // A stand-in runs nothing here to give an environment.
+      environment: elsewhere.value === undefined ? () => emit("environment", props.session.id) : undefined,
       keep: () => emit("keep", props.session),
       archive: archiveSession,
       remove: () => emit("delete", props.session),
@@ -76,7 +78,15 @@ const ticketMark = computed(() => {
   const mark = ticketMarks.value.get(props.session.id);
   if (!mark) return undefined;
   const part = { worker: "", reviewer: t("Review session"), verifier: t("Acceptance session") }[mark.role];
-  return { role: mark.role, text: part ? `${mark.ticket_key} · ${part}` : mark.ticket_key };
+  return {
+    role: mark.role,
+    text: [mark.ticket_key, part, mark.machine && standInMachine(mark, t)].filter(Boolean).join(" · "),
+  };
+});
+/** The machine its worker is really on, of a session that only stands in for it. */
+const elsewhere = computed(() => {
+  const mark = ticketMarks.value.get(props.session.id);
+  return mark?.machine ? standInMachine(mark, t) : undefined;
 });
 const asleep = computed(() => props.session.status === "stopped" && !!props.session.stop_reason);
 const state = computed(() => sessionState(props.session));
@@ -101,11 +111,13 @@ const reviewerStatus = computed(() => {
   return { ...entry, tip: props.session.error || props.session.stop_reason || entry.label };
 });
 const statusTip = computed(() =>
-  asleep.value
-    ? `${t("Asleep")}\n${props.session.stop_reason}`
-    : props.session.error
-      ? `${t(STATE_LABEL[state.value])}\n${props.session.error}`
-      : t(STATE_HINT[state.value] ?? STATE_LABEL[state.value]),
+  elsewhere.value !== undefined
+    ? t("Runs on {machine}; opens its ticket", { machine: elsewhere.value })
+    : asleep.value
+      ? `${t("Asleep")}\n${props.session.stop_reason}`
+      : props.session.error
+        ? `${t(STATE_LABEL[state.value])}\n${props.session.error}`
+        : t(STATE_HINT[state.value] ?? STATE_LABEL[state.value]),
 );
 const renaming = ref(false),
   titleDraft = ref(props.session.title),

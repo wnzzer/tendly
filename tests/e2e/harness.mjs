@@ -92,6 +92,8 @@ export async function startGateway({ host = '127.0.0.1', server = process.env.TE
     base, home, workspace, token: TOKEN, output,
     /** The same gateway again: its address, its state, and pages left open on it. */
     async restart() { await down(); await up(); },
+    /** Its two halves, for what happens while it is away. */
+    down, up,
     async stop() {
       process.off('exit', orphan);
       await down();

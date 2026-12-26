@@ -37,6 +37,7 @@ import {
   type Ticket,
 } from "./orchestrator";
 import { ticketExecutor } from "./ticket-executor";
+import { machineName } from "./ticket-remote";
 import { reviewHidesRowWord, ticketReviewState } from "./ticket-review";
 
 const props = defineProps<{
@@ -94,6 +95,7 @@ const who = (ticket: Ticket) => {
   const fallback = ticketFallbacks(ticket);
   return [
     executor.client,
+    ticket.machine ? t("On {machine}", { machine: machineName(ticket, t) }) : "",
     executor.model,
     reviewDeferredText(ticket, t),
     props.after(ticket),

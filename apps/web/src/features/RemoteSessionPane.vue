@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, provide, ref } from "vue";
 import type { EndpointProfile, PaneNode, Session } from "@tendly/protocol";
+import ActionButton from "./ActionButton.vue";
 import Icon from "./Icon.vue";
 import Skeleton from "./Skeleton.vue";
 import SessionPane from "./SessionPane.vue";
 import { errorMessage, rememberRemote, request, sessionPath } from "./api";
 import { paneString } from "./pane-context";
 import { openPeerWindow } from "./peers";
-import { IS_REMOTE_PANE } from "./remote-session";
+import { IS_REMOTE_PANE, REMOTE_RETURNS } from "./remote-session";
 import { useI18n } from "../i18n";
 
 /**
@@ -20,8 +21,12 @@ const props = defineProps<{ pane: PaneNode }>();
 const emit = defineEmits<{ openSession: [machine: { id: string; name: string }, session: Session] }>();
 const { t } = useI18n();
 provide(IS_REMOTE_PANE, true);
+const returns = ref(0);
+provide(REMOTE_RETURNS, returns);
 
-const REFRESH = 15_000;
+const REFRESH = 15_000,
+  /** While it does not answer: soon enough that it is noticed when it does. */
+  RETRY = 5_000;
 const machine = computed(() => ({
   id: paneString(props.pane, "machine_id")!,
   name: paneString(props.pane, "machine_name") ?? "",
@@ -29,27 +34,43 @@ const machine = computed(() => ({
 const sessionId = computed(() => paneString(props.pane, "remote_session_id")!);
 const session = ref<Session>(),
   profiles = ref<EndpointProfile[]>([]),
-  problem = ref("");
+  problem = ref(""),
+  checking = ref(false);
+/** A terminal has no conversation to read again: it is opened anew. */
+const paneKey = computed(() =>
+  session.value?.provider === "terminal" || session.value?.interaction_mode === "pty"
+    ? `session:${session.value.id}:${returns.value}`
+    : `session:${session.value?.id}`,
+);
 
 let timer: ReturnType<typeof setTimeout> | undefined,
   disposed = false;
 async function load() {
   clearTimeout(timer);
+  checking.value = true;
   rememberRemote(machine.value.id, [sessionId.value]);
   try {
     const found = await request<Session>(sessionPath(sessionId.value));
     if (disposed) return;
     rememberRemote(machine.value.id, [found.workspace_id]);
+    const back = !!session.value && !!problem.value;
     session.value = found;
     problem.value = "";
+    if (back) returns.value++;
+    if (!profiles.value.length) void loadProfiles();
   } catch (cause) {
     if (!disposed) problem.value = errorMessage(cause);
+  } finally {
+    checking.value = false;
   }
   if (!disposed)
-    timer = setTimeout(() => {
-      if (document.visibilityState === "visible") void load();
-      else timer = setTimeout(load, REFRESH);
-    }, REFRESH);
+    timer = setTimeout(
+      () => {
+        if (document.visibilityState === "visible") void load();
+        else timer = setTimeout(load, REFRESH);
+      },
+      problem.value ? RETRY : REFRESH,
+    );
 }
 async function loadProfiles() {
   try {
@@ -87,9 +108,18 @@ function openWindow() {
     <div class="remote-pane-bar">
       <Icon name="monitor" :size="12" /><span>{{ machine.name }}</span>
     </div>
+    <!-- What is on screen stays: it is what was said until the machine went away. -->
+    <div v-if="session && problem" class="inline-notice remote-pane-down" role="status">
+      <span
+        ><strong>{{ t("{machine} is out of reach", { machine: machine.name }) }}</strong>
+        {{ t("What you see may be out of date. It connects again by itself once the machine is back.") }}
+        <small>{{ problem }}</small></span
+      >
+      <ActionButton class="small-button" :busy="checking" @click="load">{{ t("Check again") }}</ActionButton>
+    </div>
     <SessionPane
       v-if="session"
-      :key="`session:${session.id}`"
+      :key="paneKey"
       :pane-id="pane.id"
       :session="session"
       :sessions="[session]"
@@ -145,6 +175,21 @@ function openWindow() {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.remote-pane-down {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.remote-pane-down > span {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.remote-pane-down small {
+  display: block;
+  font-size: var(--text-xs);
+  opacity: 0.85;
 }
 .remote-pane-actions {
   display: flex;

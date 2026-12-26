@@ -105,3 +105,17 @@ test("a list row shows only how long the turn has run; tokens and the tool are i
   const untimed = await render({ compact: true, ticket: ticket({ run: { tool: "Bash" } }), tokens: tokens() });
   assert.match(untimed, /class="run-what"[^>]*>Bash</);
 });
+
+test("a ticket on another machine names it, also when nothing runs; one of this machine does not", async () => {
+  const away = {
+    machine: "m",
+    machine_name: "Studio <b>",
+    remote: { status: "running", state: "running", reachable: false },
+  };
+  const html = await render({ ticket: ticket(away), compact: true });
+  assert.match(html, /class="run-machine"/);
+  assert.match(html, /Studio &lt;b&gt;/);
+  assert.doesNotMatch(html, /run-time/, "what it did last is not what it does now");
+  assert.match(html, /aria-label="On Studio &lt;b&gt;"/);
+  assert.doesNotMatch(await render({ ticket: ticket(), compact: true }), /run-machine/);
+});

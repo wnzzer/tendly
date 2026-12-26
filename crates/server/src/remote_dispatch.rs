@@ -525,6 +525,27 @@ fn activity(row: &RemoteDispatch) -> &'static str {
     }
 }
 
+/// How many tickets each paired machine is at work on for this one: those
+/// started there whose worker has not ended or been cut off.
+pub(crate) async fn running(state: &AppState) -> Result<HashMap<Uuid, usize>> {
+    let rows = db(state, |store| store.open_remote_dispatches()).await?;
+    let mut running = HashMap::new();
+    for row in rows {
+        let started = matches!(
+            row.state,
+            RemoteDispatchState::Starting | RemoteDispatchState::Running
+        );
+        let over = matches!(
+            row.status.as_deref(),
+            Some("finished" | "interrupted" | "start_failed" | "cancelled")
+        );
+        if started && !over && !row.lost {
+            *running.entry(row.machine_id).or_default() += 1;
+        }
+    }
+    Ok(running)
+}
+
 /// How a run stands, in a sentence.
 fn said(row: &RemoteDispatch, uncertain: bool) -> String {
     let name = &row.machine_name;

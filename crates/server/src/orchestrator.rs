@@ -1608,22 +1608,34 @@ async fn person_view_with(
 
 /// Tickets' sessions as the sidebar marks them: each worker, and the reviewer
 /// and verifier sessions it has had, each with the ticket key and its role.
+/// The worker of a ticket on another machine only stands in for the one there:
+/// its mark names the machine and the ticket, which is what opening it opens.
 /// One store call for all of them (a brain can have thousands).
 async fn ticket_session_marks(
     state: &AppState,
     tickets: &[Ticket],
 ) -> Result<Vec<Value>, ApiError> {
-    let workers: Vec<(SessionId, String)> = tickets
+    let workers: Vec<(SessionId, String, Value)> = tickets
         .iter()
-        .filter_map(|ticket| ticket.session_id.map(|id| (id, ticket.key.clone())))
+        .filter_map(|ticket| {
+            let id = ticket.session_id?;
+            let mut mark = json!({ "session_id": id, "ticket_key": ticket.key, "role": "worker" });
+            if let Some(machine) = ticket.machine {
+                mark["ticket_id"] = json!(ticket.id);
+                mark["requirement_id"] = json!(ticket.requirement_id);
+                mark["machine"] = json!(machine);
+                mark["machine_name"] = json!(state.peers.name_of(machine));
+            }
+            Some((id, ticket.key.clone(), mark))
+        })
         .collect();
     if workers.is_empty() {
         return Ok(Vec::new());
     }
     db(state, move |store| {
         let mut marks = Vec::new();
-        for (worker, key) in workers {
-            marks.push(json!({ "session_id": worker, "ticket_key": key, "role": "worker" }));
+        for (worker, key, mark) in workers {
+            marks.push(mark);
             for child in store.agent_children(worker)? {
                 if let Some(role) = store.session_role(child)?
                     && matches!(
