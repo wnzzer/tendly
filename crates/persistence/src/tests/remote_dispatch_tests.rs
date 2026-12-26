@@ -179,6 +179,10 @@ fn a_report_from_elsewhere_is_taken_once_and_stays_until_it_is_applied() {
     let numbers: Vec<i64> = waiting().into_iter().map(|(remote, _)| remote).collect();
     assert_eq!(numbers, [41, 43, 45]);
     assert_eq!(waiting()[0].1, first.id);
+    // Known by its run and number, applied or not.
+    assert!(store.has_dispatch_report(row.run_id, 41).unwrap());
+    assert!(!store.has_dispatch_report(row.run_id, 9999).unwrap());
+    assert!(!store.has_dispatch_report(Uuid::new_v4(), 41).unwrap());
     store.dispatch_report_applied(row.run_id, 41).unwrap();
     store.dispatch_report_applied(row.run_id, 43).unwrap();
     assert_eq!(waiting(), [(45, second.id)]);

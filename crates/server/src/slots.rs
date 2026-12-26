@@ -204,6 +204,11 @@ async fn reworking(state: &AppState, ticket: &Ticket) -> Result<bool, ApiError> 
             }
         }
     }
+    repair_on_its_way(state, ticket).await
+}
+
+/// Whether the review's blockers wait to be given to the ticket's worker.
+pub(crate) async fn repair_on_its_way(state: &AppState, ticket: &Ticket) -> Result<bool, ApiError> {
     let Some(message) = crate::verifier::repair_message(ticket) else {
         return Ok(false);
     };

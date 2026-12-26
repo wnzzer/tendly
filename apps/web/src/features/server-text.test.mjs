@@ -36,6 +36,9 @@ test("the reasons a ticket is not restarted are said in the page's language", ()
     "This ticket's worker is on another machine, and this version cannot restart it from here. Look at it on that machine, or cancel the ticket.",
     "This ticket's worker runs on another machine. This session only stands in for it here and cannot be started; open the worker on that machine.",
     "This session stands in for a worker on another machine, which has not finished and cleaned up yet.",
+    "The result of a ticket on another machine goes to this worktree, and that machine has not finished and cleaned up yet. Cancel the ticket, or wait until it is over there.",
+    "The result of a ticket on another machine goes to this branch, and that machine has not finished and cleaned up yet. Cancel the ticket, or wait until it is over there.",
+    "The worktree the other machine's work was brought to is gone, so the work cannot be checked here.",
     "The machine this ticket names is no longer paired with this one. Change the ticket's machine.",
   ])
     assert.match(serverText(reason, zh), /工单/);

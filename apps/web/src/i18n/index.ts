@@ -3614,6 +3614,12 @@ export const zhCN: Readonly<Record<string, string>> = {
     "工单的 worker 在另一台机器上运行。这个会话只是它在本机的替身，不能启动；请到那台机器上打开 worker。",
   "This session stands in for a worker on another machine, which has not finished and cleaned up yet.":
     "这个会话是工单在另一台机器上的 worker 的替身，那边还没有结束并清理。",
+  "The result of a ticket on another machine goes to this worktree, and that machine has not finished and cleaned up yet. Cancel the ticket, or wait until it is over there.":
+    "另一台机器上的工单，结果要放进这个工作树，而那边还没有结束并清理。请取消工单，或等那边结束。",
+  "The result of a ticket on another machine goes to this branch, and that machine has not finished and cleaned up yet. Cancel the ticket, or wait until it is over there.":
+    "另一台机器上的工单，结果要放进这个分支，而那边还没有结束并清理。请取消工单，或等那边结束。",
+  "The worktree the other machine's work was brought to is gone, so the work cannot be checked here.":
+    "放另一台机器成果的工作树已经不在，无法在本机检查这张工单。",
   "The machine this ticket names is no longer paired with this one. Change the ticket's machine.":
     "工单指定的机器已不再与本机配对，请给工单换一台机器。",
   "The ticket is waiting for acceptance; only the person sends it back to a stopped worker.":

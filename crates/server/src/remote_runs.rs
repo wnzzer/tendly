@@ -379,8 +379,14 @@ async fn places(state: &AppState, peer: Uuid, endpoint: Option<Uuid>) -> Result<
     let running = running_for(state, peer).await?;
     let settings = crate::scheduler::settings(state);
     let mut taken = working(state).await?;
-    let holders = crate::slots::holders(state).await?;
-    taken.extend(holders.into_iter().map(|holder| holder.endpoint_id));
+    // A ticket of this machine that is worked on elsewhere takes nothing here;
+    // its review does.
+    let holders = crate::slots::holders(state).await?.into_iter();
+    taken.extend(
+        holders
+            .filter(|holder| holder.machine.is_none())
+            .map(|holder| holder.endpoint_id),
+    );
     let working = taken.len();
     let on_endpoint = taken
         .iter()
@@ -419,6 +425,25 @@ async fn places(state: &AppState, peer: Uuid, endpoint: Option<Uuid>) -> Result<
         None
     };
     Ok(Places { running, full })
+}
+
+/// The same for a run that is new: like a ticket started here, it leaves the
+/// endpoint the quota the person keeps back (crate::quota_reserve). One that
+/// goes on is not asked, as no repair here is. It may ask for the figures, so
+/// call it without a lock.
+async fn new_places(state: &AppState, peer: Uuid, endpoint: Option<Uuid>) -> Result<Places> {
+    let mut places = places(state, peer, endpoint).await?;
+    if places.full.is_none()
+        && let Some(id) = endpoint
+        && let Some(profile) = db(state, move |store| store.get_endpoint_profile(id)).await?
+    {
+        let settings = crate::scheduler::settings(state);
+        let reserve = crate::quota_reserve::assess(state, &profile, &settings, true).await?;
+        places.full = reserve
+            .warning()
+            .map(|warning| ("quota_reserve", warning.to_owned()));
+    }
+    Ok(places)
 }
 
 // ---- Before a run.
@@ -571,7 +596,7 @@ async fn prepare(
     let best = found.remove(0);
     let (endpoint, list) = endpoints(&state, provider, input.endpoint_id, model.as_deref()).await?;
     let wanted = endpoint["id"].as_str().and_then(|id| id.parse().ok());
-    let places = places(&state, peer.id, wanted).await?;
+    let places = new_places(&state, peer.id, wanted).await?;
     Ok(Json(json!({
         "workspace": {
             "id": best.workspace.id, "name": best.workspace.name, "path": best.workspace.root_path,
@@ -854,7 +879,7 @@ async fn begin(
         )
         .with(json!({ "reason": endpoint["reason"] })));
     }
-    places(state, peer.id, Some(input.endpoint_id))
+    new_places(state, peer.id, Some(input.endpoint_id))
         .await?
         .admit()?;
     receive(state, peer, id, input.workspace_id, &input.commit).await?;

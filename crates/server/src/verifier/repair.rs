@@ -377,7 +377,7 @@ pub(crate) async fn head_to_deliver(state: &AppState, ticket: &Ticket) -> Option
         return None;
     }
     let worker = worker_of(state, ticket).await.ok()?;
-    checkout_head(state, &worker).await
+    checkout_head(state, ticket, &worker).await
 }
 
 /// Let its open reviews go on after delivery at `head` ([`head_to_deliver`]).

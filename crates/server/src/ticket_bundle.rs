@@ -1196,13 +1196,21 @@ pub(crate) async fn import_for_run(
     Ok(name)
 }
 
+/// The Git directory of the repository at `path`, the same for all of its
+/// worktrees.
+pub(crate) async fn common_dir(path: &Path) -> Result<PathBuf> {
+    let found = Repo::of(path).await?.0;
+    Ok(crate::paths::canonicalize_async(&found)
+        .await
+        .unwrap_or(found))
+}
+
 /// On the machine that owns the ticket: check the result `head`, keep it at
 /// `refs/tendly/in/<run>` (returned) and fast-forward `branch` to it. When the
 /// branch cannot be fast-forwarded it is left alone and the ref stays.
 ///
-/// A run that went on after its result was taken hands in the next one the same
-/// way, under the same id and `base`. That must build on the one before;
-/// otherwise it is refused as [`BundleError::RefTaken`] and nothing changes.
+/// The same as [`keep_result`] and then [`advance_branch`].
+#[cfg(test)]
 pub(crate) async fn import_result(
     repo: &Path,
     run: Uuid,
@@ -1211,29 +1219,31 @@ pub(crate) async fn import_result(
     bundle: &BundleFile,
     branch: &str,
 ) -> Result<String> {
+    branch_tip(&Repo::of(repo).await?, repo, branch).await?;
+    let kept = keep_result(repo, run, base, head, bundle).await?;
+    advance_branch(repo, run, head, branch).await?;
+    Ok(kept)
+}
+
+/// The first half: check the result `head` and keep it at the ref returned. It
+/// may take a while, and moves no branch.
+///
+/// A run that went on after its result was taken hands in the next one the same
+/// way, under the same id and `base`. That must build on the one before;
+/// otherwise it is refused as [`BundleError::RefTaken`] and nothing changes.
+pub(crate) async fn keep_result(
+    repo: &Path,
+    run: Uuid,
+    base: &str,
+    head: &str,
+    bundle: &BundleFile,
+) -> Result<String> {
     let base = checked_oid(base)?;
     let head = checked_oid(head)?;
-    // `check-ref-format --branch` would expand `@{-1}`.
-    if branch.contains("@{") || valid_branch(repo, branch).await.is_err() {
-        return Err(BundleError::Invalid(format!(
-            "Invalid branch name: {branch:?}"
-        )));
-    }
     let real = Repo::of(repo).await?;
     if !real.is_commit(base).await? {
         return Err(BundleError::MissingCommits(vec![base.to_owned()]));
     }
-    let tip = format!("refs/heads/{branch}^{{commit}}");
-    let tip = real
-        .run(&["rev-parse", "--verify", "--quiet", &tip])
-        .await?;
-    if !tip.ok {
-        return Err(BundleError::Invalid(format!(
-            "Branch {branch} does not exist"
-        )));
-    }
-    let tip = tip.text();
-
     let quarantine = unpack(&real, bundle, head, LIMITS).await?;
     if !quarantine.repo.is_ancestor(base, head).await? {
         return Err(BundleError::NotDescendant {
@@ -1251,9 +1261,38 @@ pub(crate) async fn import_result(
     check_tree(&quarantine.repo, head).await?;
     admit(&real, &quarantine).await?;
     real.advance_ref(&kept, head).await?;
+    Ok(kept)
+}
 
+/// The commit a branch of the repository is at.
+async fn branch_tip(real: &Repo, repo: &Path, branch: &str) -> Result<String> {
+    // `check-ref-format --branch` would expand `@{-1}`.
+    if branch.contains("@{") || valid_branch(repo, branch).await.is_err() {
+        return Err(BundleError::Invalid(format!(
+            "Invalid branch name: {branch:?}"
+        )));
+    }
+    let tip = format!("refs/heads/{branch}^{{commit}}");
+    let tip = real
+        .run(&["rev-parse", "--verify", "--quiet", &tip])
+        .await?;
+    if !tip.ok {
+        return Err(BundleError::Invalid(format!(
+            "Branch {branch} does not exist"
+        )));
+    }
+    Ok(tip.text())
+}
+
+/// The second half: fast-forward `branch` to a result that is kept, or leave it
+/// alone and say why it cannot be.
+pub(crate) async fn advance_branch(repo: &Path, run: Uuid, head: &str, branch: &str) -> Result<()> {
+    let head = checked_oid(head)?;
+    let real = Repo::of(repo).await?;
+    let tip = branch_tip(&real, repo, branch).await?;
+    let kept = format!("refs/tendly/in/{run}");
     if tip == head {
-        return Ok(kept);
+        return Ok(());
     }
     if !real.is_ancestor(&tip, head).await? {
         return Err(BundleError::NotFastForward {
@@ -1317,11 +1356,11 @@ pub(crate) async fn import_result(
             kept,
         });
     }
-    Ok(kept)
+    Ok(())
 }
 
 /// What a worktree is at, if not at `tip` on `branch` any more.
-async fn moved_on(worktree: &Path, branch: &str, tip: &str) -> Result<Option<String>> {
+pub(crate) async fn moved_on(worktree: &Path, branch: &str, tip: &str) -> Result<Option<String>> {
     let on = run_in(worktree, &["symbolic-ref", "--quiet", "HEAD"]).await?;
     if !on.ok || on.text() != format!("refs/heads/{branch}") {
         let on = on.text();

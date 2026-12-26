@@ -402,6 +402,26 @@ pub async fn session_cwd(state: &AppState, session: &Session) -> Result<PathBuf>
     }
 }
 
+/// The directory a ticket's work is judged in: its worker's. A worker on another
+/// machine has none here but the worktree its code is brought to. Without that
+/// nothing can be judged; the workspace directory does not have the work.
+pub(crate) async fn work_cwd(
+    state: &AppState,
+    ticket: &tendly_domain::Ticket,
+    worker: &Session,
+) -> Result<PathBuf> {
+    if ticket.machine.is_some()
+        && ticket.deliverable == tendly_domain::Deliverable::Code
+        && ticket.stage != tendly_domain::TicketStage::Delivered
+        && worker.checkout_path.is_none()
+    {
+        return Err(ApiError::conflict(
+            "The worktree the other machine's work was brought to is gone, so the work cannot be checked here.",
+        ));
+    }
+    session_cwd(state, worker).await
+}
+
 /// Move a session to another checkout. Stops it first if it is idle, as an
 /// endpoint change does; a turn in progress or an open approval refuses.
 async fn set_checkout(
@@ -554,6 +574,7 @@ async fn rename_branch(
 ) -> Result<Json<workspace_io::GitBranches>> {
     let _guard = state.operations.lock().await;
     let repo = root(&state, id).await?;
+    crate::remote_dispatch::refuse_kept_branch(&state, &repo, input.from.trim()).await?;
     workspace_io::git_branch_rename(&repo, input.from.trim(), input.to.trim()).await?;
     let listed = workspace_io::git_branches(&repo).await?;
     refresh_labels(&state, id, &listed).await;
@@ -567,6 +588,7 @@ async fn delete_branch(
 ) -> Result<Json<workspace_io::GitBranches>> {
     let _guard = state.operations.lock().await;
     let repo = root(&state, id).await?;
+    crate::remote_dispatch::refuse_kept_branch(&state, &repo, input.branch.trim()).await?;
     workspace_io::git_branch_delete(&repo, input.branch.trim(), input.force).await?;
     Ok(Json(workspace_io::git_branches(&repo).await?))
 }
@@ -627,6 +649,7 @@ async fn claim(
 ) -> Result<crate::worktree_cleanup::Claim> {
     let _guard = state.operations.lock().await;
     crate::worktree_cleanup::unclaimed(path)?;
+    crate::remote_dispatch::refuse_kept_worktree(state, path).await?;
     let bound = bound_to(state, id, path).await?;
     let running = running(state, &bound);
     if running > 0 {
@@ -682,7 +705,8 @@ async fn cleanup_candidates(
 
 /// A branch a session was just moved to: its worktree is that session's
 /// checkout and nothing was committed there yet. It reads as merged, but it
-/// is where the session's work is about to go, so it is not cleaned up.
+/// is where the session's work is about to go, so it is not cleaned up. Nor is
+/// one that another machine's work goes to, or comes from, until that is over.
 async fn just_moved_to(
     state: &AppState,
     id: WorkspaceId,
@@ -690,11 +714,16 @@ async fn just_moved_to(
     branch: &str,
     worktree: Option<&str>,
 ) -> Result<bool> {
+    if crate::remote_dispatch::keeps_branch(state, repo, branch).await? {
+        return Ok(true);
+    }
     let Some(path) = worktree else {
         return Ok(false);
     };
     // Kept for the machine whose ticket it is, until that has the result.
-    if crate::remote_runs::keeps(state, path).await? {
+    if crate::remote_runs::keeps(state, path).await?
+        || crate::remote_dispatch::keeps(state, path).await?
+    {
         return Ok(true);
     }
     Ok(!bound_to(state, id, path).await?.is_empty()

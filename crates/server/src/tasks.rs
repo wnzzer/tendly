@@ -480,6 +480,9 @@ async fn merge_task(
             "The task's worktree is still being prepared",
         ));
     }
+    // By its path: whichever session here stands in for the other machine.
+    crate::remote_dispatch::refuse_kept_worktree(&state, &task.worktree).await?;
+    crate::remote_dispatch::refuse_kept_branch(&state, &task.repo, &task.branch).await?;
     workspace_io::check_worktree_for_removal(FsPath::new(&task.worktree)).await?;
     let base_ref = git_text(
         &task.repo,
@@ -642,6 +645,9 @@ async fn close_task(
             "The task's worktree is still being prepared",
         ));
     }
+    // By its path: whichever session here stands in for the other machine.
+    crate::remote_dispatch::refuse_kept_worktree(&state, &task.worktree).await?;
+    crate::remote_dispatch::refuse_kept_branch(&state, &task.repo, &task.branch).await?;
     workspace_io::check_worktree_for_removal(FsPath::new(&task.worktree)).await?;
     settle_confirmed(&state, &session, &task, confirm).await?;
     if !input.discard {

@@ -1484,6 +1484,19 @@ pub(crate) async fn lock_ready(
     }
 }
 
+/// The same with CHANGES held already, for work that is brought to the
+/// ticket's branch in the same step: before that there is nothing to list.
+pub(crate) async fn ready_paths_held(
+    state: &AppState,
+    session: SessionId,
+) -> Result<ReadyPaths, ApiError> {
+    let ticket = db(state, move |store| store.ticket_of_session(session)).await?;
+    Ok(ReadyPaths(match &ticket {
+        Some(ticket) => crate::orchestrator::ready_paths(state, ticket).await,
+        None => None,
+    }))
+}
+
 /// Move a ready worker's ticket to review. Call under CHANGES, in the
 /// same critical section as writing the report, so acceptance cannot race
 /// ahead of the sensitive-path check for a newer report.

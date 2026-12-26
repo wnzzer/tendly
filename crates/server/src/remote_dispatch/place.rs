@@ -24,8 +24,11 @@ const LATER: Duration = Duration::from_secs(20);
 
 /// What became of trying to send a ticket out.
 pub(super) enum Placed {
-    /// Its run was started, or may have been: it is followed from here on.
+    /// Its run was started: it is followed from here on.
     Out,
+    /// It may have been started, and is asked for again under the same id.
+    /// `away` when the machine did not answer.
+    Unsure { away: bool },
     /// Something there has to come free first. `machine` when no other
     /// ticket would find a place there either.
     Later { wait: Waiting, machine: bool },
@@ -127,7 +130,7 @@ fn settle(
     placed: Placed,
 ) {
     match placed {
-        Placed::Out => {
+        Placed::Out | Placed::Unsure { .. } => {
             scheduler::started(ticket.id);
             WAKE.notify_one();
         }
@@ -203,6 +206,9 @@ async fn adopted(state: &AppState, ticket: &Ticket) -> Result<bool> {
     {
         current.stage = TicketStage::Running;
         current.session_id = Some(row.session_id);
+        if current.deliverable == Deliverable::Code {
+            current.review_base = Some(row.base_commit.clone());
+        }
         current.updated_at = Utc::now();
         db(state, move |store| store.update_ticket(&current)).await?;
     }
@@ -229,10 +235,9 @@ async fn earlier(
         return Ok(None);
     };
     let unused = row.head.is_none() && row.cursor == 0;
-    let there = session
-        .checkout_path
-        .as_deref()
-        .is_some_and(|path| std::path::Path::new(path).is_dir());
+    let there = session.checkout_path.as_deref().is_some_and(|path| {
+        std::path::Path::new(path).is_dir() && crate::worktree_cleanup::unclaimed(path).is_ok()
+    });
     Ok((unused
         && there
         && session.archived_at.is_none()
@@ -325,10 +330,8 @@ async fn send(
         let why = found["slot"]["message"]
             .as_str()
             .unwrap_or("it has no place free");
-        return Ok(Placed::Later {
-            wait: Waiting::new("machine_slots", format!("{name}: {why}")),
-            machine: true,
-        });
+        let reason = found["slot"]["reason"].as_str();
+        return Ok(no_place(&name, reason, format!("{name}: {why}")));
     }
 
     let budget = found["max_task_bytes"]
@@ -485,8 +488,26 @@ pub(super) async fn start(state: &AppState, row: &mut RemoteDispatch) -> Result<
         .ok_or_else(|| ApiError::internal("a run without its request"))?;
     // It may have been sent before; then no answer still says nothing.
     let asked_before = row.state == RemoteDispatchState::Starting;
-    row.state = RemoteDispatchState::Starting;
-    save(state, row).await?;
+    if !asked_before {
+        // Sending the code may have taken a while. Whoever ends the ticket
+        // after this finds a run that was asked for, and it is ended there.
+        let _change = CHANGES.lock().await;
+        let wanted = ticket_of(state, row.ticket_id)
+            .await?
+            .is_some_and(|ticket| {
+                ticket.stage == TicketStage::Running
+                    && ticket.session_id == Some(row.session_id)
+                    && ticket.machine == Some(row.machine_id)
+            });
+        if !wanted {
+            row.state = RemoteDispatchState::Closing;
+            save(state, row).await?;
+            look_at(row.run_id);
+            return Ok(Placed::Changed);
+        }
+        row.state = RemoteDispatchState::Starting;
+        save(state, row).await?;
+    }
     let path = format!("{}/start", row.run_id);
     let name = row.machine_name.clone();
     let (placed, burnt) = match post(state, row.machine_id, &path, &request).await {
@@ -511,7 +532,7 @@ pub(super) async fn start(state: &AppState, row: &mut RemoteDispatch) -> Result<
             // It may well be running there.
             row.problem = Some(why);
             save(state, row).await?;
-            return Ok(Placed::Out);
+            return Ok(Placed::Unsure { away: true });
         }
         // Paired anew since: the run may be there, under who this was then.
         Err(Trouble::Refused(refused))
@@ -520,13 +541,19 @@ pub(super) async fn start(state: &AppState, row: &mut RemoteDispatch) -> Result<
             row.problem = Some(refused.message);
             row.lost = true;
             save(state, row).await?;
-            return Ok(Placed::Out);
+            return Ok(Placed::Unsure { away: false });
+        }
+        // It says nothing of what an earlier request came to.
+        Err(Trouble::Refused(refused)) if !never_started(&refused, asked_before) => {
+            row.problem = Some(refused.message);
+            save(state, row).await?;
+            return Ok(Placed::Unsure { away: false });
         }
         Err(Trouble::Unpaired(why)) if asked_before => {
             row.problem = Some(why);
             row.lost = true;
             save(state, row).await?;
-            return Ok(Placed::Out);
+            return Ok(Placed::Unsure { away: false });
         }
         Err(Trouble::Refused(refused)) => refused_start(&name, &refused),
         Err(trouble) => (unanswered(&name, trouble), false),
@@ -543,19 +570,51 @@ pub(super) async fn start(state: &AppState, row: &mut RemoteDispatch) -> Result<
     Ok(placed)
 }
 
+/// Whether a refusal shows that the run was not started. Of a first request
+/// any does that the machine did not fail over. When an earlier one may have
+/// arrived, only those do that are given after the run was looked for and not
+/// found (`remote_runs::begin`): not that this machine may not ask any more.
+fn never_started(refused: &Refused, asked_before: bool) -> bool {
+    if !asked_before {
+        return refused.status.is_client_error() && refused.status != StatusCode::REQUEST_TIMEOUT;
+    }
+    matches!(
+        refused.code.as_str(),
+        "busy"
+            | "endpoint_unavailable"
+            | "cancelled"
+            | "acknowledged"
+            | "missing_commits"
+            | "no_repository"
+            | "bad_bundle"
+            | "unsupported_code"
+    )
+}
+
+/// There is no place for the ticket there. What only its endpoint is short of
+/// leaves the machine to other tickets.
+fn no_place(name: &str, reason: Option<&str>, text: String) -> Placed {
+    let wait = match reason {
+        Some("quota_reserve") => {
+            let mut wait = Waiting::new("quota_reserve", text);
+            wait.endpoint = Some(name.to_owned());
+            wait
+        }
+        _ => Waiting::new("machine_slots", text),
+    };
+    Placed::Later {
+        wait,
+        machine: !matches!(reason, Some("endpoint_limit" | "quota_reserve")),
+    }
+}
+
 /// What a refusal to start means for the ticket, and whether the run id is
 /// used up.
 fn refused_start(name: &str, refused: &Refused) -> (Placed, bool) {
     let message = refused.message.trim_end_matches('.');
     let text = format!("{name}: {message}");
     match refused.code.as_str() {
-        "busy" => (
-            Placed::Later {
-                wait: Waiting::new("machine_slots", text),
-                machine: refused.reason.as_deref() != Some("endpoint_limit"),
-            },
-            false,
-        ),
+        "busy" => (no_place(name, refused.reason.as_deref(), text), false),
         "endpoint_unavailable" => (
             Placed::Later {
                 wait: Waiting::new("machine_endpoint", text),
@@ -688,7 +747,7 @@ async fn stand_in(
         return Ok(None);
     };
     current.session_id = Some(session.id);
-    if current.deliverable == Deliverable::Code && current.review_base.is_none() {
+    if current.deliverable == Deliverable::Code {
         current.review_base = Some(origin.commit.clone());
     }
     current.updated_at = Utc::now();

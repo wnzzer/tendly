@@ -135,8 +135,10 @@ pub async fn session_of(state: &AppState, ticket: &Ticket, role: AgentRole) -> O
     None
 }
 
-async fn checkout_head(state: &AppState, worker: &Session) -> Option<String> {
-    let dir = crate::checkouts::session_cwd(state, worker).await.ok()?;
+async fn checkout_head(state: &AppState, ticket: &Ticket, worker: &Session) -> Option<String> {
+    let dir = crate::checkouts::work_cwd(state, ticket, worker)
+        .await
+        .ok()?;
     crate::workspace_io::valid_rev(&dir, "HEAD").await.ok()
 }
 
@@ -263,7 +265,9 @@ async fn snapshot(
             resume.notified().await;
         }
         let worker = worker_of(state, ticket).await.ok()?;
-        let dir = crate::checkouts::session_cwd(state, &worker).await.ok()?;
+        let dir = crate::checkouts::work_cwd(state, ticket, &worker)
+            .await
+            .ok()?;
         snapshot_of(&dir).await
     })
     .await
@@ -385,7 +389,7 @@ pub(crate) async fn changed_paths(
 ) -> Result<Vec<String>, ApiError> {
     use crate::workspace_io::{COMMIT_TIMEOUT, run_git};
     let worker = worker_of(state, ticket).await.map_err(ApiError::conflict)?;
-    let dir = crate::checkouts::session_cwd(state, &worker).await?;
+    let dir = crate::checkouts::work_cwd(state, ticket, &worker).await?;
     let base = review_base(&dir, &worker, ticket).await?;
     let (out, _, ok) = run_git(
         &dir,
@@ -418,7 +422,7 @@ async fn worker_diff(
 ) -> Result<String, ApiError> {
     use crate::workspace_io::{COMMIT_TIMEOUT, run_git, valid_rev};
 
-    let dir = crate::checkouts::session_cwd(state, worker).await?;
+    let dir = crate::checkouts::work_cwd(state, ticket, worker).await?;
     let base = if let Some(base) = incremental_base {
         valid_rev(&dir, base).await?
     } else {
@@ -1706,7 +1710,7 @@ async fn dispatch_review(
                 };
                 active_head = match delivery_head(&ticket) {
                     Some(head) => Some(head.to_owned()),
-                    None => checkout_head(state, &worker).await,
+                    None => checkout_head(state, &ticket, &worker).await,
                 };
                 remember(state, &ticket, &indices).await;
                 let worker_id = worker.id;

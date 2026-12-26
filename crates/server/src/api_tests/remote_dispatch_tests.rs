@@ -20,6 +20,8 @@ enum Fault {
     AnswerLost,
     /// It is refused with this, and not done.
     Refused(u16, Value),
+    /// It waits for a permit before it is done.
+    Held(Arc<tokio::sync::Semaphore>),
 }
 
 type Faults = Arc<std::sync::Mutex<Vec<(String, Fault)>>>;
@@ -96,6 +98,10 @@ async fn faulty(
                 request.headers_mut().remove("x-tendly-channel");
                 match fault {
                     None => next.run(request).await,
+                    Some(Fault::Held(gate)) => {
+                        let _permit = gate.acquire().await.unwrap();
+                        next.run(request).await
+                    }
                     Some(Fault::Refused(status, body)) => {
                         (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response()
                     }
@@ -400,6 +406,83 @@ impl Rig {
         self.faults.lock().unwrap().push((call.to_owned(), fault));
     }
 
+    /// Have a call wait until the answer is let go with `add_permits`.
+    fn hold(&self, call: &str) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        self.fault(call, Fault::Held(gate.clone()));
+        gate
+    }
+
+    async fn until_asked(&self, end: &str, before: usize) {
+        let started = std::time::Instant::now();
+        while self.asked(end) <= before {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "{end} not asked"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The session that stands in for the worker here, and its worktree.
+    fn stand_in(&self, key: &str) -> tendly_domain::Session {
+        let id = self.row(key).session_id;
+        self.here.state.store.get_session(id).unwrap().unwrap()
+    }
+
+    fn here_worktree(&self, key: &str) -> String {
+        self.stand_in(key).checkout_path.unwrap()
+    }
+
+    /// What the person does here, in the ticket's workspace.
+    async fn git_call(
+        &self,
+        key: &str,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let workspace = self.ticket(key).workspace_id;
+        let path = format!("/api/workspaces/{workspace}/git/{path}");
+        call(self.here.app(), method, &path, body).await
+    }
+
+    /// What confirms the deletion of the ticket's worktree, as the list has it.
+    async fn confirm(&self, key: &str) -> Value {
+        let session = self.stand_in(key).id;
+        let path = format!("/api/sessions/{session}/task");
+        let (status, task) = call(self.here.app(), "GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{task}");
+        assert!(task["confirm"].is_string(), "{task}");
+        task["confirm"].clone()
+    }
+
+    /// The result still comes here and is judged where it is.
+    async fn still_arrives(&self, key: &str, run: Uuid) {
+        let head = commit(&self.worktree(run), "feature.txt", "good\n");
+        self.ready(run, "Done").await;
+        self.stage(key, "review").await;
+        assert_eq!(self.branch(key), head);
+        assert_eq!(
+            git(self.here_worktree(key).as_ref(), &["rev-parse", "HEAD"]),
+            head
+        );
+    }
+
+    async fn cancel(&self, key: &str) {
+        let path = format!("/api/orchestrator/tickets/{}/cancel", self.ids[key]);
+        let (status, said) = call(self.here.app(), "POST", &path, json!({})).await;
+        assert!(status.is_success(), "{said}");
+    }
+
+    async fn at_work(&self, key: &str) -> bool {
+        let ticket = self.ticket(key);
+        crate::remote_dispatch::working(&self.here.state, &ticket)
+            .await
+            .map_err(|error| error.message)
+            .unwrap()
+    }
+
     fn heal(&self) {
         self.faults.lock().unwrap().clear();
     }
@@ -635,6 +718,15 @@ async fn remote_dispatch_fetches_again_for_work_sent_back() {
     .await;
     assert_eq!(rig.branch("A"), second);
 
+    // Both kinds of message go by what is written down for the run.
+    let written = |rig: &Rig, id: Uuid| {
+        let messages = rig.here.state.store.dispatch_messages(run).unwrap();
+        let found = messages.into_iter().find(|each| each.message_id == id);
+        found.expect("a message of the run").delivery
+    };
+    let message: Uuid = sent["message_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(written(&rig, message), DispatchDelivery::Delivered);
+
     // The review's own blockers go to the worker there by themselves.
     let round = |rig: &Rig| {
         let ticket = rig.ticket("A");
@@ -643,7 +735,17 @@ async fn remote_dispatch_fetches_again_for_work_sent_back() {
     let judged = round(&rig).unwrap();
     let verdict = block_review(&rig.here, judged.reviewer, judged.id, "no test yet").await;
     assert_eq!(verdict["isError"], false, "{verdict}");
+    let asked = rig.until("A", "asks for the repair", |_| {
+        rig.ticket("A").acceptance[0]
+            .review_retry
+            .as_ref()
+            .is_some_and(|retry| retry.repair_message.is_some())
+    });
+    asked.await;
+    let repair = rig.ticket("A").acceptance[0].review_retry.clone();
+    let repair = repair.unwrap().repair_message.unwrap();
     rig.until_heard(run, "no test yet").await;
+    assert_eq!(written(&rig, repair), DispatchDelivery::Delivered);
     let third = commit(&worktree, "test.txt", "tested\n");
     rig.ready(run, "Third try").await;
     let started = std::time::Instant::now();
@@ -1512,5 +1614,586 @@ async fn remote_dispatch_opens_the_worker_with_full_control_only() {
     let view = rig.view("A").await;
     assert_eq!(view["remote"]["can_open"], true, "{view}");
     assert_eq!(view["remote"]["session_id"], json!(rig.worker(run)));
+    rig.end().await;
+}
+
+// ---- The worktree and the branch the result goes to.
+
+fn kept(answer: &(StatusCode, Value)) {
+    assert_eq!(answer.0, StatusCode::CONFLICT, "{}", answer.1);
+    let why = answer.1["error"].as_str().unwrap();
+    assert!(why.contains("ticket on another machine"), "{why}");
+}
+
+#[tokio::test]
+async fn remote_dispatch_keeps_its_worktree_from_being_deleted_by_hand() {
+    let mut rig = Rig::new().await;
+    let run = rig.sent("A", "code", json!({})).await;
+    let body = json!({ "path": rig.here_worktree("A"), "confirm": rig.confirm("A").await });
+    let removed = rig
+        .git_call("A", "POST", "worktrees/remove", body.clone())
+        .await;
+    kept(&removed);
+    assert!(PathBuf::from(rig.here_worktree("A")).is_dir());
+    rig.still_arrives("A", run).await;
+    // Once it is over there, it is the person's again.
+    let place = rig.here_worktree("A");
+    rig.accept("A").await;
+    rig.closed("A").await;
+    if PathBuf::from(&place).is_dir() {
+        let body = json!({ "path": place, "confirm": rig.confirm("A").await });
+        let (status, said) = rig.git_call("A", "POST", "worktrees/remove", body).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+    }
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_keeps_its_worktree_from_a_merge_of_the_task() {
+    let mut rig = Rig::new().await;
+    let run = rig.sent("A", "code", json!({})).await;
+    let path = format!("/api/sessions/{}/task/merge", rig.stand_in("A").id);
+    let body = json!({ "confirm": rig.confirm("A").await });
+    kept(&call(rig.here.app(), "POST", &path, body).await);
+    assert!(rig.stand_in("A").archived_at.is_none());
+    rig.still_arrives("A", run).await;
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_keeps_its_worktree_from_a_task_being_closed() {
+    let mut rig = Rig::new().await;
+    let run = rig.sent("A", "code", json!({})).await;
+    // Neither by the stand-in nor by another session in the same worktree.
+    let stand_in = rig.stand_in("A");
+    let other = new_chat(&rig.here).await;
+    rig.here
+        .state
+        .store
+        .set_session_checkout(
+            other,
+            stand_in.checkout_path.as_deref(),
+            stand_in.checkout_branch.as_deref(),
+            stand_in.checkout_base.as_deref(),
+            "shared",
+        )
+        .unwrap();
+    for session in [stand_in.id, other] {
+        let path = format!("/api/sessions/{session}/task/close");
+        let body = json!({ "discard": true, "confirm": rig.confirm("A").await });
+        kept(&call(rig.here.app(), "POST", &path, body).await);
+    }
+    assert!(rig.stand_in("A").archived_at.is_none());
+    rig.still_arrives("A", run).await;
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_keeps_its_branch_from_being_renamed_or_deleted() {
+    let mut rig = Rig::new().await;
+    let run = rig.sent("A", "code", json!({})).await;
+    let branch = rig.row("A").branch;
+    let renamed = json!({ "from": branch, "to": "mine" });
+    kept(&rig.git_call("A", "POST", "branches/rename", renamed).await);
+    // Git itself keeps it only while it is checked out.
+    let place = rig.here_worktree("A");
+    git(place.as_ref(), &["checkout", "-q", "--detach"]);
+    let deleted = json!({ "branch": branch, "force": true });
+    kept(&rig.git_call("A", "POST", "branches/delete", deleted).await);
+    git(place.as_ref(), &["checkout", "-q", &branch]);
+    // One of the same name in another repository is not it.
+    let other = rig.here.path.join("repo/other");
+    fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    for (key, value) in [("user.name", "Test"), ("user.email", "t@tendly.invalid")] {
+        git(&other, &["config", key, value]);
+    }
+    commit(&other, "readme", "other\n");
+    git(&other, &["branch", &branch]);
+    let store = &rig.here.state.store;
+    let workspace = store
+        .create_workspace("other", other.to_str().unwrap())
+        .unwrap();
+    let path = format!("/api/workspaces/{}/git/branches/delete", workspace.id);
+    let deleted = json!({ "branch": branch, "force": true });
+    let (status, said) = call(rig.here.app(), "POST", &path, deleted).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    rig.still_arrives("A", run).await;
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_keeps_its_branch_out_of_the_clean_up() {
+    let mut rig = Rig::new().await;
+    let run = rig.sent("A", "code", json!({})).await;
+    rig.still_arrives("A", run).await;
+    // Merged by hand, while the ticket may still be sent back.
+    let branch = rig.row("A").branch;
+    let repo = rig.here.path.join("repo");
+    git(&repo, &["merge", "-q", "--ff-only", &branch]);
+    let (status, found) = rig
+        .git_call("A", "GET", "branches/cleanup", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert!(!found.to_string().contains(&branch), "{found}");
+    let body = json!({ "branches": [branch], "confirmed": {
+        "base": found["base"], "worktrees": { (branch.clone()): rig.here_worktree("A") } } });
+    let (status, said) = rig.git_call("A", "POST", "branches/cleanup", body).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert_eq!(said["results"][0]["removed"], false, "{said}");
+    assert!(PathBuf::from(rig.here_worktree("A")).is_dir());
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_judges_nothing_in_the_main_directory() {
+    let mut rig = Rig::new().await;
+    // True of the code before the work, so of the main directory.
+    let changes = json!({ "acceptance":
+        [{ "label": "None", "kind": "command", "run": "test ! -f feature.txt" }] });
+    let run = rig.sent("A", "code", changes).await;
+    commit(&rig.worktree(run), "feature.txt", "good\n");
+    rig.ready(run, "Done").await;
+    rig.until("A", "failed", |view| {
+        view["acceptance"][0]["status"] == "failed"
+    })
+    .await;
+    let session = rig.stand_in("A").id;
+    let store = &rig.here.state.store;
+    store
+        .set_session_checkout(session, None, Some("main"), None, "main")
+        .unwrap();
+    crate::orchestrator::evaluate_ticket(&rig.here.state, rig.ids["A"], true)
+        .await
+        .map_err(|error| error.message)
+        .unwrap();
+    let view = rig
+        .until("A", "says why", |view| {
+            let said = view["acceptance"][0]["output"].as_str();
+            said.is_some_and(|said| said.contains("is gone"))
+        })
+        .await;
+    assert_eq!(view["acceptance"][0]["status"], "failed", "{view}");
+    assert_eq!(view["stage"], "review");
+    let ticket = rig.ticket("A");
+    assert!(
+        crate::verifier::changed_paths(&rig.here.state, &ticket)
+            .await
+            .is_err(),
+        "nor is a review shown the main directory"
+    );
+    rig.end().await;
+}
+
+// ---- Being sent out.
+
+#[tokio::test]
+async fn remote_dispatch_keeps_a_run_that_may_have_started_when_it_is_refused_later() {
+    let mut rig = Rig::faulty().await;
+    rig.fault("POST /start", Fault::AnswerLost);
+    let input = rig.remote("A", "conclusion", json!({}));
+    rig.approve(vec![input]).await;
+    rig.until("A", "is asked for", |view| {
+        view["remote"]["state"] == "starting" && !view["remote"]["problem"].is_null()
+    })
+    .await;
+    let run = rig.row("A").run_id;
+    // It is refused before the run is even looked for.
+    for (status, code) in [
+        (403, "not_allowed"),
+        (401, "unknown_machine"),
+        (400, "invalid"),
+    ] {
+        rig.heal();
+        let refusal = json!({ "code": code, "error": "Not any more" });
+        rig.fault("POST /start", Fault::Refused(status, refusal));
+        rig.steps().await;
+        let row = rig.row("A");
+        assert_eq!(
+            (row.run_id, row.state),
+            (run, RemoteDispatchState::Starting)
+        );
+        assert_eq!(rig.ticket("A").stage, TicketStage::Running, "{code}");
+        assert!(rig.view("A").await["remote"]["problem"].is_string());
+    }
+    rig.heal();
+    assert_eq!(rig.running("A").await, run);
+    assert_eq!(rig.runs(), 1);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_queues_again_once_it_is_said_that_nothing_was_started() {
+    let mut rig = Rig::faulty().await;
+    // The machine failed over it: it may have started it.
+    let failed = json!({ "code": "failed", "error": "Something went wrong" });
+    rig.fault("POST /start", Fault::Refused(500, failed));
+    let input = rig.remote("A", "conclusion", json!({}));
+    rig.approve(vec![input]).await;
+    rig.until("A", "is asked for", |view| {
+        view["remote"]["problem"].is_string()
+    })
+    .await;
+    rig.steps().await;
+    let row = rig.row("A");
+    assert_eq!(row.state, RemoteDispatchState::Starting);
+    assert_eq!(rig.ticket("A").stage, TicketStage::Running);
+    // Given only after the run was looked for there and not found.
+    rig.heal();
+    let busy = json!({ "code": "busy", "error": "All slots are taken", "reason": "slots" });
+    rig.fault("POST /start", Fault::Refused(409, busy));
+    rig.stage("A", "queued").await;
+    rig.heal();
+    crate::scheduler::retry_now(rig.ids["A"]);
+    assert_eq!(rig.running("A").await, row.run_id);
+    assert_eq!(rig.runs(), 1);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_does_not_start_a_ticket_cancelled_while_its_code_was_sent() {
+    let mut rig = Rig::faulty().await;
+    commit(&rig.here.path.join("repo"), "mine", "only here\n");
+    let gate = rig.hold("PUT /bundle");
+    let input = rig.remote("A", "code", json!({}));
+    rig.approve(vec![input]).await;
+    Box::pin(crate::scheduler::pass(&rig.here.state)).await;
+    rig.until_asked("/bundle", 0).await;
+    rig.cancel("A").await;
+    gate.add_permits(1);
+    let view = rig.closed("A").await;
+    assert_eq!(view["stage"], "cancelled");
+    assert_eq!(rig.asked("/start"), 0, "never asked for");
+    assert_eq!(rig.runs(), 0);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_judges_a_ticket_sent_again_from_where_it_starts_then() {
+    let mut rig = Rig::faulty().await;
+    let busy = json!({ "code": "busy", "error": "All slots are taken", "reason": "slots" });
+    rig.fault("POST /start", Fault::Refused(409, busy));
+    let input = rig.remote("A", "code", json!({}));
+    rig.approve(vec![input]).await;
+    rig.until("A", "waits", |view| {
+        view["stage"] == "queued" && view["waiting_for"]["kind"] == "machine_slots"
+    })
+    .await;
+    assert_eq!(rig.ticket("A").review_base, None);
+    let moved = commit(&rig.here.path.join("repo"), "since", "another's\n");
+    rig.heal();
+    crate::scheduler::retry_now(rig.ids["A"]);
+    let run = rig.running("A").await;
+    assert_eq!(rig.row("A").base_commit, moved);
+    assert_eq!(rig.ticket("A").review_base, Some(moved));
+    commit(&rig.worktree(run), "feature.txt", "good\n");
+    rig.ready(run, "Done").await;
+    rig.stage("A", "review").await;
+    let changed = crate::verifier::changed_paths(&rig.here.state, &rig.ticket("A")).await;
+    let changed = changed.map_err(|error| error.message).unwrap();
+    assert_eq!(changed, ["feature.txt"], "nothing of someone else's");
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_leaves_the_other_machine_its_reserve() {
+    use super::orchestrator_tests::reserve_balance;
+    let mut rig = Rig::faulty().await;
+    commit(&rig.here.path.join("repo"), "mine", "only here\n");
+    let endpoint = rig.there.endpoint("codex");
+    let waits = |view: &Value| {
+        let wait = &view["waiting_for"];
+        let reason = wait["reason"].as_str().unwrap_or_default();
+        view["stage"] == "queued"
+            && wait["kind"] == "quota_reserve"
+            && wait["endpoint"] == view["machine_name"]
+            && reason.starts_with(view["machine_name"].as_str().unwrap())
+            && reason.contains("低于保留线")
+    };
+    // Said before anything is sent.
+    reserve_balance(&rig.there, endpoint, 5.0, 0);
+    let input = rig.remote("A", "code", json!({}));
+    rig.approve(vec![input]).await;
+    rig.until("A", "waits", waits).await;
+    assert_eq!(rig.asked("/bundle"), 0);
+
+    // And once more when it is asked to start.
+    reserve_balance(&rig.there, endpoint, 90.0, 0);
+    let gate = rig.hold("PUT /bundle");
+    crate::scheduler::retry_now(rig.ids["A"]);
+    Box::pin(crate::scheduler::pass(&rig.here.state)).await;
+    rig.until_asked("/bundle", 0).await;
+    reserve_balance(&rig.there, endpoint, 5.0, 0);
+    gate.add_permits(1);
+    rig.until("A", "waits", waits).await;
+    assert_eq!(rig.asked("/start"), 1);
+    assert_eq!(rig.runs(), 0);
+
+    // As for a ticket of its own, a lower reserve lets it go.
+    rig.heal();
+    limit(&rig.there, |settings| settings.quota_reserve_percent = 3).await;
+    crate::scheduler::retry_now(rig.ids["A"]);
+    rig.running("A").await;
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_takes_no_place_from_a_machine_that_sent_its_own_elsewhere() {
+    use crate::slots::{Holder, Work};
+    let mut rig = Rig::new().await;
+    limit(&rig.there, |settings| settings.slots = 1).await;
+    let input = rig.remote("A", "conclusion", json!({}));
+    rig.approve(vec![input]).await;
+    // A ticket of that machine which a third one works on: its review there
+    // takes the slot, its worker does not.
+    let mut other = rig.ticket("A");
+    other.id = Uuid::new_v4();
+    let slots = &rig.there.state.slots;
+    let review = slots.reserve(Holder::new(&other, Work::Review, None));
+    rig.until("A", "waits", |view| {
+        view["waiting_for"]["kind"] == "machine_slots"
+    })
+    .await;
+    drop(review);
+    let slots = &rig.there.state.slots;
+    let worker = slots.reserve(Holder::new(&other, Work::Worker, other.endpoint_id));
+    crate::scheduler::retry_now(rig.ids["A"]);
+    rig.running("A").await;
+    drop(worker);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_leaves_the_machine_to_others_when_one_endpoint_is_full() {
+    use crate::slots::{Holder, Work};
+    let mut rig = Rig::new().await;
+    let full = rig.there.endpoint("codex");
+    let store = &rig.there.state.store;
+    let mut free = store.get_endpoint_profile(full).unwrap().unwrap();
+    (free.id, free.name) = (Uuid::new_v4(), "free".into());
+    store.create_endpoint_profile(&free).unwrap();
+    limit(&rig.there, |settings| {
+        settings.per_endpoint = HashMap::from([(full, 1)]);
+    })
+    .await;
+    let input = rig.remote("A", "conclusion", json!({}));
+    rig.approve(vec![input]).await;
+    // A ticket of that machine's own has the one slot of the endpoint.
+    let mut own = rig.ticket("A");
+    (own.id, own.machine, own.endpoint_id) = (Uuid::new_v4(), None, Some(full));
+    let holder = Holder::new(&own, Work::Worker, Some(full));
+    let _held = rig.there.state.slots.reserve(holder);
+    let view = rig
+        .until("A", "waits", |view| {
+            view["waiting_for"]["kind"] == "machine_slots"
+        })
+        .await;
+    let why = view["waiting_for"]["reason"].as_str().unwrap();
+    assert!(why.contains("endpoint"), "{why}");
+    let input = rig.remote("B", "conclusion", json!({ "endpoint_id": free.id }));
+    rig.approve(vec![input]).await;
+    rig.until("B", "runs there", |view| {
+        assert_ne!(
+            view["waiting_for"]["kind"], "machine_slots",
+            "held up by the other's endpoint: {view}"
+        );
+        view["remote"]["session_id"].is_string()
+    })
+    .await;
+    rig.end().await;
+}
+
+// ---- What comes back.
+
+#[tokio::test]
+async fn remote_dispatch_keeps_new_work_apart_when_the_ticket_is_delivered_meanwhile() {
+    let mut rig = Rig::faulty().await;
+    let run = rig.sent("A", "code", json!({})).await;
+    let first = commit(&rig.worktree(run), "feature.txt", "good\n");
+    rig.ready(run, "Done").await;
+    rig.stage("A", "review").await;
+    // More comes while the person accepts what was there.
+    let second = commit(&rig.worktree(run), "more.txt", "later\n");
+    rig.ready(run, "Done again").await;
+    let gate = rig.hold("GET /bundle");
+    let before = rig.asked("/bundle");
+    let state = rig.here.state.clone();
+    let poll = tokio::spawn(async move {
+        Box::pin(crate::remote_dispatch::poll_all(&state)).await;
+    });
+    rig.until_asked("/bundle", before).await;
+    rig.accept("A").await;
+    assert_eq!(rig.ticket("A").stage, TicketStage::Delivered);
+    gate.add_permits(10);
+    poll.await.unwrap();
+    let repo = rig.here.path.join("repo");
+    let late = format!("refs/heads/tendly/late-{run}");
+    assert_eq!(rig.branch("A"), first, "it was delivered at that");
+    assert_eq!(git(&repo, &["rev-parse", &late]), second);
+    let last = rig.reports("A");
+    let last = last
+        .iter()
+        .find(|report| report.summary == "Done again")
+        .unwrap();
+    assert_eq!(last.state, tendly_domain::ReportState::Progress);
+    assert!(last.detail.as_ref().unwrap().contains("tendly/late-"));
+    rig.brain_told("is kept on branch").await;
+    rig.heal();
+    rig.closed("A").await;
+    assert_eq!(rig.branch("A"), first);
+    rig.assert_gone(run);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_takes_nothing_for_a_report_it_already_has() {
+    let mut rig = Rig::new().await;
+    let mut acceptance = feature();
+    acceptance
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "label": "Looked at", "kind": "person" }));
+    let changes = json!({ "acceptance": acceptance });
+    let run = rig.sent("A", "code", changes).await;
+    let head = commit(&rig.worktree(run), "feature.txt", "good\n");
+    rig.ready(run, "Done").await;
+    let view = rig
+        .until("A", "passed its command", |view| {
+            view["acceptance"][0]["status"] == "passed"
+        })
+        .await;
+    // It goes on there and has not reported that, when all reports are read
+    // once more.
+    commit(&rig.worktree(run), "half.txt", "half\n");
+    let mut row = rig.row("A");
+    row.cursor = 0;
+    rig.here.state.store.save_remote_dispatch(&row).unwrap();
+    rig.steps().await;
+    assert!(rig.row("A").cursor > 0);
+    assert_eq!(rig.branch("A"), head);
+    let again = rig.view("A").await;
+    assert_eq!(
+        again["acceptance"][0]["checked_at"], view["acceptance"][0]["checked_at"],
+        "nor is it checked again"
+    );
+    assert_eq!(rig.reports("A").len(), 1);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_goes_to_review_only_with_the_worktree_at_the_result() {
+    let mut rig = Rig::faulty().await;
+    let run = rig.sent("A", "code", json!({})).await;
+    let held = |view: &Value| view["remote"]["fetch_error"].is_string();
+    let says = |view: &Value, what: &str| {
+        let why = view["remote"]["fetch_error"].as_str();
+        why.is_some_and(|why| why.contains(what))
+    };
+    // Nothing was committed, but not since the commit this was started from.
+    rig.ready(run, "Nothing to do").await;
+    let other = "1111111111111111111111111111111111111111";
+    let answer = |base: &str, head: &str| json!({ "changes": false, "base": base, "head": head });
+    rig.fault("GET /bundle", Fault::Refused(200, answer(other, &rig.base)));
+    let view = rig.until("A", "says why", held).await;
+    assert_eq!(view["stage"], "running", "{view}");
+    assert!(says(&view, "started from"), "{view}");
+    rig.heal();
+    rig.fault("GET /bundle", Fault::Refused(200, answer(&rig.base, other)));
+    rig.until("A", "says why", |view| says(view, "nothing was committed"))
+        .await;
+    rig.heal();
+
+    // The worktree here is on something else, where it would be judged.
+    let place = PathBuf::from(rig.here_worktree("A"));
+    let branch = rig.row("A").branch;
+    git(&place, &["checkout", "-q", "-b", "elsewhere"]);
+    let view = rig
+        .until("A", "says why", |view| says(view, "is on elsewhere now"))
+        .await;
+    assert_eq!(view["stage"], "running", "{view}");
+    assert!(rig.reports("A").is_empty());
+    git(&place, &["checkout", "-q", &branch]);
+    let other = commit(&place, "someone.txt", "else\n");
+    let view = rig.until("A", "says why", |view| says(view, &other)).await;
+    assert_eq!(view["stage"], "running", "{view}");
+    git(&place, &["reset", "-q", "--hard", &rig.base]);
+    rig.stage("A", "review").await;
+
+    // The same for work that did come.
+    git(&place, &["checkout", "-q", "elsewhere"]);
+    let head = commit(&rig.worktree(run), "feature.txt", "good\n");
+    rig.ready(run, "Done").await;
+    rig.until("A", "says why", |view| says(view, "is on elsewhere now"))
+        .await;
+    assert_eq!(rig.reports("A").len(), 1);
+    git(&place, &["checkout", "-q", &branch]);
+    rig.until("A", "is taken", |view| {
+        view["last_report"]["summary"] == "Done"
+    })
+    .await;
+    assert_eq!(git(&place, &["rev-parse", "HEAD"]), head);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_counts_a_message_as_work_until_the_worker_was_asked_after() {
+    let mut rig = Rig::faulty().await;
+    limit(&rig.here, |settings| settings.per_requirement = Some(1)).await;
+    let changes = json!({ "depends_on": [] });
+    let run = rig.sent("A", "conclusion", changes).await;
+    rig.ready(run, "Done").await;
+    rig.until("A", "ended its turn", |view| {
+        view["stage"] == "review" && view["remote"]["status"] == "finished"
+    })
+    .await;
+    assert!(!rig.at_work("A").await);
+    // On its way.
+    rig.fault("POST /messages", Fault::AnswerLost);
+    rig.message("A", "One more thing").await;
+    assert!(rig.at_work("A").await);
+    let holders = crate::slots::holders(&rig.here.state).await;
+    let holders = holders.map_err(|error| error.message).unwrap();
+    assert!(holders.iter().any(|holder| holder.id == rig.ids["A"]));
+    rig.step().await;
+    assert!(rig.at_work("A").await);
+    // Delivered: what is known of the worker is still from before that.
+    rig.heal();
+    let delivered = |rig: &Rig| {
+        let messages = rig.here.state.store.dispatch_messages(run).unwrap();
+        messages[0].delivery == DispatchDelivery::Delivered
+    };
+    let started = std::time::Instant::now();
+    while !delivered(&rig) {
+        assert!(rig.at_work("A").await, "it lets go in between");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        Box::pin(crate::remote_dispatch::poll_all(&rig.here.state)).await;
+    }
+    assert!(
+        rig.at_work("A").await,
+        "it lets go before it is asked after"
+    );
+    // It answers and is done with it.
+    let started = std::time::Instant::now();
+    while rig.at_work("A").await {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        rig.step().await;
+    }
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_asks_a_machine_that_is_away_no_more_often_for_a_message() {
+    let mut rig = Rig::new().await;
+    rig.sent("A", "conclusion", json!({})).await;
+    rig.stop_there().await;
+    let machine = rig.machine;
+    let ask = async || crate::remote_dispatch::ask_when_due(&rig.here.state, machine).await;
+    assert_eq!(ask().await, 1);
+    rig.message("A", "Are you there?").await;
+    for _ in 0..5 {
+        // What every pass of the scheduler does with a message that waits.
+        Box::pin(crate::conversations::drain_agent_queue(&rig.here.state)).await;
+        assert_eq!(ask().await, 1, "it is not due yet");
+    }
     rig.end().await;
 }

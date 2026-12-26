@@ -126,10 +126,13 @@ pub struct DispatchMessage {
     /// How often the worker did not take it.
     pub failures: i64,
     pub created_at: DateTime<Utc>,
+    /// When it was last sent, or something became of it.
+    pub updated_at: DateTime<Utc>,
 }
 
 const COLUMNS: &str = "run_id,ticket_id,machine_id,machine_name,session_id,workspace_id,branch,base_name,base_commit,state,workspace,other_workspaces,request,status,view,answered_at,problem,lost,head,fetch_error,cursor,notes_revision,told,acknowledged_at,kept,created_at,updated_at";
-const MESSAGE_COLUMNS: &str = "run_id,message_id,text,delivery,error,sent,failures,created_at";
+const MESSAGE_COLUMNS: &str =
+    "run_id,message_id,text,delivery,error,sent,failures,created_at,updated_at";
 
 fn time(text: String) -> Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(&text)
@@ -195,6 +198,7 @@ fn message_row(row: &rusqlite::Row<'_>) -> Result<DispatchMessage> {
         sent: row.get(5)?,
         failures: row.get(6)?,
         created_at: time(row.get(7)?)?,
+        updated_at: time(row.get(8)?)?,
     })
 }
 
@@ -332,6 +336,15 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(Some(stored))
+    }
+
+    /// Whether a report of a run is in the ledger already.
+    pub fn has_dispatch_report(&self, run: Uuid, remote_id: i64) -> Result<bool> {
+        self.connection
+            .lock()
+            .expect("sqlite lock")
+            .prepare("SELECT 1 FROM remote_dispatch_reports WHERE run_id=?1 AND remote_id=?2")?
+            .exists(params![run.to_string(), remote_id])
     }
 
     /// The reports of a run that are here, while what follows from them was

@@ -5176,7 +5176,7 @@ pub(crate) async fn ticket_check_context(
         None => None,
     };
     let cwd = match &session {
-        Some(session) => crate::checkouts::session_cwd(state, session).await?,
+        Some(session) => crate::checkouts::work_cwd(state, ticket, session).await?,
         None => crate::root(state, ticket.workspace_id).await?,
     };
     let state = state.clone();

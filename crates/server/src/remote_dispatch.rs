@@ -203,6 +203,8 @@ async fn requeue(state: &AppState, id: TicketId, session: SessionId) -> Result<(
     {
         ticket.stage = TicketStage::Queued;
         ticket.session_id = None;
+        // It may start from another commit the next time.
+        ticket.review_base = None;
         ticket.updated_at = Utc::now();
         db(state, move |store| store.update_ticket(&ticket)).await?;
     }
@@ -333,23 +335,49 @@ pub(crate) async fn hand_over(
 pub(crate) async fn working(state: &AppState, ticket: &Ticket) -> Result<bool> {
     let id = ticket.id;
     let row = db(state, move |store| store.remote_dispatch_of_ticket(id)).await?;
+    if row.as_ref().is_some_and(|row| row.lost) {
+        return Ok(false);
+    }
     let status = row.as_ref().and_then(|row| row.status.as_deref());
-    Ok(match ticket.stage {
+    match (ticket.stage, status) {
+        // A person has to do something there first, whatever waits for it.
+        (_, Some("waiting_for_approval" | "interrupted" | "cancelled")) => Ok(false),
+        (TicketStage::Running, Some("waiting_for_answer")) => {
+            told_to_go_on(state, ticket, row.as_ref()).await
+        }
         // From the moment it is claimed.
-        TicketStage::Running => {
-            !row.as_ref().is_some_and(|row| row.lost)
-                && !matches!(
-                    status,
-                    Some("waiting_for_approval" | "waiting_for_answer" | "interrupted")
-                )
+        (TicketStage::Running, _) => Ok(true),
+        (TicketStage::Review, status)
+            if row
+                .as_ref()
+                .is_some_and(|row| row.state == RemoteDispatchState::Running) =>
+        {
+            Ok(status == Some("running") || told_to_go_on(state, ticket, row.as_ref()).await?)
         }
-        TicketStage::Review => {
-            row.as_ref()
-                .is_some_and(|row| row.state == RemoteDispatchState::Running && !row.lost)
-                && status == Some("running")
-        }
-        _ => false,
-    })
+        _ => Ok(false),
+    }
+}
+
+/// Whether a worker that had ended its turn goes on because of a message: from
+/// when that is queued here until the machine was asked how it stands since.
+async fn told_to_go_on(
+    state: &AppState,
+    ticket: &Ticket,
+    row: Option<&RemoteDispatch>,
+) -> Result<bool> {
+    if crate::slots::repair_on_its_way(state, ticket).await? {
+        return Ok(true);
+    }
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let (run, asked) = (row.run_id, row.answered_at);
+    let messages = db(state, move |store| store.dispatch_messages(run)).await?;
+    Ok(messages.iter().any(|message| {
+        message.delivery.open()
+            || (message.delivery == DispatchDelivery::Delivered
+                && asked.is_none_or(|asked| message.updated_at > asked))
+    }))
 }
 
 /// Whether the worker of a ticket in review can still be sent a repair.
@@ -365,9 +393,22 @@ pub(crate) async fn reachable(state: &AppState, session: SessionId) -> Result<bo
 pub(crate) async fn keeps(state: &AppState, path: &str) -> Result<bool> {
     let path = path.to_owned();
     db(state, move |store| {
-        for row in store.open_remote_dispatches()? {
+        let mut stand_ins: Vec<SessionId> = store
+            .open_remote_dispatches()?
+            .into_iter()
+            .map(|row| row.session_id)
+            .collect();
+        // One that is just being sent out has no run yet.
+        stand_ins.extend(
+            store
+                .tickets_in_stage(TicketStage::Running)?
+                .into_iter()
+                .filter(|ticket| ticket.machine.is_some())
+                .filter_map(|ticket| ticket.session_id),
+        );
+        for session in stand_ins {
             if store
-                .get_session(row.session_id)?
+                .get_session(session)?
                 .is_some_and(|session| session.checkout_path.as_deref() == Some(&*path))
             {
                 return Ok(true);
@@ -377,6 +418,57 @@ pub(crate) async fn keeps(state: &AppState, path: &str) -> Result<bool> {
     })
     .await
 }
+
+/// Whether the result of a run that is not over goes to this branch of the
+/// repository at `repo`.
+pub(crate) async fn keeps_branch(
+    state: &AppState,
+    repo: &std::path::Path,
+    branch: &str,
+) -> Result<bool> {
+    let rows = db(state, |store| store.open_remote_dispatches()).await?;
+    let mut here = None;
+    for row in rows.iter().filter(|row| row.branch == branch) {
+        // Another workspace may be the same repository, or have a branch of
+        // the same name in another one.
+        let Ok(root) = crate::root(state, row.workspace_id).await else {
+            continue;
+        };
+        if here.is_none() {
+            here = Some(crate::ticket_bundle::common_dir(repo).await?);
+        }
+        if here.as_ref() == Some(&crate::ticket_bundle::common_dir(&root).await?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Refuse to take away the worktree a run's result goes to. Nothing here shows
+/// that its worker is at work: the stand-in never runs. Call it with
+/// `operations` held.
+pub(crate) async fn refuse_kept_worktree(state: &AppState, path: &str) -> Result<()> {
+    if keeps(state, path).await? {
+        return Err(ApiError::conflict(WORKTREE_KEPT));
+    }
+    Ok(())
+}
+
+/// Refuse to rename or delete the branch a run's result goes to.
+pub(crate) async fn refuse_kept_branch(
+    state: &AppState,
+    repo: &std::path::Path,
+    branch: &str,
+) -> Result<()> {
+    if keeps_branch(state, repo, branch).await? {
+        return Err(ApiError::conflict(BRANCH_KEPT));
+    }
+    Ok(())
+}
+
+pub(crate) const WORKTREE_KEPT: &str = "The result of a ticket on another machine goes to this worktree, and that machine has not finished and cleaned up yet. Cancel the ticket, or wait until it is over there.";
+
+const BRANCH_KEPT: &str = "The result of a ticket on another machine goes to this branch, and that machine has not finished and cleaned up yet. Cancel the ticket, or wait until it is over there.";
 
 // ---- What is shown.
 
@@ -592,7 +684,8 @@ enum Polled {
     Over,
 }
 
-/// Ask about a run at once.
+/// Ask about a run at once. One on a machine that is away is asked about when
+/// that is due all the same.
 fn look_at(run: Uuid) {
     WANTED.lock().expect("wanted runs").insert(run);
     WAKE.notify_one();
@@ -653,9 +746,14 @@ async fn tick(state: &AppState) -> Result<Duration> {
         let asking = ASKING.lock().expect("machines asked");
         let mut wanted = WANTED.lock().expect("wanted runs");
         wanted.retain(|run| rows.iter().any(|row| row.run_id == *run));
+        let away = AWAY.lock().expect("machines away");
         for row in rows.iter().filter(|row| !asking.contains(&row.machine_id)) {
             match next.get(&row.run_id) {
-                Some(next) if next.at > now && !wanted.contains(&row.run_id) => {
+                Some(next)
+                    if next.at > now
+                        && (away.contains_key(&row.machine_id)
+                            || !wanted.contains(&row.run_id)) =>
+                {
                     wait = wait.min(next.at - now)
                 }
                 _ => due.entry(row.machine_id).or_default().push(row.run_id),
@@ -819,6 +917,17 @@ pub(crate) async fn reconcile_after_restart(state: &AppState) -> Result<()> {
         requeue(state, ticket.id, ticket.session_id.unwrap_or_default()).await?;
     }
     Ok(())
+}
+
+/// For tests: ask about the runs that are due, and wait until that is done. How
+/// often in a row the machine did not answer.
+#[cfg(test)]
+pub(crate) async fn ask_when_due(state: &AppState, machine: Uuid) -> u32 {
+    tick(state).await.unwrap();
+    while ASKING.lock().unwrap().contains(&machine) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    AWAY.lock().unwrap().get(&machine).copied().unwrap_or(0)
 }
 
 /// For tests: ask about every open run now, one after the other.
