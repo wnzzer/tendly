@@ -1219,12 +1219,15 @@ const tunableModel = computed(() => canTuneModel.value && (models.value.length >
  */
 const profileCatalog = ref<NativeModel[]>([]);
 let catalogFetched = "";
+/** The endpoint has answered which models it has, or has none to ask. */
+const catalogRead = ref(false);
 watch(
   [() => view.value.ready, () => activeProfile.value?.id, () => props.session.endpoint_profile_id],
   async () => {
     const id = props.session.endpoint_profile_id;
     // Asked even once the client is ready: the client lists only the models it
     // knows, and an endpoint behind a gateway serves many it does not.
+    if (!id) catalogRead.value = true;
     if (!id || catalogFetched === id) return;
     catalogFetched = id;
     try {
@@ -1234,6 +1237,8 @@ watch(
       // Staying silent is right: this only ever adds a control, and failing to add
       // one is the behaviour that already existed.
       profileCatalog.value = [];
+    } finally {
+      catalogRead.value = true;
     }
   },
   { immediate: true },
@@ -1790,6 +1795,29 @@ const chipsWaited = ref(false);
 const chipsHeld = computed(
   () =>
     mounted.value && !isPreview.value && !chipsWaited.value && (loading.value || !(repoAsked.value || orchestrator)),
+);
+/**
+ * How wide the model, the speed and the depth are is known once the client is up
+ * and the endpoint has said its models; whether there is an approval, too. Until
+ * then a mark stands where they will be, so that none is drawn and then pushed
+ * aside. Drawn once, they stay: a client started later does not take them away.
+ */
+const speedChip = ref<InstanceType<typeof CodexSpeed>>();
+const chipsDrawn = ref(false);
+const chipsPending = computed(
+  () =>
+    mounted.value &&
+    !isPreview.value &&
+    !chipsDrawn.value &&
+    (booting.value ||
+      (!chipsWaited.value &&
+        (loading.value || !catalogRead.value || (props.session.provider === "codex" && !speedChip.value?.known)))),
+);
+watch(
+  () => mounted.value && !chipsHeld.value && !chipsPending.value,
+  drawn => {
+    if (drawn) chipsDrawn.value = true;
+  },
 );
 let chipsTimer: ReturnType<typeof setTimeout> | undefined;
 onMounted(() => {
@@ -4838,7 +4866,10 @@ function keydown(event: KeyboardEvent) {
           >
             <Icon name="plus" :size="18" />
           </button>
-          <div ref="chipStrip" :class="['chat-chip-strip', { held: chipsHeld }]">
+          <div
+            ref="chipStrip"
+            :class="['chat-chip-strip', { held: chipsHeld, pending: chipsPending, waited: chipsWaited }]"
+          >
             <BrainTargetChip
               v-if="orchestrator && !isPreview"
               :targets="composerTargets"
@@ -4896,7 +4927,7 @@ function keydown(event: KeyboardEvent) {
                 :provider="session.provider"
                 :size="12"
               />{{ t("Starting…") }}</span
-            ><ChatModelChip
+            ><span v-else-if="chipsPending" class="chat-chip-place" aria-hidden="true" /><ChatModelChip
               v-if="tunableModel || (mobile && !isPreview)"
               ref="modelMenu"
               :session="session"
@@ -4930,6 +4961,7 @@ function keydown(event: KeyboardEvent) {
                 " /></ChatModelChip
             ><CodexSpeed
               v-if="session.provider === 'codex' && !isPreview"
+              ref="speedChip"
               :key="session.id + '/' + session.configuration_revision"
               :session-id="session.id"
               :refresh="speedRefresh"
@@ -7620,6 +7652,43 @@ function keydown(event: KeyboardEvent) {
 }
 .chat-chip-strip.held {
   visibility: hidden;
+}
+/* What is not known yet is left out until it is, and room is kept for it: about
+   what the marks of it take, with a long name. Where the others would have to
+   give way to that (`data-fit`, from "caret" on), all of the row waits, as how
+   far they are shortened is not known either. */
+.chat-chip-strip.pending > :is(.chat-model, .chat-speed, .chat-effort, .chat-permission) {
+  display: none;
+}
+.chat-chip-strip.pending::after {
+  content: "";
+  flex: none;
+  width: 150px;
+}
+[data-fit~="caret"] > .chat-chip-strip.pending:not(.waited) > * {
+  visibility: hidden;
+}
+[data-fit~="caret"] > .chat-chip-strip.pending:not(.waited, .held) > :is(.chat-boot-chip, .chat-chip-place) {
+  order: -9;
+  visibility: visible;
+}
+/* A client that starts under chips already drawn says so after them. */
+.chat-chip-strip:not(.pending) > .chat-boot-chip {
+  order: 9;
+}
+.chat-chip-place {
+  width: 72px;
+  height: 10px;
+  align-self: center;
+  margin: 0 10px;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+  animation: chat-chip-place 0.2s 0.2s both;
+}
+@keyframes chat-chip-place {
+  from {
+    opacity: 0;
+  }
 }
 .chat-chip-strip::-webkit-scrollbar {
   display: none;

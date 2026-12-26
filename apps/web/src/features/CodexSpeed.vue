@@ -39,6 +39,8 @@ const label = computed(() => {
   if (fast.value && props.sessionId && !live.value?.sent_fast) return t("Next turn · Fast");
   return fast.value ? "Fast" : "Standard";
 });
+/** What the chip says is no longer "…". */
+defineExpose({ known: computed(() => !!live.value || !!error.value) });
 let generation = 0;
 let mounted = false;
 let refreshPending = false;

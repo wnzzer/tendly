@@ -86,8 +86,9 @@ runs one check. `TENDLY_E2E_SHOTS=dir` keeps a picture of each page that failed.
 ## Loading
 
 `load-shift.e2e.mjs` records every frame's place of what is on show in the
-worktrees, the file tree and Preferences, System and Usage while answers come
-in a second late, one after another: more than 8px fails.
+worktrees, the file tree, the controls under the message box and Preferences,
+System, Usage and Machines while answers come in a second late, one after
+another: more than 8px fails.
 
 ## Git history
 

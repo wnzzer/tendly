@@ -1,7 +1,8 @@
 // What is on show stays where it is while slower answers come in: the
-// worktrees, the file tree, and the Preferences, System and Usage pages, on a
-// desktop (light) and a phone (dark). Every frame's place of everything in
-// view is recorded; more than 8px from where a thing was first drawn fails.
+// worktrees, the file tree, the controls under the message box, and the
+// Preferences, System, Usage and Machines pages, on a desktop (light) and a
+// phone (dark). Every frame's place of everything in view is recorded; more
+// than 8px from where a thing was first drawn fails.
 // interaction.e2e.mjs compares one rest with the next on every page; here the
 // answers come one after another, so what each of them pushes is seen as well.
 //
@@ -11,7 +12,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { openBrowser, setLayout, startGateway, until } from './harness.mjs';
+import { createSession, endpointFor, openBrowser, paneFor, setLayout, startGateway, until } from './harness.mjs';
 import { startGitPreview } from './git-preview.mjs';
 
 const SHOTS = process.env.TENDLY_E2E_SHOTS;
@@ -320,5 +321,71 @@ describe('worktrees', () => {
       await page.waitForTimeout(1800);
       still(await moved(page));
     } finally { await close(); }
+  });
+});
+
+describe('a conversation', () => {
+  let gateway, browser, api, workspace;
+  before(async () => {
+    gateway = await startGateway();
+    browser = await openBrowser(gateway);
+    api = browser.api;
+    workspace = await api('/workspaces', { name: 'E2E', root_path: gateway.workspace });
+  });
+  after(async () => { await browser?.close(); await gateway?.stop(); });
+
+  const structured = (provider, more) => createSession(api, workspace.id, { provider, title: provider, interaction_mode: 'structured', ...more });
+  const start = async session => { await api(`/sessions/${session.id}/start`, {}); return session; };
+  const CASES = {
+    'one that is stopped': () => structured('claude_code'),
+    'Claude Code at work': async () => start(await structured('claude_code')),
+    'Codex at work': async () => start(await structured('codex')),
+    // Its client is up two seconds after it was asked for.
+    'Codex as it starts': async () => {
+      const profile = await api('/endpoint-profiles', { name: 'Slow to start', provider: 'codex', model: 'gpt-fixture', environment: { FIXTURE_ENDPOINT: { kind: 'literal', value: '1' }, FIXTURE_CODEX_LIST_DELAY: { kind: 'literal', value: '2500' } } });
+      return structured('codex', { endpoint_profile_id: profile.id });
+    },
+    'the super agent': async () => {
+      const brain = await api('/orchestrator/brains', { provider: 'claude_code', endpoint_profile_id: (await endpointFor(api, 'claude_code')).id });
+      return start(brain);
+    },
+  };
+  const WIDTHS = { desktop: [1440, 900], phone: [390, 320] };
+  for (const [what, make] of Object.entries(CASES)) for (const size of Object.keys(SIZES)) test(`the controls under the message box are drawn where they stay, ${what}, ${size}`, async () => {
+    for (const width of WIDTHS[size]) {
+      const session = await make(), brain = what === 'the super agent', starts = what === 'Codex as it starts';
+      await setLayout(api, brain ? { type: 'pane', id: 'brain', kind: 'orchestrator', title: 'Super agent', metadata: { brain_session_id: session.id } } : paneFor('chat', session));
+      const { page, close } = await visit(browser, size);
+      try {
+        await page.setViewportSize({ ...SIZES[size].viewport, width });
+        // The conversation, then what else the row is made of; the models only once the row was looked at without.
+        let told;
+        const known = new Promise(done => (told = done));
+        await page.route(/\/api\/endpoint-profiles\/[^/]+\/models$/, async route => {
+          await known;
+          await route.fulfill({ json: { models: [{ id: 'fixture-large', name: 'Fixture Large 5.6', isDefault: true, efforts: ['low', 'high'] }] } }).catch(() => {});
+        });
+        await slow(page, path => (path.endsWith('/conversation') ? 300 : path.endsWith('/speed') ? 700 : 0));
+        if (starts) void api(`/sessions/${session.id}/start`, {}).catch(() => {});
+        await page.goto(gateway.base);
+        await page.evaluate(() => window.follow('.chat-chip-strip'));
+        const strip = page.locator('.chat-chip-strip'), name = `controls-${what.replaceAll(' ', '-')}-${width}`;
+        const mark = strip.locator('.chat-chip-place, .chat-boot-chip');
+        await strip.locator('.chat-chip-place, .chat-boot-chip, .chat-effort').and(page.locator(':visible')).first().waitFor();
+        await page.waitForTimeout(400);
+        const marks = await mark.count(), endpoint = await strip.locator('.chat-endpoint').isVisible();
+        await shot(page, `${name}-loading`);
+        told();
+        await strip.locator('.chat-model').waitFor();
+        await page.waitForTimeout(1500);
+        await shot(page, `${name}-loaded`);
+        still(await moved(page));
+        assert.equal(marks, 1, 'a mark stands where the rest will be');
+        // In a narrower pane all wait, as what each gives up depends on the rest.
+        if (width === 1440) assert.ok(endpoint, 'the endpoint waits for nothing');
+        assert.equal(await mark.count(), 0, 'nothing is waited for');
+      } finally { await close(); }
+      await api(`/sessions/${session.id}/stop`, {}).catch(() => {});
+    }
   });
 });
