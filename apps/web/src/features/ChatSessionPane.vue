@@ -42,6 +42,7 @@ import {
   createChatDraftStore,
   conversationView,
   isChatEvent,
+  parseConversationPage,
   parseConversationSnapshot,
   pendingMessageRetry,
   pruneChatEvents,
@@ -90,13 +91,15 @@ import {
 import {
   brainCandidates,
   brainTargets,
-  choiceStands,
+  choiceStanding,
   closedTarget,
+  hear,
   refKey,
-  repliesTo,
+  settleChoice,
   targetState,
   type BrainTarget,
   type ComposerChoice,
+  type Heard,
 } from "./brain-targets";
 import { loadMessageDelivery, loadRecentRefs, withdrawBrainMessage } from "./orchestrator";
 import { loadPreferences } from "./preferences";
@@ -406,21 +409,78 @@ const readOf = ref("");
 const conversationRead = computed(() => readOf.value === props.session.id);
 const composerTargets = computed(() => brainTargets(orchestrator?.views.value ?? []));
 /**
- * The brain's last message but for its replies to `held`: a choice of a ticket
- * lapses once the brain speaks after it. "" when there is none, undefined while
- * the conversation is not read.
+ * What the choice of a recipient is judged by (brain-targets.ts). It may reach
+ * further back than the view: pages read only for that are not put in front of
+ * what is being read.
  */
-function brainTurnBut(held?: readonly string[]) {
-  if (!orchestrator || !conversationRead.value) return undefined;
-  const replies = repliesTo(events.value, held),
-    items = view.value.items;
-  for (let index = items.length - 1; index >= 0; index--) {
-    const item = items[index];
-    if (item.type === "message" && item.role === "assistant" && !replies.has(item.id)) return item.id;
+let heardOf: { session: string; heard: Heard } | undefined;
+const heardFurther = ref(0);
+const heard = computed(() => {
+  void heardFurther.value;
+  if (!orchestrator || isPreview.value || !conversationRead.value) return undefined;
+  const session = readOf.value;
+  heardOf = {
+    session,
+    heard: hear(heardOf?.session === session ? heardOf.heard : undefined, {
+      events: events.value,
+      older: older.value,
+    }),
+  };
+  return heardOf.heard;
+});
+/** Whether the conversation is here up to now: not between a connection and the greeting that says what was missed. */
+const caughtUp = ref(false);
+const recipientStanding = computed(() => {
+  const choice = draft.value.recipient;
+  return choice && heard.value ? choiceStanding(choice, heard.value) : "stands";
+});
+/** Why it could not be found out whether that choice stands. */
+const recipientLost = shallowRef<{ choice: ComposerChoice; why: "failed" | "limit" }>();
+/** Until it is known whom the draft is for, it is still shown for whom it was written, and goes to no one. */
+const recipientOpen = computed(
+  () => !!orchestrator && !!draft.value.recipient?.value && (!caughtUp.value || recipientStanding.value === "unknown"),
+);
+const recipientDoubt = computed(() => {
+  const choice = draft.value.recipient;
+  if (!choice || recipientStanding.value !== "unknown") return undefined;
+  const found = composerTargets.value.find(item => item.value === choice.value);
+  return {
+    why: recipientLost.value?.choice === choice ? recipientLost.value.why : "reading",
+    value: choice.value,
+    label: choice.label,
+    name: found ? targetName(found) : choice.label || t("the target"),
+  };
+});
+/** It takes the person to say whom it is for. */
+const recipientStuck = computed(() => !!recipientDoubt.value && recipientDoubt.value.why !== "reading");
+let settlingRecipient = false;
+async function settleRecipient() {
+  const choice = draft.value.recipient,
+    id = props.session.id;
+  if (settlingRecipient || !mounted.value || !choice || recipientDoubt.value?.why !== "reading") return;
+  settlingRecipient = true;
+  const current = () => mounted.value && props.session.id === id && draft.value.recipient === choice,
+    outcome = await settleChoice({
+      choice,
+      current,
+      heard: () => heard.value,
+      put: further => {
+        heardOf = { session: id, heard: further };
+        heardFurther.value++;
+      },
+      page: async before =>
+        parseConversationPage(await request<unknown>(`${sessionPath(id)}/conversation?before=${before}`)),
+    });
+  settlingRecipient = false;
+  if (outcome === "failed" || outcome === "limit") {
+    // Enter pressed meanwhile is let go of: what happens next is the person's to say.
+    sendWhenReady.value = undefined;
+    recipientLost.value = { choice, why: outcome };
   }
-  return "";
+  // Another choice may have come to be open meanwhile.
+  else void settleRecipient();
 }
-const brainTurn = computed(() => brainTurnBut(draft.value.recipient?.held));
+watch([recipientDoubt, mounted], () => void settleRecipient());
 /** Whether the brain said the last word, so what is typed next answers it. */
 const brainSpokeLast = computed(() => {
   if (!orchestrator) return false;
@@ -435,19 +495,19 @@ const brainSpokeLast = computed(() => {
 // The person's explicit choice of target, kept with the draft. Without one the
 // composer sends to the super agent (a focused requirement is the super agent's too).
 const composerTargetValue = computed(() =>
-  choiceStands(draft.value.recipient, brainTurn.value)
-    ? draft.value.recipient!.value
+  draft.value.recipient && recipientStanding.value !== "lapsed"
+    ? draft.value.recipient.value
     : orchestrator?.focusedRequirement?.value
       ? `requirement:${orchestrator.focusedRequirement?.value}`
       : "",
 );
 watch(
-  [brainTurn, () => draft.value.recipient],
-  ([turn, choice]) => {
-    if (!orchestrator || turn === undefined || !choice?.value) return;
-    // Chosen, or put back, before the conversation was here to say what the brain said last.
-    if (choice.brainTurn === undefined) return void (choice.brainTurn = turn);
-    if (choiceStands(choice, turn)) return;
+  [recipientStanding, () => draft.value.recipient, heard],
+  ([standing, choice]) => {
+    if (!heard.value || !choice?.value) return;
+    // Chosen, or put back, before the conversation was here to say where it was.
+    if (choice.at === undefined && choice.brainTurn === undefined) return void (choice.at = heard.value.last);
+    if (standing !== "lapsed") return;
     draft.value.recipient = undefined;
     draft.value.passedOver = { value: choice.value, label: choice.label, why: "replied" };
   },
@@ -462,7 +522,7 @@ function address(target: ChatDraft, value: string, known?: string) {
     held = target.redirected?.slice();
   target.recipient = {
     value,
-    brainTurn: target === draft.value ? brainTurnBut(held) : undefined,
+    at: target === draft.value ? heard.value?.last : undefined,
     label: found ? targetName(found) : known,
     held,
   };
@@ -2161,6 +2221,9 @@ function updateSnapshot(raw: unknown) {
   if (snapshot.after === undefined) older.value = snapshot.older;
   if (bounded.dropped !== undefined) older.value = Math.max(older.value ?? 0, bounded.dropped + 1);
   acknowledge(snapshot.events, snapshot.after === undefined);
+  caughtUp.value = true;
+  // Read anew, it may be found out after all.
+  if (recipientLost.value?.why === "failed") recipientLost.value = undefined;
   void settleUncertain();
   if (!snapshot.running) approvalAnswers.clear();
   for (const event of snapshot.events) if (event.type === "approval_resolved") approvalAnswers.clear(event.id);
@@ -2214,6 +2277,7 @@ function attach(id: string, own: number) {
       if (current()) {
         streamState.value = state;
         streamNotice.value = detail;
+        if (state !== "connected") caughtUp.value = false;
       }
     },
     onMessage: raw => {
@@ -2701,7 +2765,8 @@ async function steerDraft() {
   if (canQueue.value) await steer(takeDraft(), true);
 }
 function interruptWithDraft() {
-  if (!canQueue.value || composerTargetClosed.value || composerTarget.value?.ref.kind === "ticket") return;
+  if (!canQueue.value || composerTargetClosed.value || recipientOpen.value) return;
+  if (composerTarget.value?.ref.kind === "ticket") return;
   messageQueue.get(props.session.id).unshift(takeDraft());
   steerMenu.value?.close(true);
   void interrupt();
@@ -2826,13 +2891,17 @@ watch(
     onCleanup(() => clearTimeout(timer));
   },
 );
-/** Enter pressed while the client was still starting: sent once it can be, not dropped. */
-const sendWhenReady = ref(false);
-watch(canSend, ready => {
-  if (ready && sendWhenReady.value) {
-    sendWhenReady.value = false;
-    void send();
-  }
+/**
+ * Enter pressed while the client was still starting, or before it was known
+ * whether the recipient still is one: sent once it can be, not dropped, but
+ * only to whom it was then (its `composerTargetValue`).
+ */
+const sendWhenReady = ref<string>();
+watch([canSend, () => !recipientOpen.value], ([can, known], [could, knew]) => {
+  const to = sendWhenReady.value;
+  if (to === undefined || !((can && !could) || (known && !knew))) return;
+  sendWhenReady.value = undefined;
+  if (to === composerTargetValue.value) void send();
 });
 // Editing the draft, another session or another endpoint withdraws it: only what Enter was pressed on goes.
 watch(
@@ -2844,11 +2913,17 @@ watch(
     composerTargetValue,
   ],
   () => {
-    sendWhenReady.value = false;
+    sendWhenReady.value = undefined;
   },
 );
 async function send(queue = false) {
   if (composing.value || composerTargetClosed.value) return;
+  if (recipientOpen.value) {
+    const coming = loading.value || ["connecting", "connected"].includes(streamState.value);
+    if (coming && !recipientStuck.value && canSendMessage(draft.value.text, attachments.value))
+      sendWhenReady.value = composerTargetValue.value;
+    return;
+  }
   if (canQueue.value && !serverRouted.value) {
     if (queue) queueDraft();
     else await steerDraft();
@@ -2859,7 +2934,7 @@ async function send(queue = false) {
       (booting.value || loading.value || streamState.value === "connecting") &&
       canSendMessage(draft.value.text, attachments.value)
     )
-      sendWhenReady.value = true;
+      sendWhenReady.value = composerTargetValue.value;
     else if (draft.value.pending?.state === "unknown" && canSendMessage(draft.value.text, attachments.value))
       error.value = t(SETTLE_FIRST);
     return;
@@ -4700,6 +4775,34 @@ function keydown(event: KeyboardEvent) {
           </button>
         </div>
         <div
+          v-else-if="!isPreview && recipientDoubt"
+          :class="['chat-target-strip', { 'is-parked': recipientStuck }]"
+          role="status"
+        >
+          <Icon name="ticket" :size="13" /><span class="chat-target-strip-name is-whole">{{
+            recipientDoubt.why === "reading"
+              ? t("Checking whether this still goes to {target}…", { target: recipientDoubt.name })
+              : recipientDoubt.why === "failed"
+                ? t(
+                    "Earlier messages could not be read, so it is not certain that this still goes to {target}. Nothing is sent until you choose who gets this.",
+                    { target: recipientDoubt.name },
+                  )
+                : t(
+                    "Too much has happened since {target} was chosen to be certain that this still goes there. Nothing is sent until you choose who gets this.",
+                    { target: recipientDoubt.name },
+                  )
+          }}</span
+          ><template v-if="recipientStuck"
+            ><button v-if="recipientDoubt.why === 'failed'" type="button" @click="recipientLost = undefined">
+              {{ t("Retry") }}</button
+            ><button type="button" @click="address(draft, recipientDoubt.value, recipientDoubt.label)">
+              <Icon name="ticket" :size="12" />{{ t("Keep sending to {target}", { target: recipientDoubt.name }) }}
+            </button></template
+          ><button type="button" @click="pickTarget('')">
+            <Icon name="superAgent" :size="12" />{{ t("Send to the super agent instead") }}
+          </button>
+        </div>
+        <div
           v-else-if="orchestrator && !isPreview && composerTarget?.ref.kind === 'ticket'"
           :class="['chat-target-strip', { 'is-parked': !composerTarget.worker }]"
           role="status"
@@ -5006,7 +5109,7 @@ function keydown(event: KeyboardEvent) {
               class="chat-send chat-steer-send"
               :aria-label="t('Steer the running turn')"
               :title="t('Steer the running turn (Enter)')"
-              :disabled="steering || composerTargetClosed"
+              :disabled="steering || composerTargetClosed || recipientStuck"
               @mousedown.prevent
               @click="send()"
             >
@@ -5059,7 +5162,7 @@ function keydown(event: KeyboardEvent) {
             class="chat-send"
             type="submit"
             :aria-label="t('Send message')"
-            :disabled="!canSend || composerTargetClosed"
+            :disabled="!canSend || composerTargetClosed || recipientStuck"
             @mousedown.prevent
           >
             ↑

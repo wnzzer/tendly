@@ -213,6 +213,17 @@ for await(const line of createInterface({input:process.stdin})){
     // Which endpoint a message was delivered under, for the runs that switch.
     if(process.env.FIXTURE_NAMED)log({event:'received',endpoint:process.env.FIXTURE_NAMED,text});
     const replay=()=>send({type:'user',isReplay:true,uuid:message.uuid,message:message.message});
+    // Read inside `hold`'s turn as `join` is, but answered only after more than a
+    // page of history: `join-steps` works on in silence, `join-updates` also says
+    // something now and then.
+    if(holding&&(text==='join-steps'||text==='join-updates')){
+      holding=false;replay();
+      for(let step=0;step<1030;step++){
+        if(text==='join-updates'&&step%12===0)send({type:'assistant',message:{id:'update-'+turn+'-'+step,content:[{type:'text',text:'Update '+step}]}});
+        else send({type:'tool_progress',tool_use_id:'step-'+turn+'-'+step,tool_name:'Step '+step});
+      }
+      done();continue;
+    }
     // Written while `hold` runs: `join` is read inside that turn, `late` only
     // after it ended, so it runs as a turn of its own.
     if(holding&&(text==='join'||text==='late')){

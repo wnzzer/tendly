@@ -107,6 +107,11 @@ export const zhCN: Readonly<Record<string, string>> = {
   "{target} cannot be found any more. Nothing is sent until you choose who gets this.":
     "找不到 {target} 了。选好发给谁之前，这条不会发出。",
   "Checking whether {target} still takes messages…": "正在确认 {target} 还能不能收消息…",
+  "Checking whether this still goes to {target}…": "正在确认这条是否还发给 {target}…",
+  "Earlier messages could not be read, so it is not certain that this still goes to {target}. Nothing is sent until you choose who gets this.":
+    "没能读回更早的对话，无法确认这条是否还该发给 {target}。选好发给谁之前，这条不会发出。",
+  "Too much has happened since {target} was chosen to be certain that this still goes there. Nothing is sent until you choose who gets this.":
+    "选定 {target} 之后的对话太长，无法确认这条是否还该发给它。选好发给谁之前，这条不会发出。",
   "The worker has not read it yet: take it back into the box": "worker 还没读到：撤回并放回输入框",
   "Take it back from the ticket and send it to the super agent": "从工单撤回，改发给超级 Agent",
   "The worker already read it and it cannot be taken back; send the same words to the super agent":

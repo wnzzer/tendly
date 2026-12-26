@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { brainCandidates, brainTargets, choiceStands, repliesTo } from "./brain-targets.ts";
+import { brainCandidates, brainTargets, choiceStanding, hear, settleChoice, SETTLE_PAGES } from "./brain-targets.ts";
 import { brainReceipts, deliveryToast, withBrainReceipts, withdrawable } from "./brain-delivery.ts";
 
 const at = minutes => new Date(Date.UTC(2026, 11, 1, 0, minutes)).toISOString();
@@ -169,37 +169,63 @@ test("case 2: right after the brain relays a ticket's conclusion, the follow-up 
   assert.deepEqual(values(brainCandidates("TOPAZ-405 还要改吗", misroute, [])), []);
 });
 
-test("an explicit choice of a ticket lapses once the brain speaks after it", () => {
-  assert.equal(choiceStands(undefined, "a1"), false);
-  assert.equal(choiceStands({ value: "ticket:tz", brainTurn: "a1" }, "a1"), true);
-  // The brain relayed the ticket's conclusion: the next message is for it.
-  assert.equal(choiceStands({ value: "ticket:tz", brainTurn: "a1" }, "a2"), false);
-  // Until its conversation is read, nothing says that it spoke.
-  assert.equal(choiceStands({ value: "ticket:tz", brainTurn: "a1" }, undefined), true);
-  assert.equal(choiceStands({ value: "ticket:tz" }, "a2"), true);
-  assert.equal(choiceStands({ value: "ticket:tz", brainTurn: "" }, "a1"), false, "its first words count");
-  // Choosing the super agent itself never lapses.
-  assert.equal(choiceStands({ value: "", brainTurn: "a1" }, "a2"), true);
-});
-
 const said = (id, role = "assistant", extra) => ({ type: "message", id, role, text: id, ...extra });
 const turn = (id, status = "running") => ({ type: "turn", id, status });
 const steered = id => said(id, "user", { steered: true });
+const steps = count =>
+  Array.from({ length: count }, (_, step) => ({ type: "tool", id: "s" + step, status: "running" }));
+/** As the server numbers them. */
+const numbered = events => events.map((event, index) => ({ ...event, seq: index + 1 }));
+/** The latest `size` events, as a page of the conversation before `before` has them. */
+const page = (all, size, before = Infinity) => {
+  const earlier = all.filter(({ seq }) => seq < before),
+    events = earlier.slice(-size);
+  return { events, ...(earlier.length > events.length ? { older: events[0].seq } : {}) };
+};
 
-/** Whether a choice made after `a1`, held for `m1`, stands once `events` are read, at once or one by one. */
-const stands = events => {
-  const choice = { value: "ticket:tz", brainTurn: "a1", held: ["m1"] },
-    at = read => {
-      const replies = repliesTo(read, choice.held);
-      const last = read.findLast(
-        ({ type, role, id }) => type === "message" && role === "assistant" && !replies.has(id),
-      );
-      return choiceStands(choice, last?.id ?? "");
-    };
-  const from = events.findIndex(({ id }) => id === "a1") + 1;
-  const seen = events.slice(from).every((_, index) => at(events.slice(0, from + index + 1)));
-  assert.equal(at(events), seen, "read back at once as seen one by one");
-  return seen;
+test("an explicit choice of a ticket lapses once the brain speaks after it", () => {
+  const heard = hear(undefined, { events: numbered([turn("m0"), said("a1"), turn("m0", "completed"), said("a2")]) }),
+    standing = choice => choiceStanding({ value: "ticket:tz", ...choice }, heard);
+  assert.equal(standing({ at: 4 }), "stands");
+  // The brain relayed the ticket's conclusion: the next message is for it.
+  assert.equal(standing({ at: 3 }), "lapsed");
+  assert.equal(standing({ at: 0 }), "lapsed", "its first words count");
+  // Made before the conversation was read, it has yet to be placed in it.
+  assert.equal(standing({}), "stands");
+  // Choosing the super agent itself never lapses.
+  assert.equal(standing({ value: "", at: 0 }), "stands");
+  // One kept by an earlier version names the brain's last message instead.
+  assert.equal(standing({ brainTurn: "a2" }), "stands");
+  assert.equal(standing({ brainTurn: "a1" }), "lapsed");
+  assert.equal(standing({ brainTurn: "" }), "lapsed");
+});
+
+/** Whether a choice made after `a1`, held for `m1`, stands once `events` are read: at once, one by one, or by page. */
+const stands = (events, held = ["m1"]) => {
+  const all = numbered(events),
+    at = all.find(({ id }) => id === "a1").seq,
+    choice = { value: "ticket:tz", at, held };
+  let heard,
+    seen = "stands";
+  for (const event of all.slice(at - 1)) {
+    heard = hear(heard, { events: all.slice(0, event.seq) });
+    if (seen === "stands") seen = choiceStanding(choice, heard);
+  }
+  assert.equal(choiceStanding(choice, hear(undefined, { events: all })), seen, "read back at once as seen one by one");
+  // From any page on, it is the same or not known, and known once enough of it is read.
+  for (let size = 1; size < all.length; size++) {
+    let read = page(all, size),
+      part = hear(undefined, read);
+    for (;;) {
+      const standing = choiceStanding(choice, part);
+      if (standing !== "unknown") assert.equal(standing, seen, `from ${part.from} on`);
+      if (part.from === undefined) break;
+      read = page(all, size, part.from);
+      part = hear(part, read);
+    }
+    assert.notEqual(choiceStanding(choice, part), "unknown");
+  }
+  return seen === "stands";
 };
 
 test("a choice held for a message sent on to the brain stands through the reply to it, and no other", () => {
@@ -235,14 +261,134 @@ test("left unread by the running turn, a message is answered by its own, or alon
     assert.equal(stands([...next, turn(opened, "completed"), said("b1")]), false, opened);
   }
   // A client that went away never ends its turn.
-  assert.deepEqual([...repliesTo([steered("m1"), { type: "exit" }, said("b1")], ["m1"])], []);
+  assert.equal(stands([turn("m0"), said("a1"), steered("m1"), { type: "exit" }, said("b1")]), false);
+  // A turn nobody asked for is no reply either.
+  assert.equal(stands([...into, turn("m1"), said("a2"), turn("m1", "completed"), turn("own"), said("b1")]), false);
 });
 
-test("a reply that began further back than what is read is told by the turn that ends here", () => {
-  const tail = [said("a2"), turn("m1", "completed"), turn("m2"), said("b1")];
-  assert.deepEqual([...repliesTo(tail, ["m1"])], ["a2"]);
-  assert.deepEqual([...repliesTo(tail, ["m0"])], []);
-  assert.deepEqual([...repliesTo(tail)], []);
+test("words from before the page that is read are neither missed nor taken for others", () => {
+  const all = numbered([
+      turn("m0"),
+      said("a1"),
+      turn("m0", "completed"),
+      said("m1", "user"),
+      turn("m1"),
+      said("a2"),
+      said("a3"),
+    ]),
+    choice = { value: "ticket:tz", at: 3, held: ["m1"] },
+    standing = size => choiceStanding(choice, hear(undefined, page(all, size)));
+  assert.equal(standing(1), "unknown", "a reply to what?");
+  assert.equal(standing(3), "unknown", "its turn is known, not what came before");
+  assert.equal(standing(4), "stands");
+  // The turn that ends tells whose it was, even from further back.
+  const ended = numbered([...all, turn("m1", "completed")]);
+  assert.equal(choiceStanding({ ...choice, at: 6 }, hear(undefined, page(ended, 2))), "stands");
+  // A long reply in the middle of which the choice was made.
+  const pieces = numbered(Array.from({ length: 9 }, () => said("a1", "assistant", { delta: true })));
+  assert.equal(choiceStanding({ value: "ticket:tz", at: 4 }, hear(undefined, page(pieces, 3))), "unknown");
+  assert.equal(choiceStanding({ value: "ticket:tz", at: 4 }, hear(undefined, { events: pieces })), "stands");
+});
+
+test("what was heard outlasts what the view lets go of, and never spans a gap", () => {
+  const all = numbered([said("m1", "user"), turn("m1"), said("a1"), ...steps(20), said("a2"), turn("m1", "completed")]);
+  const heard = hear(undefined, { events: all.slice(0, 10) });
+  // The view holds the newest alone, and a single event carried from further back.
+  const later = hear(heard, { events: [all[1], ...all.slice(8)], older: 9 });
+  assert.deepEqual([later.from, later.last], [undefined, all.length]);
+  assert.deepEqual(
+    later.events.map(({ seq }) => seq),
+    [1, 2, 3, 24, 25],
+  );
+  const gap = hear(heard, { events: [all[1], ...all.slice(14)], older: 15 });
+  assert.equal(gap.from, 15);
+  assert.deepEqual(
+    gap.events.map(({ seq }) => seq),
+    [24, 25],
+  );
+  assert.equal(hear(later, { events: all }), later, "nothing new");
+});
+
+/** Settles a choice made at `at` from the latest page of `events`, `size` to a page. */
+const settle = async (events, { at, held = ["m1"], size = 10, read = () => {} }) => {
+  const all = numbered(events),
+    choice = { value: "ticket:tz", at, held };
+  let heard = hear(undefined, page(all, size)),
+    reads = 0;
+  const first = choiceStanding(choice, heard);
+  const outcome = await settleChoice({
+    choice,
+    heard: () => heard,
+    put: further => (heard = further),
+    current: () => true,
+    page: async before => {
+      reads++;
+      read(reads);
+      return page(all, size, before);
+    },
+  });
+  return { first, outcome, standing: choiceStanding(choice, heard), reads };
+};
+const redirectedInto = [
+  said("m0", "user"),
+  turn("m0"),
+  steered("m1"),
+  ...steps(25),
+  said("a2"),
+  turn("m0", "completed"),
+];
+
+test("history that was missing is read, and the choice stands by it", async () => {
+  // Steered into a turn from further back, the message is answered there.
+  assert.deepEqual(await settle(redirectedInto, { at: 2 }), {
+    first: "unknown",
+    outcome: "settled",
+    standing: "stands",
+    reads: 2,
+  });
+  // Nothing is read for a choice the latest page settles.
+  assert.equal((await settle(redirectedInto, { at: 30 })).reads, 0);
+});
+
+test("history that was missing is read, and the choice lapses by it", async () => {
+  const earlier = [turn("m0"), said("b1"), turn("m0", "completed"), said("m1", "user"), turn("m1")],
+    reply = [...steps(25), said("a2"), turn("m1", "completed")];
+  assert.deepEqual(await settle([...earlier, ...reply], { at: 1 }), {
+    first: "unknown",
+    outcome: "settled",
+    standing: "lapsed",
+    reads: 3,
+  });
+});
+
+test("history that cannot be read, or goes on for too long, leaves it open", async () => {
+  const failing = await settle(redirectedInto, {
+    at: 2,
+    read: count => {
+      if (count === 2) throw Error("offline");
+    },
+  });
+  assert.deepEqual([failing.outcome, failing.standing, failing.reads], ["failed", "unknown", 2]);
+  const long = [...redirectedInto.slice(0, 3), ...steps(10 * SETTLE_PAGES + 10), ...redirectedInto.slice(-2)];
+  const endless = await settle(long, { at: 2 });
+  assert.deepEqual([endless.outcome, endless.standing, endless.reads], ["limit", "unknown", SETTLE_PAGES]);
+});
+
+test("a choice made or dropped while history is read is left alone", async () => {
+  const all = numbered(redirectedInto);
+  let current = true,
+    put = 0;
+  const outcome = await settleChoice({
+    choice: { value: "ticket:tz", at: 2, held: ["m1"] },
+    heard: () => hear(undefined, page(all, 10)),
+    put: () => put++,
+    current: () => current,
+    page: async before => {
+      current = false;
+      return page(all, 10, before);
+    },
+  });
+  assert.deepEqual([outcome, put], ["left", 0]);
 });
 
 test("a ticket-directed message can be withdrawn only while Tendly still holds it", () => {

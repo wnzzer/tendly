@@ -80,13 +80,15 @@ export function closedTarget(state: string) {
 export const inferable = (target: BrainTarget) => !closedTarget(target.state) && target.worker;
 
 /**
- * The person's explicit choice of target, and the brain's last message when
+ * The person's explicit choice of target, and where the conversation was when
  * it was made. "" as the value is the super agent itself. Kept with the draft
  * (ChatDraft.recipient), so words never outlive whom they were written for.
  */
 export interface ComposerChoice {
   value: string;
-  /** Its replies to `held` left out. "" when it had said nothing else; none when its conversation had not been read then. */
+  /** The last event of the conversation then, 0 for an empty one; none when it had not been read. */
+  at?: number;
+  /** In place of `at`, from an earlier version: the brain's last message then, "" when it had said nothing. */
   brainTurn?: string;
   /** What it was called, to name it when it cannot be found any more. */
   label?: string;
@@ -102,52 +104,151 @@ export interface PassedOver {
 }
 
 /**
+ * What a choice is judged by: an unbroken stretch of the conversation up to its
+ * latest event, pared down to who spoke and when turns began and ended.
+ */
+export interface Heard {
+  events: ChatEvent[];
+  /** The cursor to the history before it, as a page gives it; none when it reaches back to the start. */
+  from?: number;
+  /** Its last event, pared away or not. */
+  last: number;
+}
+type Page = { events: readonly ChatEvent[]; older?: number };
+
+/** Leaves what a choice is not judged by out, and of each reply all but where it began. */
+function pare(events: readonly ChatEvent[]) {
+  const said = new Set<string>();
+  return events.filter(event => {
+    if (event.type !== "message") return ["turn", "exit", "cleared", "configuration"].includes(event.type);
+    if (event.role === "user") return true;
+    return !said.has(event.id) && !!said.add(event.id);
+  });
+}
+
+/**
+ * What is heard once a view holds `events`, with older history before the
+ * cursor `older`. A view lets go of its oldest events and opens on the latest
+ * page alone, so what was heard before is kept as long as the two meet.
+ */
+export function hear(heard: Heard | undefined, { events, older }: Page): Heard {
+  // The latest page also carries single events from further back; between those and it anything may have happened.
+  const held = events.filter(({ seq }) => seq !== undefined && (older === undefined || seq >= older)),
+    last = held.reduce((latest, { seq }) => Math.max(latest, seq!), (older ?? 1) - 1);
+  if (!heard || (older !== undefined && older > heard.last + 1)) return { events: pare(held), from: older, last };
+  const further = heard.from !== undefined && (older === undefined || older < heard.from),
+    before = further ? held.filter(({ seq }) => seq! < heard.from!) : [],
+    after = held.filter(({ seq }) => seq! > heard.last);
+  if (!further && !after.length) return heard;
+  return {
+    events: pare([...before, ...heard.events, ...after]),
+    from: further ? older : heard.from,
+    last: Math.max(heard.last, last),
+  };
+}
+
+/** `unknown`: what would tell is in history that has not been read. */
+export type Standing = "stands" | "lapsed" | "unknown";
+
+/**
  * Whether an explicit choice of a requirement or ticket still stands. Once the
  * brain has said something after it, what the person types next is most
  * likely a reply to the brain, so the composer goes back to the super agent
  * (and says so) instead of sending a follow-up to a ticket unseen. Its replies
- * to the messages the choice is held for are no part of `brainTurn`.
+ * to the messages the choice is held for do not count: what it began to say
+ * from reading one to the end of that turn. A client opens a turn under its
+ * message's id. One steered into a running turn is answered there, or, left
+ * unread, by a turn of its own or of the first left unread before it.
+ *
+ * The same conversation gives the same answer however much of it was read, or
+ * `unknown` where the part that is there could be read either way.
  */
-export function choiceStands(choice: ComposerChoice | undefined, brainTurn: string | undefined) {
-  if (!choice) return false;
-  // Before its conversation is read, nothing says that the brain replied.
-  return choice.value === "" || !brainTurn || choice.brainTurn === undefined || choice.brainTurn === brainTurn;
-}
-
-/**
- * What the brain said in reply to the messages `ids`: what it began to say from
- * reading one to the end of that turn. A client opens a turn under its message's
- * id. One steered into a running turn is answered there, or, left unread, by
- * a turn of its own or of the first left unread before it.
- */
-export function repliesTo(events: readonly ChatEvent[], ids: readonly string[] = []): Set<string> {
-  const replies = new Set<string>();
-  if (!ids.length) return replies;
-  const said = new Set<string>(),
+export function choiceStanding(choice: ComposerChoice, { events, from }: Heard): Standing {
+  const { value, held: ids = [], brainTurn } = choice;
+  // The super agent itself never lapses; and one made before the conversation was read has yet to be placed in it.
+  if (!value || (choice.at === undefined && brainTurn === undefined)) return "stands";
+  const then = events.find(event => event.type === "message" && event.role === "assistant" && event.id === brainTurn),
+    since = choice.at ?? then?.seq ?? 0,
+    asked = new Set<string>(),
+    found = new Set<string>(),
     steered: string[] = [];
-  let open = false,
-    begun = false;
+  for (const event of events)
+    if (event.type === "message" && event.role === "user") {
+      found.add(event.id);
+      if (!event.steered) asked.add(event.id);
+    }
+  // Whether what is said now answers one of `ids`. With all of them further on, none was asked before.
+  let answering: boolean | undefined = from === undefined || ids.every(id => found.has(id)) ? false : undefined,
+    // Whether every message that may still be unread is known: no turn opens under one that is not.
+    settled = from === undefined || !ids.length,
+    begun = false,
+    first = true,
+    // Said in a turn from further back, and at all, where it cannot be told what to.
+    open = 0,
+    unclear = 0;
   for (const event of events) {
     if (event.type === "message" && event.role === "assistant") {
-      // One it was in the middle of when the message came is no reply to it.
-      if (open && !said.has(event.id)) replies.add(event.id);
-      said.add(event.id);
+      // The first one may have begun before what is read, and so before the choice.
+      const whole = begun || !first || from === undefined || from <= since;
+      first = false;
+      if (event.seq! <= since || answering) continue;
+      if (answering === false && whole) return "lapsed";
+      if (answering === undefined && !begun) open++;
+      else unclear++;
     } else if (event.type === "message") {
       if (!event.steered) continue;
       if (!steered.includes(event.id)) steered.push(event.id);
-      open ||= ids.includes(event.id);
+      if (ids.includes(event.id)) answering = true;
     } else if (event.type === "turn" && event.status === "running") {
-      const first = steered.findIndex(id => id === event.id);
+      const id = event.id ?? "",
+        place = steered.indexOf(id);
       begun = true;
-      open = ids.some(id => id === event.id || (first >= 0 && steered.indexOf(id) > first));
-    } else if (event.type === "turn") {
-      // Its turn began further back than `events` do: all they have said so far is the reply.
-      if (!begun && ids.some(id => id === event.id)) said.forEach(id => replies.add(id));
+      settled ||= asked.has(id);
+      if (ids.includes(id)) answering = true;
+      else if (place >= 0) answering = ids.some(other => steered.indexOf(other) > place);
+      else if (settled || ids.every(other => asked.has(other))) answering = false;
+      else answering = undefined;
+    } else {
+      // A turn from further back is known by its end: all said in it so far answers its message.
+      if (event.type === "turn" && !begun && ids.some(id => id === event.id)) open = 0;
       begun = true;
-      open = false;
-    } else if (event.type === "exit" || event.type === "cleared" || event.type === "configuration") open = false;
+      answering = false;
+    }
   }
-  return replies;
+  const reached = from === undefined || from <= since + 1;
+  return open || unclear || !reached ? "unknown" : "stands";
+}
+
+/** How many pages before what the view holds are read to settle one choice, before it is left to the person. */
+export const SETTLE_PAGES = 10;
+
+/**
+ * Reads the pages before what is `heard`, one by one and no more than needed,
+ * until it is known whether the choice stands. Resolves to why it is still not
+ * known, if so; `left` when it is no longer asked (`current`).
+ */
+export async function settleChoice(options: {
+  choice: ComposerChoice;
+  heard: () => Heard | undefined;
+  put: (heard: Heard) => void;
+  page: (before: number) => Promise<Page>;
+  current: () => boolean;
+}): Promise<"settled" | "left" | "failed" | "limit"> {
+  for (let read = 0; ; read++) {
+    const heard = options.current() ? options.heard() : undefined;
+    if (!heard) return "left";
+    if (choiceStanding(options.choice, heard) !== "unknown" || heard.from === undefined) return "settled";
+    if (read === SETTLE_PAGES) return "limit";
+    let page: Page;
+    try {
+      page = await options.page(heard.from);
+    } catch {
+      return options.current() ? "failed" : "left";
+    }
+    // More may have been heard meanwhile, at either end.
+    const now = options.current() ? options.heard() : undefined;
+    if (now?.from === heard.from) options.put(hear(now, page));
+  }
 }
 
 const text = (value: unknown) => (typeof value === "string" ? value : undefined);
@@ -155,10 +256,16 @@ const isTarget = (value: unknown): value is string =>
   typeof value === "string" && /^$|^(?:ticket|requirement):./.test(value);
 /** A choice read back from storage; anything else is none. */
 export function keptChoice(kept: unknown): ComposerChoice | undefined {
-  const { value, brainTurn, label, held } = (kept ?? {}) as Record<string, unknown>;
+  const { value, at, brainTurn, label, held } = (kept ?? {}) as Record<string, unknown>;
   if (!isTarget(value)) return undefined;
   const ids = keptRedirected(held);
-  return { value, brainTurn: text(brainTurn), label: text(label), ...(ids?.length ? { held: ids } : {}) };
+  return {
+    value,
+    label: text(label),
+    ...(typeof at === "number" ? { at } : {}),
+    ...(typeof brainTurn === "string" ? { brainTurn } : {}),
+    ...(ids?.length ? { held: ids } : {}),
+  };
 }
 export function keptRedirected(kept: unknown): string[] | undefined {
   return Array.isArray(kept) ? kept.filter(id => typeof id === "string") : undefined;

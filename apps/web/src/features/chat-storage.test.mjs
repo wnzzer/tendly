@@ -73,6 +73,14 @@ test("whom a draft is for is kept with it, at once and before its first word", a
   );
 });
 
+test("where the conversation was when the recipient was chosen is kept with it", async () => {
+  store();
+  const recipient = { value: "ticket:t1", at: 7, label: "Plan › T-1" };
+  createChatDraftStore(true).get("placed").recipient = recipient;
+  await Promise.resolve();
+  assert.deepEqual({ ...createChatDraftStore(true).get("placed").recipient }, recipient);
+});
+
 test("a message sent on is kept with the draft, also before anything is written", async () => {
   store();
   const before = createChatDraftStore(true).get("redirected");

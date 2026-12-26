@@ -386,6 +386,120 @@ for (const away of [false, true])
     if (!away) await toBrain('join', 'steer');
   });
 
+// The latest page of a conversation holds 1000 events. What decides whether the
+// choice stands may be further back; however it is read, the outcome is the same.
+const history = () => browser.api(`/sessions/${brain.id}/conversation`);
+const turnOver = () => until(async () => (await history()).events.findLast(event => event.type === 'turn').status === 'completed', 60000, 'the turn to end');
+/** Reads the conversation again the way `how` says, and waits until it is there. */
+async function readAgain({ page, input }, how) {
+  if (how === 'reloaded') await page.reload();
+  if (how === 'back from another tab') {
+    await page.locator('[data-pane-tab-id="other"]').click();
+    await page.locator('[data-pane-id="other"] textarea[data-pane-input]').waitFor();
+    await page.locator('[data-pane-tab-id="brain"]').click();
+  }
+  await input.waitFor();
+}
+/** Enter sends the words to `to`, and to no one else. */
+async function sentTo({ page, input, sends, answers }, content, to) {
+  answers(route => route.fulfill({ json: { accepted: true, delivery: 'queued' } }));
+  const before = sends.length;
+  await input.click();
+  await page.keyboard.press('Enter');
+  await until(() => sends.length > before, 5000, 'the message to go');
+  assert.deepEqual(sends.slice(before), [{ content, to }]);
+}
+/** The earlier message is answered, then the redirect, at more than a page's length. `away` runs before either. */
+async function answeredAtLength(view, away = () => {}) {
+  const { page, row, pick, write, holds } = view, path = `/sessions/${brain.id}/conversation`;
+  const asked = async () => (await history()).events.filter(event => event.type === 'approval');
+  const before = (await asked()).at(-1)?.seq ?? 0, sentOn = (await inConversation('hold')).at(-1)?.seq ?? 0;
+  await toBrain('write');
+  await until(async () => (await asked()).at(-1)?.seq > before, 10000, 'the approval');
+  const answer = page.waitForResponse(response => response.url().endsWith('/conversation/steer'));
+  await row.getByRole('button', { name: REDIRECT }).click();
+  assert.equal((await (await answer).json()).delivery, 'queued');
+  await pick('Second ticket');
+  await write('words for the second');
+  await holds('words for the second', /Second ticket/, 'nothing said yet');
+  await away();
+  await browser.api(`${path}/approval`, { request_id: (await asked()).at(-1).id, decision: 'decline' });
+  await until(async () => (await inConversation('hold')).at(-1)?.seq > sentOn, 10000, 'the redirect to have its turn');
+  const from = (await inConversation('hold')).at(-1).seq;
+  await toBrain('join-updates', 'steer');
+  await turnOver();
+  assert.ok((await history()).older > from, 'the latest page begins inside the reply');
+}
+
+for (const how of ['as it is said', 'reloaded', 'read back at once'])
+  test(`an answer from before the latest page ends the choice, ${how}`, async () => {
+    const view = await parked('hold'), { page, pane, holds } = view;
+    await answeredAtLength(view, how === 'read back at once' ? () => page.goto('about:blank') : undefined);
+    if (how === 'read back at once') await page.goto(gateway.base);
+    else await readAgain(view, how);
+    await holds('words for the second', /超级 Agent/, how);
+    await pane.getByText('超级 Agent 刚回复过').waitFor();
+    await sentTo(view, 'words for the second', '');
+  });
+
+/** The redirect goes into a turn that began before it, and is answered more than a page later. */
+async function joinedAtLength() {
+  const view = await parked('join-steps'), { pane, row, sends, answers, pick, write, holds } = view;
+  await toBrain('hold');
+  await pane.locator('.chat-stop').waitFor();
+  const gate = Promise.withResolvers();
+  answers(async route => { await gate.promise; await route.continue(); });
+  await row.getByRole('button', { name: REDIRECT }).click();
+  await until(() => sends.length === 1, 5000, 'the redirect');
+  await pick('Second ticket');
+  await write('words for the second');
+  await holds('words for the second', /Second ticket/, 'on its way');
+  gate.resolve();
+  await turnOver();
+  assert.equal((await inConversation('join-steps')).length, 0, 'the latest page begins after the redirect');
+  return view;
+}
+
+for (const how of ['as it is said', 'reloaded', 'back from another tab'])
+  test(`a redirect read into a turn from before the latest page leaves the choice alone, ${how}`, async () => {
+    const view = await joinedAtLength(), { pane, holds } = view;
+    await readAgain(view, how);
+    await holds('words for the second', /Second ticket/, how);
+    assert.equal(await pane.getByText('超级 Agent 刚回复过').count(), 0);
+    await sentTo(view, 'words for the second', `ticket:${(await ticketOf('TWO')).id}`);
+  });
+
+test('while the history that decides it is missing, nothing goes to anyone, and the box says so', async () => {
+  const view = await joinedAtLength(), { page, pane, input, sends, strip, holds, shot } = view;
+  const older = /\/conversation\?before=/, slow = Promise.withResolvers();
+  let reads = 0;
+  // Slow at first: Enter waits for the answer. Then it fails: Enter is let go of.
+  await page.route(older, async route => { reads++; await slow.promise; await route.abort('connectionfailed'); });
+  await page.reload();
+  await until(() => reads > 0, 10000, 'the page before to be asked for');
+  await strip.getByText('正在确认').waitFor();
+  await input.click();
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(400);
+  assert.equal(sends.length, 1, 'nothing goes while it is not known');
+  slow.resolve();
+  const doubt = strip.filter({ hasText: '没能读回' });
+  await doubt.waitFor();
+  assert.match(await doubt.innerText(), /Second ticket/);
+  await input.click();
+  await page.keyboard.press('Enter');
+  await holds('words for the second', /Second ticket/, 'not decided');
+  assert.equal(sends.length, 1, 'nothing goes by itself');
+  await shot('doubt');
+  await page.unroute(older);
+  await doubt.getByRole('button', { name: '重试' }).click();
+  await doubt.waitFor({ state: 'detached' });
+  await page.waitForTimeout(400);
+  assert.equal(sends.length, 1, 'what Enter was pressed on before is not sent now');
+  await holds('words for the second', /Second ticket/, 'read after all');
+  await sentTo(view, 'words for the second', `ticket:${(await ticketOf('TWO')).id}`);
+});
+
 test('put back after a redirect that lost its connection, a message has its file and what it names', async () => {
   const view = await open(), { page, pane, input, sends, answers, pick, write, files = pane.locator('.chat-attachments li') } = view;
   answers(route => route.continue());
