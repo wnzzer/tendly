@@ -57,7 +57,7 @@ fn git(repo: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-fn commit(repo: &std::path::Path, file: &str, content: &str) -> String {
+pub(super) fn commit(repo: &std::path::Path, file: &str, content: &str) -> String {
     fs::write(repo.join(file), content).unwrap();
     git(repo, &["add", "-A"]);
     git(repo, &["commit", "-qm", &format!("{file}: {content}")]);

@@ -1019,7 +1019,7 @@ async fn walked<'a, T>(
             Err(failure) => return Err(failure),
         }
     }
-    if walk.refused() && !may_have_arrived {
+    if walk.refused() {
         return Err(Failure::Unproven(walk.why));
     }
     Err(Failure::Unreachable {

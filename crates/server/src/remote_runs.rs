@@ -593,7 +593,8 @@ async fn prepare(
     })))
 }
 
-/// A body as it arrives: a request's, or an answer's (`remote_dispatch`). A sender that stops sending is given up on.
+/// A body as it arrives: a request's, or an answer's (`remote_dispatch`). A
+/// sender that stops sending is given up on.
 pub(crate) struct Arriving {
     stream: Pin<Box<dyn Stream<Item = std::io::Result<Bytes>> + Send>>,
     rest: Bytes,

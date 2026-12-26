@@ -404,6 +404,7 @@ async fn ticket_machine_offline_is_planned_and_says_what_was_not_checked() {
 #[tokio::test]
 async fn ticket_machine_never_starts_here_and_says_why() {
     let f = here();
+    super::remote_dispatch_tests::commit(&f.path.join("repo"), "a.txt", "one");
     let (_, token) = brain_with_token(&f).await;
     let other = there(&f, peers::Grant::Spawn).await;
     let mut limits = crate::scheduler::settings(&f.state);

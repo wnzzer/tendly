@@ -145,7 +145,7 @@ Use local ticket keys in `depends_on` or use ticket ids from `tendly_ticket get`
 
 ### Naming another machine for a ticket
 
-`tendly_ticket plan`, `add` and `update.changes` accept `machine`: the name or id of a [paired machine](security.md#paired-machines). Tendly stores the pairing's id and shows it as `machine`, with `machine_name` beside it (null once unpaired). Omit it for this machine; an empty string in `update` goes back to this one. A ticket that has started cannot change it. **This version does not send tickets to other machines yet**: such a ticket stays queued with that reason in `blocked`, and never starts here instead.
+`tendly_ticket plan`, `add` and `update.changes` accept `machine`: the name or id of a [paired machine](security.md#paired-machines). Tendly stores the pairing's id and shows it as `machine`, with `machine_name` beside it (null once unpaired). Omit it for this machine; an empty string in `update` goes back to this one. A ticket that has started cannot change it. It never starts here instead: while the machine is away or full the ticket waits, with the machine and the reason in `waiting_for`.
 
 The brain finds machines with `tendly_machines`, and their endpoints and workspaces with `tendly_list` and `machine`. It has no `tendly_spawn`; a worker has neither.
 
@@ -159,6 +159,8 @@ Planning refuses, and says how to fix it:
 A machine that no longer accepts this one is not away: planning is refused until the two are paired again. When it cannot be reached or answers 5xx, the ticket is still saved and the result says what was not checked: `warnings` (`key`, `message`) from `plan`, `warning` from `add` and `update`. If the person raises the ticket to R2 or above later, it is held until its machine is changed.
 
 Acceptance commands and reviews still run on this machine. Files on the other machine's disk cannot be read here, so conclusions belong in the report or in commits on the branch.
+
+A ticket that was sent has `remote` in `list` and `get`: `status`, a `message` that says it in a sentence, `updated_at`, and the `workspace` and `session_id` there. Its reports, questions and messages work as for any ticket: `tendly_session message` with the ticket's id reaches the worker there. `restart` is refused for now; an interrupted run or a machine that no longer accepts this one is for the person to look at. See [Tickets sent to another machine](api.md#tickets-sent-to-another-machine).
 
 ### Choosing a ticket's model and thinking depth
 
