@@ -52,6 +52,8 @@ const props = defineProps<{
   /** Its restart or its configuration is on its way: the button that sent it shows so. */
   working?: boolean;
   error: string;
+  /** A question about it is to be answered below its conditions, even if it has none. */
+  asking?: boolean;
   now: number;
   /** Where its worker works: its worktree, else the workspace directory. */
   checkout?: string;
@@ -477,8 +479,8 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
     </header>
 
     <div class="td-body" @scroll.passive="scrolled = ($event.target as HTMLElement).scrollTop > 0">
-      <section v-if="ticket.acceptance.length" class="td-sec">
-        <h3>
+      <section v-if="ticket.acceptance.length || asking" class="td-sec">
+        <h3 v-if="ticket.acceptance.length">
           {{ t("Acceptance conditions") }}<span>{{ conditions.met }}/{{ conditions.total }}</span>
         </h3>
         <div class="td-checklist"><slot name="acceptance" /></div>

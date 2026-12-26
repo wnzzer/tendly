@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { test } from 'node:test';
 import { openBrowser, setLayout, startGateway, until } from './harness.mjs';
-import { instrument, small } from './interaction.mjs';
+import { focusLost, instrument, small } from './interaction.mjs';
 
 const TICK = '**/api/orchestrator/requirements/*/acceptance/*';
 const TICKET_TICK = '**/api/orchestrator/tickets/*/acceptance/*';
@@ -241,9 +241,9 @@ test('a slow answer holds only what it is about, and is not waited for in silenc
   ]);
 });
 
-// A check failed: "accept anyway" in a list opens the ticket, where what failed
-// is to be read, and only the answer to its question there delivers it.
-test('no list or menu accepts a ticket whose check failed: its details ask first', async t => {
+const SETTLE = '结算为已完成';
+/** Tickets handed over whose one check failed, and windows to look at them in. */
+async function failedChecks(t, KEYS) {
   const gateway = await startGateway();
   t.after(() => gateway.stop());
   const browser = await openBrowser(gateway);
@@ -256,7 +256,6 @@ test('no list or menu accepts a ticket whose check failed: its details ask first
   const say = (session, content, target = { kind: 'session', id: session }) =>
     api(`/sessions/${session}/conversation/message`, { id: randomUUID(), content, target_ref: target });
   const call = (name, args) => `tendly-call ${JSON.stringify({ name, arguments: args })}`;
-  const KEYS = ['ROW', 'TOP', 'PHONE', 'R2', 'R3'];
   await say(brain.id, call('tendly_ticket', { action: 'plan', title: 'Totals', tickets: KEYS.map(key => ({
     key, title: `Total ${key}`, task: 'Correct the total', provider: 'claude_code', endpoint_id: claude.id,
     deliverable: 'code', review: false, workspace: 'E2E', acceptance: [{ label: 'total.txt exists', kind: 'file', path: 'total.txt' }],
@@ -276,7 +275,7 @@ test('no list or menu accepts a ticket whose check failed: its details ask first
       }
     return tickets.every(ticket => ticket.stage === 'review' && ticket.acceptance[0].status === 'failed' && ticket.activity === 'idle');
   }, 90000, 'every check to fail');
-  for (const risk of ['R2', 'R3'])
+  for (const risk of KEYS.filter(key => /^R\d$/.test(key)))
     await browser.context.request.put(`${gateway.base}/api/orchestrator/tickets/${(await read(risk)).id}/risk`, { headers: { 'X-Tendly-Client': 'web' }, data: { risk, reason: 'For the test' } });
   await setLayout(api, { type: 'pane', id: 'orchestrator', kind: 'orchestrator', title: 'Super agent', metadata: { brain_session_id: brain.id } });
 
@@ -287,7 +286,10 @@ test('no list or menu accepts a ticket whose check failed: its details ask first
     await context.route(/\/api\/endpoint-profiles\/[^/]+\/(models|ticket-options)/, route => route.fulfill({ json: { models: [] } }));
     const page = await context.newPage(), sent = [];
     await instrument(page);
-    page.on('request', request => { if (request.url().endsWith('/accept')) sent.push(request.postDataJSON()); });
+    page.on('request', request => {
+      const what = request.url().match(/\/tickets\/[^/]+\/(accept|settle)$/)?.[1];
+      if (what) sent.push({ what, ...request.postDataJSON() });
+    });
     await page.goto(gateway.base);
     const details = page.locator('dialog.ticket-details[open]'), asked = details.locator('.td-ask');
     const shot = async name => {
@@ -295,12 +297,12 @@ test('no list or menu accepts a ticket whose check failed: its details ask first
       for (const colorScheme of ['light', 'dark']) {
         await page.emulateMedia({ colorScheme });
         await page.waitForTimeout(300);
-        await page.screenshot({ path: `${SHOTS}/force-${name}-${colorScheme}.png` });
+        await page.screenshot({ path: `${SHOTS}/${name}-${colorScheme}.png` });
       }
     };
     return {
       page, sent, details, asked, shot,
-      yes: asked.getByRole('button', { name: '仍然验收', exact: true }), no: asked.getByRole('button', { name: '返回' }),
+      yes: asked.getByRole('button', { name: '仍然验收', exact: true }), settle: asked.getByRole('button', { name: '结算为已完成', exact: true }), no: asked.getByRole('button', { name: '返回' }),
       /** What a row's menu offers. */
       async menu(row) {
         await row.hover();
@@ -309,9 +311,14 @@ test('no list or menu accepts a ticket whose check failed: its details ask first
         await menu.waitFor();
         return menu;
       },
-      /** "Accept anyway" in a list: the details open on the question, and nothing has been sent. */
-      async force(row, key) {
-        await (await this.menu(row)).getByText('仍然验收', { exact: true }).click();
+      /** The same from the open details. */
+      async own(label) {
+        await details.getByRole('button', { name: '更多操作' }).click();
+        await details.getByRole('menuitem', { name: label, exact: true }).click();
+      },
+      /** "Accept anyway" (or another) in a list: the details open on the question, and nothing has been sent. */
+      async force(row, key, label = '仍然验收') {
+        await (await this.menu(row)).getByText(label, { exact: true }).click();
         await asked.waitFor({ timeout: 5000 }).catch(() => assert.fail(`no question in the details of ${key}; sent ${JSON.stringify(sent)}`));
         assert.match(await details.innerText(), new RegExp(`${key}[^]*total\\.txt exists[^]*失败`));
         assert.match(await asked.innerText(), /total\.txt exists/);
@@ -324,13 +331,19 @@ test('no list or menu accepts a ticket whose check failed: its details ask first
   };
   const delivered = key => until(async () => (await read(key)).stage === 'delivered', 10000, `${key} to be delivered`);
   const inPanel = async (view, key) => view.page.locator(`.orch-drawer .tr-line[data-ticket="${(await read(key)).id}"]`);
+  return { open, read, delivered, inPanel };
+}
 
+// A check failed: "accept anyway" in a list opens the ticket, where what failed
+// is to be read, and only the answer to its question there delivers it.
+test('no list or menu accepts a ticket whose check failed: its details ask first', async t => {
+  const { open, delivered, inPanel } = await failedChecks(t, ['ROW', 'TOP', 'PHONE', 'R2', 'R3']);
   const desk = await open({ viewport: { width: 1600, height: 1000 } });
   const row = await inPanel(desk, 'ROW');
   await row.waitFor();
   // Back leaves everything as it was, and so does closing the page.
   await desk.force(row, 'ROW');
-  await desk.shot('desktop');
+  await desk.shot('force-desktop');
   await desk.no.click();
   await desk.asked.waitFor({ state: 'detached' });
   assert.ok(await desk.details.evaluate(dialog => dialog.contains(document.activeElement)), 'the focus stays in the details');
@@ -378,9 +391,207 @@ test('no list or menu accepts a ticket whose check failed: its details ask first
   const phone = await open({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   await phone.page.locator('button', { hasText: /^工单/ }).first().click();
   await phone.force(await inPanel(phone, 'PHONE'), 'PHONE');
-  await phone.shot('phone');
+  await phone.shot('force-phone');
   assert.deepEqual((await small(phone.page, { within: '.td-ask' })).wrong, []);
   await phone.yes.click();
   await delivered('PHONE');
   assert.equal(phone.sent.length, 1);
+});
+
+// Settling delivers it whatever its checks say, so it asks in the same place,
+// from the row's menu, the list at the top and the details' own menu.
+test('no list or menu settles a ticket: its details ask first', async t => {
+  const { open, read, delivered, inPanel } = await failedChecks(t, ['ROW', 'TOP', 'PAGE', 'R2', 'R3']);
+  const desk = await open({ viewport: { width: 1600, height: 1000 } });
+  const { page, details, asked, sent } = desk;
+  const row = await inPanel(desk, 'ROW');
+  await row.waitFor();
+  const gone = () => asked.waitFor({ state: 'detached' });
+  const inDetails = () => details.evaluate(dialog => dialog.contains(document.activeElement));
+  const close = async () => { await page.keyboard.press('Escape'); await details.waitFor({ state: 'detached' }); };
+  const post = '**/api/orchestrator/tickets/*/settle';
+
+  // The row's menu. Back sends nothing; closed, the page does not ask again by itself.
+  await desk.force(row, 'ROW', SETTLE);
+  assert.match(await asked.innerText(), /还没满足/);
+  assert.doesNotMatch(await asked.innerText(), /复审/);
+  await desk.shot('settle-desktop');
+  await desk.no.click();
+  await gone();
+  assert.ok(await inDetails(), 'the focus stays in the details');
+  // One question at a time, whichever was asked last.
+  await desk.own(SETTLE);
+  await desk.settle.waitFor();
+  await desk.own('仍然验收');
+  await desk.yes.waitFor();
+  assert.equal(await desk.settle.count(), 0);
+  await desk.own(SETTLE);
+  await desk.settle.waitFor();
+  assert.equal(await asked.count(), 1);
+  assert.equal(await desk.yes.count(), 0);
+  await close();
+  await row.locator('.tr').click();
+  await details.waitFor();
+  assert.equal(await asked.count(), 0, 'opened by itself, the page asks nothing');
+  await close();
+  await (await inPanel(desk, 'PAGE')).locator('.tr').click();
+  await details.waitFor();
+  assert.equal(await asked.count(), 0, 'nor does the page of another ticket');
+  await close();
+  assert.deepEqual(sent, []);
+
+  // Refused: the details say why, and it can be pressed again. On its way: once only.
+  await desk.force(row, 'ROW', SETTLE);
+  await page.route(post, route => route.fulfill({ status: 500, contentType: 'application/json', body: '{"error":"disk is full"}' }));
+  await desk.settle.click();
+  await details.getByText('「结算为已完成」没有完成：disk is full').waitFor();
+  assert.equal(await page.getByText('disk is full').count(), 1, 'said once');
+  assert.equal(await desk.settle.isEnabled(), true);
+  assert.equal(await focusLost(page), false);
+  assert.ok(await inDetails(), 'the focus stays in the details once it is refused');
+  await page.unroute(post);
+  let release;
+  const held = new Promise(done => { release = done; });
+  await page.route(post, async route => { await held; await route.continue(); });
+  sent.length = 0;
+  await desk.settle.evaluate(button => { button.click(); button.click(); });
+  const busy = asked.locator('button[aria-busy=true]');
+  await busy.waitFor();
+  assert.equal((await busy.textContent()).trim(), '正在结算…');
+  assert.equal(await busy.isDisabled(), true);
+  await busy.evaluate(button => button.click());
+  release();
+  await delivered('ROW');
+  await gone();
+  assert.deepEqual(sent, [{ what: 'settle' }]);
+  assert.equal(await focusLost(page), false);
+  assert.ok(await inDetails(), 'the focus stays in the details once it is settled');
+  await desk.shot('settle-desktop-done');
+  await page.unroute(post);
+  await close();
+
+  // The details' own menu.
+  sent.length = 0;
+  await (await inPanel(desk, 'PAGE')).locator('.tr').click();
+  await details.waitFor();
+  await desk.own(SETTLE);
+  await asked.waitFor();
+  await page.waitForTimeout(300);
+  assert.deepEqual(sent, []);
+  await desk.settle.click();
+  await delivered('PAGE');
+  assert.deepEqual(sent, [{ what: 'settle' }]);
+  await close();
+
+  // R2 and R3 take a reason, and are not asked twice.
+  for (const key of ['R2', 'R3']) {
+    sent.length = 0;
+    await (await desk.menu(await inPanel(desk, key))).getByText(SETTLE, { exact: true }).click();
+    const reason = page.locator('dialog[open], .dialog').filter({ has: page.locator('textarea') }).last();
+    await reason.locator('textarea').fill('The file is made later');
+    assert.equal(await asked.count(), 0);
+    assert.deepEqual(sent, []);
+    await reason.getByRole('button', { name: SETTLE }).click();
+    await delivered(key);
+    assert.deepEqual(sent.map(({ what, reason }) => ({ what, reason })), [{ what: 'settle', reason: 'The file is made later' }]);
+    await reason.waitFor({ state: 'detached' });
+  }
+
+  // The list above the conversation, with the panel shut.
+  sent.length = 0;
+  await page.locator('.dh-close').click();
+  if (!await page.locator('.orch-att').count()) await page.locator('.att-toggle').click();
+  await desk.force(page.locator('.orch-att .att-row').filter({ hasText: 'Total TOP' }), 'TOP', SETTLE);
+  await desk.settle.click();
+  await delivered('TOP');
+  assert.deepEqual(sent, [{ what: 'settle' }]);
+});
+
+test('the question before settling says what holds now, goes when it no longer does, and fits a phone', async t => {
+  const { open, read, delivered, inPanel } = await failedChecks(t, ['GONE', 'ENDS', 'PHONE']);
+  const desk = await open({ viewport: { width: 1600, height: 1000 } });
+  const { page, details, asked, sent } = desk;
+  const gone = () => asked.waitFor({ state: 'detached' });
+  const close = async () => { await page.keyboard.press('Escape'); await details.waitFor({ state: 'detached' }); };
+
+  // What the list says of a ticket, changed on its way to the page.
+  const LISTS = /\/api\/orchestrator\/requirements(\?|\/[^/]+$)/;
+  let change = {};
+  await page.route(LISTS, async route => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    const response = await route.fetch(), body = await response.json();
+    for (const view of body.requirements ?? [body])
+      view.tickets = view.tickets?.map(ticket => ({ ...ticket, ...change[ticket.key] }));
+    await route.fulfill({ response, json: body });
+  });
+  const shows = async next => { change = next; await page.reload(); await (await inPanel(desk, 'GONE')).waitFor(); };
+  const { acceptance: [check] } = await read('GONE');
+  const met = { ...check, met: true, status: 'passed' }, review = { label: 'Cross-review', kind: 'review', met: false, status: 'running' };
+  sent.length = 0;
+  // Everything met: asked all the same, and nothing is said to be unmet.
+  await shows({ GONE: { acceptance: [met] } });
+  await (await inPanel(desk, 'GONE')).locator('.tr').click();
+  await details.waitFor();
+  await desk.own(SETTLE);
+  await asked.waitFor();
+  assert.match(await asked.innerText(), /条件都已满足/);
+  assert.doesNotMatch(await asked.innerText(), /没满足|复审|total\.txt/);
+  // None at all: there is still a place to ask in.
+  await shows({ GONE: { acceptance: [], activity: 'working' } });
+  await (await desk.menu(await inPanel(desk, 'GONE'))).getByText(SETTLE, { exact: true }).click();
+  await asked.waitFor();
+  assert.doesNotMatch(await asked.innerText(), /满足/);
+  // A review going on ends with it; many conditions are counted.
+  const many = [1, 2, 3, 4].map(n => ({ ...check, label: `Check ${n}` }));
+  await shows({ GONE: { acceptance: [review, ...many] } });
+  await (await desk.menu(await inPanel(desk, 'GONE'))).getByText(SETTLE, { exact: true }).click();
+  await asked.waitFor();
+  assert.match(await asked.innerText(), /Check 1、Check 2、Check 3\s+还有 2 个 · 仍在进行的复审会一起结束/);
+  // It went back to its worker meanwhile: the question goes, and does not come back with it.
+  const reread = async (next, stage) => {
+    change = { GONE: next };
+    await page.waitForResponse(response => LISTS.test(response.url()), { timeout: 30_000 });
+    await details.locator('.td-st', { hasText: stage }).waitFor({ timeout: 30_000 });
+  };
+  await reread({ stage: 'running', settle: null }, /^(?!.*验收)/);
+  await gone();
+  await reread({}, '等你验收');
+  await page.waitForTimeout(300);
+  assert.equal(await asked.count(), 0, 'it does not ask again by itself');
+  assert.deepEqual(sent, []);
+  await close();
+
+  // Delivered with a review still open: "End review" is still one press.
+  await shows({ ENDS: { stage: 'delivered', settle: { action: 'end_review', confirm: false } } });
+  const ended = page.waitForRequest('**/api/orchestrator/tickets/end-review');
+  await page.route('**/api/orchestrator/tickets/end-review', route => route.fulfill({ json: { ended: [], skipped: [] } }));
+  await (await inPanel(desk, 'ENDS')).locator('[data-action="end_review"]').click();
+  await ended;
+  assert.equal(await details.count(), 0);
+  // Its reads are not answered from here any more: the gateway is about to stop.
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+
+  for (const width of [320, 390]) {
+    const phone = await open({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true });
+    // The longest question there is: names that do not fit, and a review.
+    await phone.page.route(LISTS, async route => {
+      const response = await route.fetch(), body = await response.json();
+      for (const view of body.requirements ?? [body])
+        for (const ticket of view.tickets ?? [])
+          if (ticket.key === 'PHONE' && ticket.stage === 'review') ticket.acceptance.push(review, ...many.map(item => ({ ...item, label: `${item.label} ${'with a long name '.repeat(4)}` })));
+      await route.fulfill({ response, json: body });
+    });
+    await phone.page.locator('button', { hasText: /^工单/ }).first().click();
+    await phone.force(await inPanel(phone, 'PHONE'), 'PHONE', SETTLE);
+    await phone.shot(`settle-${width}`);
+    assert.deepEqual((await small(phone.page, { within: '.td-ask' })).wrong, []);
+    const { height } = await phone.asked.boundingBox();
+    assert.ok(height <= 200, `${width}: the question is ${height}px high`);
+    if (width === 390) {
+      await phone.settle.click();
+      await delivered('PHONE');
+      assert.deepEqual(phone.sent, [{ what: 'settle' }]);
+    } else await phone.no.click();
+    await phone.page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
 });

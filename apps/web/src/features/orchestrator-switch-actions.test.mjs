@@ -120,7 +120,7 @@ test("a refusal shows with its ticket while its super agent is the one shown", a
 
 for (const [name, send] of [
   ["accepting", (state, item) => state.handleAccept(item)],
-  ["settling", (state, item) => state.handleSettle(item)],
+  ["settling", (state, item) => state.handleSettle(item, true)],
   ["ticking a condition", (state, item) => state.toggleCondition({ ticket: item, index: 0 }, true)],
   ["ticking a requirement's condition", state => state.toggleCondition({ requirementId: "r-a", index: 0 }, true)],
   ["approving", state => state.approvePlan("r-a")],

@@ -6,6 +6,7 @@ import {
   acceptanceStatus,
   acceptanceHint,
   acceptanceSummary,
+  settleQuestion,
   isPillAction,
   attention,
   attentionLine,
@@ -954,6 +955,29 @@ test("what a ticket still lacks says whose turn it is, and only a failure is a f
   assert.deepEqual(hint(review), { failed: "", rest: "还差：交叉审查" });
   assert.deepEqual(hint(review, person), { failed: "", rest: "还差：交叉审查 · 另有 1 项待你确认" });
   assert.deepEqual(hint({ ...failed, status: "running" }), { failed: "", rest: "正在检查验收：pnpm test" });
+});
+
+test("settling says what it passes over: failed checks first, three by name, and a review it ends", () => {
+  const tZh = formatWith(zhCN);
+  const ask = (...acceptance) => settleQuestion({ acceptance }, tZh);
+  const named = (label, over) => ({ label, kind: "command", met: false, status: "pending", ...over });
+  assert.deepEqual(ask(), { ask: "结算为已完成？", unmet: "", rest: "" });
+  assert.deepEqual(ask(named("A", { met: true, status: "passed" })), {
+    ask: "条件都已满足，结算为已完成？",
+    unmet: "",
+    rest: "",
+  });
+  const unmet = "这些条件还没满足，仍要结算为已完成？";
+  const review = named("Cross-review", { kind: "review", status: "running" });
+  assert.deepEqual(ask(review, named("A", { status: "failed" })), {
+    ask: unmet,
+    unmet: "A、交叉审查",
+    rest: "仍在进行的复审会一起结束。",
+  });
+  assert.equal(ask({ ...review, status: "failed" }).rest, "", "one that has concluded is not going on");
+  const person = named("E", { kind: "person" });
+  const many = ask(named("A"), named("B", { met: true, status: "skipped" }), named("C"), named("D"), person);
+  assert.deepEqual(many, { ask: unmet, unmet: "A、B、C", rest: "还有 2 个" });
 });
 
 test("a waiting row says the question or the reason itself, and names its state only when the text does not", () => {
