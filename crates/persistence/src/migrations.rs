@@ -508,6 +508,10 @@ impl Store {
         tx.execute_batch(include_str!(
             "../../../migrations/0050_ticket_worktrees.sql"
         ))?;
+        migrate_columns(
+            &tx,
+            include_str!("../../../migrations/0051_ticket_machine.sql"),
+        )?;
         tx.execute_batch(include_str!("../../../migrations/0052_remote_runs.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;

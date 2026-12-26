@@ -103,7 +103,7 @@ fn cold_view(
     tickets: &[Ticket],
     targets: &HashMap<tendly_domain::TicketId, tendly_domain::IntegrationTarget>,
 ) -> Value {
-    let mut view = requirement_view(requirement, tickets, targets);
+    let mut view = requirement_view(state, requirement, tickets, targets);
     for (index, ticket) in tickets.iter().enumerate() {
         let entry = &mut view["tickets"][index];
         if let Some(session) = ticket.session_id {

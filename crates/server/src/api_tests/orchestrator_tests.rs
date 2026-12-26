@@ -10,7 +10,7 @@ use tendly_domain::ReportState;
 use tendly_domain::TicketStage;
 use tendly_persistence::NewReport;
 
-async fn brain_with_token(f: &Fixture) -> (Session, String) {
+pub(super) async fn brain_with_token(f: &Fixture) -> (Session, String) {
     let workspace = f
         .state
         .store

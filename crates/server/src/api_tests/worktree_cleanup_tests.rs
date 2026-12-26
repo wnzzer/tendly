@@ -164,6 +164,7 @@ impl Rig {
             stage,
             provider: ProviderKind::Codex,
             endpoint_id: None,
+            machine: None,
             model: None,
             effort: None,
             codex_fast: false,

@@ -402,6 +402,10 @@ export interface Ticket {
   stage: TicketStage;
   provider: ProviderKind;
   endpoint_id: string | null;
+  /** The paired machine it runs on; absent for this one. `endpoint_id` is then that machine's. */
+  machine?: string;
+  /** Null when it is no longer paired. */
+  machine_name?: string | null;
   fallback_endpoints?: string[];
   providers?: ProviderKind[];
   fallback_options?: { id: string; name: string | null }[];

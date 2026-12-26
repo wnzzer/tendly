@@ -33,6 +33,8 @@ test("the reasons a ticket is not restarted are said in the page's language", ()
     "The ticket is already delivered or cancelled; its worker is not restarted.",
     "The ticket changed while restarting",
     "That ticket is being restarted already",
+    "This version cannot send tickets to other machines yet. Set the ticket's machine to this one to run it here.",
+    "The machine this ticket names is no longer paired with this one. Change the ticket's machine.",
   ])
     assert.match(serverText(reason, zh), /工单/);
 });

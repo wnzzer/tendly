@@ -494,6 +494,10 @@ pub(crate) fn candidates(
     pool: &Pool,
     preferred: &HashMap<ProviderKind, Uuid>,
 ) -> Vec<Uuid> {
+    // Its endpoint is another machine's; none of these stands in for it.
+    if ticket.machine.is_some() {
+        return Vec::new();
+    }
     let mut ids: Vec<_> = ticket.endpoint_id.into_iter().collect();
     // A queued restart is an explicit destination selected by the person or brain.
     if ticket.stage == TicketStage::Queued && ticket.session_id.is_some() {

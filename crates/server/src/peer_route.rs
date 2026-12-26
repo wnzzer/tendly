@@ -285,6 +285,25 @@ enum Closed {
     Unreachable(String),
     /// Something answered, and did not take part in the handshake.
     Unproven,
+    /// A proxy answered for a Tendly that is not running: 5xx.
+    Down,
+}
+
+/// Why an address did not do.
+struct Miss {
+    why: String,
+    /// Something answered there that is not the paired machine, or no longer
+    /// holds the pairing. Unset when the machine may only be away.
+    unproven: bool,
+}
+
+impl From<String> for Miss {
+    fn from(why: String) -> Self {
+        Miss {
+            why,
+            unproven: false,
+        }
+    }
 }
 
 impl Channel {
@@ -319,6 +338,9 @@ impl Channel {
             Ok(connected) => connected,
             Err(tungstenite::Error::Io(_)) => {
                 return Err(Closed::Unreachable(not_connected(base).await));
+            }
+            Err(tungstenite::Error::Http(answer)) if answer.status().is_server_error() => {
+                return Err(Closed::Down);
             }
             Err(_) => return Err(Closed::Unproven),
         };
@@ -784,7 +806,7 @@ async fn probe(
     peer: &Peer,
     base: &str,
     limit: Duration,
-) -> std::result::Result<Option<Channel>, String> {
+) -> std::result::Result<Option<Channel>, Miss> {
     let from = local_toward(base);
     let (seen, outcome) = match ask(state, peer, base, limit).await {
         Ok(Some(channel)) => (Seen::Proved, Ok(Some(channel))),
@@ -807,8 +829,11 @@ async fn ask(
     peer: &Peer,
     base: &str,
     limit: Duration,
-) -> std::result::Result<Option<Channel>, String> {
-    let token = peer.token.as_ref().ok_or("it gave no key")?;
+) -> std::result::Result<Option<Channel>, Miss> {
+    let token = peer
+        .token
+        .as_ref()
+        .ok_or_else(|| "it gave no key".to_owned())?;
     match Channel::open(base, &digest(token), limit).await {
         Ok((channel, at)) => {
             if let Some(ip) = at.filter(|ip| is_lan(*ip)) {
@@ -819,14 +844,17 @@ async fn ask(
             }
             Ok(Some(channel))
         }
-        Err(Closed::Unreachable(why)) => Err(why),
+        Err(Closed::Unreachable(why)) => Err(why.into()),
         // Only at the address it was paired with, and only as it said itself
         // that it is older. Not because of how this went.
-        Err(Closed::Unproven) => {
+        Err(closed @ (Closed::Unproven | Closed::Down)) => {
             if is_older(state, peer.id, base) {
                 return Ok(None);
             }
-            Err("what answers at its address did not show that it is the paired machine, so no key was sent. Update Tendly there, or remove it here and pair again.".into())
+            Err(Miss {
+                why: "what answers at its address did not show that it is the paired machine, so no key was sent. Update Tendly there, or remove it here and pair again.".into(),
+                unproven: matches!(closed, Closed::Unproven),
+            })
         }
     }
 }
@@ -851,6 +879,10 @@ pub(crate) struct Walk<'a> {
     /// Failed a moment ago: tried again only when nothing else is left.
     put_off: VecDeque<String>,
     pub(crate) why: String,
+    /// Whether one address so far may only be away, and whether one answered
+    /// as something that is not the paired machine.
+    away: bool,
+    unproven: bool,
 }
 
 impl<'a> Walk<'a> {
@@ -863,6 +895,8 @@ impl<'a> Walk<'a> {
             put_off: VecDeque::new(),
             peer,
             why: "nothing answered at its address".into(),
+            away: false,
+            unproven: false,
         }
     }
 
@@ -910,7 +944,11 @@ impl<'a> Walk<'a> {
             let limit = if others { PROOF } else { PROOF_ONLY };
             match probe(self.state, &self.peer, &base, limit).await {
                 Ok(channel) => return Some(route(channel)),
-                Err(why) => self.why = why,
+                Err(miss) => {
+                    self.why = miss.why;
+                    self.away |= !miss.unproven;
+                    self.unproven |= miss.unproven;
+                }
             }
         }
     }
@@ -922,12 +960,18 @@ impl<'a> Walk<'a> {
         tokio::spawn(async move { drop(probe(&state, &peer, &base, PROOF_ONLY).await) });
     }
 
+    /// Whether every address answered, and none as the paired machine.
+    pub(crate) fn refused(&self) -> bool {
+        self.unproven && !self.away
+    }
+
     /// A call there came to nothing.
     pub(crate) fn failed(&mut self, base: &str, why: String) {
         self.state
             .peers
             .lines()
             .set(self.peer.id, base, Seen::Bad, local_toward(base));
+        self.away = true;
         self.why = why;
     }
 }

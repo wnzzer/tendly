@@ -26,6 +26,7 @@ mod rework_tests;
 mod session_tests;
 mod slot_tests;
 mod task_tests;
+mod ticket_machine_tests;
 mod verifier_tests;
 mod workflow_tests;
 mod worktree_cleanup_tests;

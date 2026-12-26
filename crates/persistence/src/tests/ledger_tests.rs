@@ -17,6 +17,7 @@ fn ticket(requirement: &Requirement, workspace: WorkspaceId, key: &str) -> Ticke
         stage: TicketStage::Draft,
         provider: ProviderKind::Codex,
         endpoint_id: None,
+        machine: None,
         model: None,
         effort: None,
         codex_fast: false,
@@ -1582,4 +1583,41 @@ fn a_worktree_made_again_at_the_same_path_replaces_the_record() {
         .map(|row| row.id)
         .collect();
     assert_eq!(kept, [second.id]);
+}
+
+/// 0051 adds one column: a ticket from before it runs on this machine.
+#[test]
+fn ticket_machine_round_trips_and_is_empty_after_an_upgrade_from_50() {
+    let store = Store::open(":memory:").unwrap();
+    let (_, _, ticket, _) = brain_fixture(&store, "A");
+    let mut ticket = store.ticket(ticket.id).unwrap().unwrap();
+    assert_eq!(ticket.machine, None);
+    ticket.machine = Some(Uuid::new_v4());
+    store.update_ticket(&ticket).unwrap();
+    assert_eq!(store.ticket(ticket.id).unwrap().unwrap(), ticket);
+    let mut added = ticket.clone();
+    (added.id, added.key) = (Uuid::new_v4(), "Z".to_owned());
+    // A condition's id is its own, and one row's.
+    added.acceptance = Vec::new();
+    added.session_id = None;
+    store.add_ticket(&added).unwrap();
+    assert_eq!(
+        store.ticket(added.id).unwrap().unwrap().machine,
+        added.machine
+    );
+
+    let mut connection = store.connection.into_inner().unwrap();
+    connection
+        .execute_batch("ALTER TABLE tickets DROP COLUMN machine; PRAGMA user_version=50;")
+        .unwrap();
+    ticket.machine = None;
+    for _ in 0..2 {
+        let store = Store::open_connection(connection).unwrap();
+        assert_eq!(store.ticket(ticket.id).unwrap().unwrap(), ticket);
+        connection = store.connection.into_inner().unwrap();
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, crate::migrations::SCHEMA_VERSION);
+    }
 }

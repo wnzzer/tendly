@@ -80,6 +80,7 @@ pub fn tool_definition() -> Value {
             "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Local ticket keys or ticket IDs from any requirement of this super agent that must be delivered first." },
             "workspace": { "type": "string", "description": "Workspace name or id from tendly_list workspaces. May be omitted when only one workspace exists." },
             "endpoint_id": { "type": "string", "description": "Required. Endpoint profile for its client: one tendly_list endpoints shows as usable, chosen by balance or quota. If busy, below reserve, or temporarily unavailable, dispatch tries compatible backups. The default reserve is 20%. A ticket without an endpoint is refused." },
+            "machine": { "type": "string", "description": "Run the worker on this paired machine, by name or id from tendly_machines. Omit to run it here. endpoint_id is then one of that machine's (tendly_list endpoints with machine). Only R0/R1; not with push_to, integration, an external or release deliverable, fallback_endpoints or providers. Checks and review still run here; files left on that machine's disk cannot be read here." },
             "fallback_endpoints": { "type": "array", "maxItems": 32, "uniqueItems": true, "items": { "type": "string", "format": "uuid" }, "description": "Ordered backup endpoint IDs. Omit to infer; [] pins the ticket to its primary endpoint." },
             "providers": { "type": "array", "uniqueItems": true, "items": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()) }, "description": "Allowed clients including the primary; also filters explicit fallback endpoints." },
             "model": { "type": "string", "description": "A model from tendly_list endpoints; omit to use the endpoint configuration." },
@@ -126,7 +127,7 @@ pub fn tool_definition() -> Value {
                 "model": { "type": "string", "description": "restart: a model from tendly_list endpoints; omit to use the endpoint configuration." },
                 "effort": { "type": "string", "enum": crate::providers::EFFORT_LEVELS },
             "codex_fast": { "type": "boolean", "description": "Request Codex Fast for this ticket only when the person asks. Uses more allowance. False selects Standard." },
-                "changes": { "type": "object", "description": "update: the ticket fields to change, as in a plan's tickets, except key. Specify workspace when there are multiple workspaces. Set fallback_endpoints to null to restore inference or providers to [] to remove the client restriction. Set model or effort to an empty string to use the endpoint setting, base to an empty string to clear it, and push_to to [] to revoke pushes." }
+                "changes": { "type": "object", "description": "update: the ticket fields to change, as in a plan's tickets, except key. Specify workspace when there are multiple workspaces. Set fallback_endpoints to null to restore inference or providers to [] to remove the client restriction. Set model or effort to an empty string to use the endpoint setting, base to an empty string to clear it, push_to to [] to revoke pushes, and machine to an empty string to run it here again. A new machine needs a new endpoint_id." }
             },
             "required": ["action"],
             "additionalProperties": false
@@ -217,6 +218,7 @@ struct TicketInput {
     #[serde(default)]
     depends_on: Vec<String>,
     endpoint_id: Option<Uuid>,
+    machine: Option<String>,
     fallback_endpoints: Option<Vec<Uuid>>,
     providers: Option<Vec<ProviderKind>>,
     model: Option<String>,
@@ -245,6 +247,8 @@ struct Changes {
     deliverable: Option<Deliverable>,
     depends_on: Option<Vec<String>>,
     endpoint_id: Option<Uuid>,
+    /// Empty: this machine.
+    machine: Option<String>,
     #[serde(default, deserialize_with = "fallback_update")]
     fallback_endpoints: Option<Option<Vec<Uuid>>>,
     providers: Option<Vec<ProviderKind>>,
@@ -850,35 +854,113 @@ async fn planned_endpoint(
     check_endpoint(state, id, provider, key, model).await
 }
 
+/// Why a ticket may not run on the other machine it names, going by the
+/// ticket alone. Planning refuses it and the scheduler never sends it: a tier
+/// can rise after the plan.
+pub(crate) fn machine_refusal(ticket: &Ticket) -> Option<String> {
+    ticket.machine?;
+    let why = if !ticket.push_to.is_empty() {
+        "cannot push: set push_to to []".to_owned()
+    } else if matches!(
+        ticket.deliverable,
+        Deliverable::External | Deliverable::Release
+    ) {
+        "must hand over code, a file or a conclusion, not something external or a release"
+            .to_owned()
+    } else if ticket.integration {
+        "cannot be an integration ticket".to_owned()
+    } else if ticket.routing.fallback_endpoints.is_some() || ticket.routing.providers.is_some() {
+        "takes no fallback_endpoints or providers: leave them out (update: fallback_endpoints null, providers [])".to_owned()
+    } else if ticket.deliverable == Deliverable::Code && !ticket.isolated {
+        "needs a worktree and branch of its own to hand over code: set isolated to true".to_owned()
+    } else if ticket.tier() >= RiskTier::R2 {
+        format!(
+            "must be R0 or R1, and this one is {}",
+            ticket.tier().as_str()
+        )
+    } else {
+        return None;
+    };
+    Some(format!(
+        "Ticket {} names a machine. A ticket on another machine {why}; or leave machine out (update: an empty string) to run it here.",
+        ticket.key
+    ))
+}
+
+/// Refuse a change that breaks the rules of [`machine_refusal`]. One that only
+/// leaves a ticket as undispatchable as it was goes through.
+fn machine_change(before: &Ticket, ticket: &Ticket) -> Result<(), ApiError> {
+    match machine_refusal(ticket) {
+        Some(why)
+            if before.machine != ticket.machine
+                || machine_refusal(before).as_ref() != Some(&why) =>
+        {
+            Err(ApiError::bad(why))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The machines asked about while planning, each once.
+type Hosts = HashMap<Uuid, crate::peers::TicketHost>;
+
+/// Check a ticket's executor with the machine it names. `Some` says what could
+/// not be checked because the machine did not answer.
+async fn check_machine(
+    state: &AppState,
+    ticket: &Ticket,
+    hosts: &mut Hosts,
+) -> Result<Option<String>, ApiError> {
+    let Some(id) = ticket.machine else {
+        return Ok(None);
+    };
+    if let std::collections::hash_map::Entry::Vacant(entry) = hosts.entry(id) {
+        entry.insert(crate::peers::ticket_host(state, id).await?);
+    }
+    hosts[&id].check(ticket)
+}
+
 /// A ticket as asked for, checked against its endpoint and repository, which
 /// may take a while: call it without [`CHANGES`]. [`place_ticket`] then puts it
-/// in a requirement.
+/// in a requirement. With it, what could not be checked on another machine.
 async fn new_ticket(
     state: &AppState,
     input: TicketInput,
     created_by: &str,
-) -> Result<Ticket, ApiError> {
+    hosts: &mut Hosts,
+) -> Result<(Ticket, Option<String>), ApiError> {
     bounded("key", &input.key, 40)?;
     bounded("title", &input.title, TITLE_LIMIT)?;
     bounded("task", &input.task, TASK_LIMIT)?;
     let workspace = resolve_workspace(state, input.workspace.as_deref()).await?;
     let provider = provider(&input.provider)?;
     let model = crate::app::optional(input.model);
-    let profile = planned_endpoint(
-        state,
-        input.endpoint_id,
-        provider,
-        input.key.trim(),
-        model.as_deref(),
-        input.providers.is_some()
-            || input
-                .fallback_endpoints
-                .as_ref()
-                .is_some_and(|ids| !ids.is_empty()),
-    )
-    .await?;
     let effort = crate::app::optional(input.effort);
-    crate::ticket_models::validate(state, &profile, model.as_deref(), effort.as_deref()).await?;
+    let machine = crate::app::optional(input.machine)
+        .map(|named| crate::peers::ticket_machine(state, &named))
+        .transpose()?;
+    // Another machine's endpoint is looked up there, below.
+    let codex_fast = if machine.is_some() {
+        input.codex_fast.unwrap_or(false)
+    } else {
+        let profile = planned_endpoint(
+            state,
+            input.endpoint_id,
+            provider,
+            input.key.trim(),
+            model.as_deref(),
+            input.providers.is_some()
+                || input
+                    .fallback_endpoints
+                    .as_ref()
+                    .is_some_and(|ids| !ids.is_empty()),
+        )
+        .await?;
+        crate::ticket_models::validate(state, &profile, model.as_deref(), effort.as_deref())
+            .await?;
+        crate::ticket_models::speed(state, &profile, model.as_deref(), input.codex_fast, false)
+            .await?
+    };
     let deliverable = input.deliverable.unwrap_or(Deliverable::Code);
     let integration = input.integration.unwrap_or(false);
     if integration && deliverable != Deliverable::Code {
@@ -911,21 +993,15 @@ async fn new_ticket(
         stage: TicketStage::Draft,
         provider,
         endpoint_id: input.endpoint_id,
+        machine,
         routing: tendly_domain::TicketRouting {
             fallback_endpoints: input.fallback_endpoints,
             providers: input.providers,
             ..Default::default()
         },
-        model: model.clone(),
+        model,
         effort,
-        codex_fast: crate::ticket_models::speed(
-            state,
-            &profile,
-            model.as_deref(),
-            input.codex_fast,
-            false,
-        )
-        .await?,
+        codex_fast,
         workspace_id: workspace,
         isolated,
         base,
@@ -946,8 +1022,12 @@ async fn new_ticket(
         created_at: now,
         updated_at: now,
     };
+    if let Some(why) = machine_refusal(&ticket) {
+        return Err(ApiError::bad(why));
+    }
     validate_routing(state, &ticket).await?;
-    Ok(ticket)
+    let unchecked = check_machine(state, &ticket, hosts).await?;
+    Ok((ticket, unchecked))
 }
 
 /// Put a new ticket in its requirement, with what depends on the ledger. The
@@ -1209,6 +1289,7 @@ fn review_deferred_target<'a>(
 }
 
 fn ticket_view(
+    state: &AppState,
     ticket: &Ticket,
     keys: &HashMap<TicketId, String>,
     targets: &HashMap<TicketId, tendly_domain::IntegrationTarget>,
@@ -1225,6 +1306,10 @@ fn ticket_view(
     // A ticket from before tiers reads with the tier it is treated as.
     view["risk"] = json!(ticket.risk());
     view["force_policy"] = json!(ticket.tier().force());
+    if let Some(machine) = ticket.machine {
+        // Null once it is no longer paired.
+        view["machine_name"] = json!(state.peers.name_of(machine));
+    }
     view["ref"] = json!(Ref::uuid(RefKind::Ticket, ticket.id));
     view["parent_ref"] = json!(Ref::uuid(RefKind::Requirement, ticket.requirement_id));
     view["session_ref"] = json!(ticket.session_id.map(|id| Ref::uuid(RefKind::Session, id)));
@@ -1292,6 +1377,7 @@ fn requirement_risk(tickets: &[Ticket]) -> Value {
 
 /// A requirement with its tickets and how far it is.
 fn requirement_view(
+    state: &AppState,
     requirement: &Requirement,
     tickets: &[Ticket],
     targets: &HashMap<TicketId, tendly_domain::IntegrationTarget>,
@@ -1328,7 +1414,7 @@ fn requirement_view(
     }));
     json!({
         "requirement": header,
-        "tickets": tickets.iter().map(|t| ticket_view(t, &keys, targets)).collect::<Vec<_>>(),
+        "tickets": tickets.iter().map(|t| ticket_view(state, t, &keys, targets)).collect::<Vec<_>>(),
         "progress": progress(&requirement, tickets),
     })
 }
@@ -1374,7 +1460,7 @@ async fn person_view_with(
         pool,
         preferred,
     } = shared;
-    let mut view = requirement_view(requirement, tickets, targets);
+    let mut view = requirement_view(state, requirement, tickets, targets);
     let settings = crate::scheduler::settings(state);
     for (index, ticket) in tickets.iter().enumerate() {
         if ticket.stage == TicketStage::Queued
@@ -1707,6 +1793,7 @@ fn acceptance_outcomes(conditions: &[Acceptance]) -> Value {
 }
 
 fn ticket_summary(
+    state: &AppState,
     ticket: &Ticket,
     report: Option<&AgentReport>,
     targets: &HashMap<TicketId, tendly_domain::IntegrationTarget>,
@@ -1718,6 +1805,10 @@ fn ticket_summary(
         "model": ticket.model, "codex_fast": ticket.codex_fast, "session_id": ticket.session_id,
         "review": ticket.review, "risk": ticket.tier(),
     });
+    if let Some(machine) = ticket.machine {
+        row["machine"] = json!(machine);
+        row["machine_name"] = json!(state.peers.name_of(machine));
+    }
     if ticket.integration {
         row["integration"] = json!(true);
     }
@@ -1825,6 +1916,7 @@ async fn brain_list(
             let report = latest_ticket_report(state, ticket).await?;
             let next = json!({ "action": "get", "requirement_id": id, "offset": row["tickets"].as_array().unwrap().len() });
             row["tickets"].as_array_mut().unwrap().push(ticket_summary(
+                state,
                 ticket,
                 report.as_ref(),
                 &targets,
@@ -1851,7 +1943,7 @@ async fn brain_ticket_summary(
     targets: &HashMap<TicketId, tendly_domain::IntegrationTarget>,
 ) -> Result<Value, ApiError> {
     let report = latest_ticket_report(state, ticket).await?;
-    let mut row = ticket_view(ticket, keys, targets);
+    let mut row = ticket_view(state, ticket, keys, targets);
     let risk = ticket.risk();
     row["risk"] = json!({
         "tier": risk.tier,
@@ -1862,7 +1954,8 @@ async fn brain_ticket_summary(
     let mut conditions = ticket.acceptance.clone();
     normalize_conditions(&mut conditions, CheckTarget::Ticket(ticket.id));
     row["acceptance"] = acceptance_preview(&conditions);
-    row["last_report"] = ticket_summary(ticket, report.as_ref(), targets)["last_report"].clone();
+    row["last_report"] =
+        ticket_summary(state, ticket, report.as_ref(), targets)["last_report"].clone();
     if let Some(session) = ticket.session_id
         && let Some(worker) = db(state, move |store| store.get_session(session)).await?
     {
@@ -1880,7 +1973,7 @@ async fn brain_ticket_summary(
     row["last_progress_at"] = json!(observation.last_progress);
     row["watchdog_warning"] = json!(observation.warning.as_deref().map(preview));
     if serialized_size(&row) > 6_000 {
-        row = ticket_summary(ticket, report.as_ref(), targets);
+        row = ticket_summary(state, ticket, report.as_ref(), targets);
         row["task"] = json!(preview(&ticket.task));
         row["task_chars"] = json!(ticket.task.chars().count());
         row["acceptance"] = acceptance_outcomes(&conditions);
@@ -1967,7 +2060,7 @@ async fn brain_get(
                 }
                 DetailField::Details => {
                     if let Some(ticket) = selected {
-                        view["ticket"] = ticket_view(ticket, &keys, &targets);
+                        view["ticket"] = ticket_view(state, ticket, &keys, &targets);
                     } else {
                         view["requirement"] = json!(requirement);
                     }
@@ -2236,9 +2329,13 @@ async fn brain_call(
         Call::Update { ticket_id, changes } => {
             let ticket = ticket_record(state, ticket_id).await?;
             owned(state, brain, ticket.requirement_id).await?;
-            let updated = update(state, brain, ticket_id, changes).await?;
+            let (updated, unchecked) = update(state, brain, ticket_id, changes).await?;
+            let warning = match unchecked {
+                Some(unchecked) => Some(unchecked),
+                None => crate::quota_reserve::ticket_warning(state, &updated).await,
+            };
             return Ok(
-                json!({ "updated": updated.id, "stage": updated.stage, "warning": crate::quota_reserve::ticket_warning(state, &updated).await }),
+                json!({ "updated": updated.id, "stage": updated.stage, "warning": warning }),
             );
         }
         _ => {}
@@ -2308,7 +2405,7 @@ async fn add(
         return Err(ApiError::bad("A ticket cannot depend on itself"));
     }
     let keys = input.depends_on.clone();
-    let mut created = new_ticket(state, input, "brain").await?;
+    let (mut created, unchecked) = new_ticket(state, input, "brain", &mut Hosts::new()).await?;
     let _change = CHANGES.lock().await;
     let (requirement, existing) = owned(state, brain, requirement_id).await?;
     may_add(&requirement, &existing, &created.key)?;
@@ -2320,8 +2417,12 @@ async fn add(
     db(state, move |store| store.add_ticket(&stored)).await?;
     sync_deferred_constituents(state, &created).await?;
     let (requirement, tickets) = load(state, requirement_id).await?;
+    let warning = match unchecked {
+        Some(unchecked) => Some(unchecked),
+        None => crate::quota_reserve::ticket_warning(state, &created).await,
+    };
     Ok(
-        json!({ "added": created.id, "key": created.key, "stage": created.stage, "warning": crate::quota_reserve::ticket_warning(state, &created).await, "progress": progress(&requirement, &tickets) }),
+        json!({ "added": created.id, "key": created.key, "stage": created.stage, "warning": warning, "progress": progress(&requirement, &tickets) }),
     )
 }
 
@@ -2382,9 +2483,15 @@ async fn plan(
         }
     }
     let mut drafted = Vec::with_capacity(inputs.len());
+    let mut hosts = Hosts::new();
+    let mut unchecked = Vec::new();
     for input in inputs {
         let keys = input.depends_on.clone();
-        drafted.push((keys, new_ticket(state, input, "brain").await?));
+        let (ticket, note) = new_ticket(state, input, "brain", &mut hosts).await?;
+        if let Some(message) = note {
+            unchecked.push(json!({"key": ticket.key, "message": message}));
+        }
+        drafted.push((keys, ticket));
     }
     let _change = CHANGES.lock().await;
     let others = other_tickets(state, brain, requirement.id).await?;
@@ -2423,7 +2530,7 @@ async fn plan(
             sync_deferred_constituents(state, ticket).await?;
         }
     }
-    let mut warnings = Vec::new();
+    let mut warnings = unchecked;
     for ticket in &tickets {
         if let Some(message) = crate::quota_reserve::ticket_warning(state, ticket).await {
             warnings.push(json!({"key": ticket.key, "message": message}));
@@ -2446,6 +2553,8 @@ struct Revised {
     push_targets_changed: bool,
     acceptance_changed: bool,
     has_code_changes: bool,
+    /// What could not be checked on the machine it names.
+    unchecked: Option<String>,
 }
 
 /// May take a while: call it without [`CHANGES`].
@@ -2469,7 +2578,30 @@ async fn revise(
         bounded("task", &task, TASK_LIMIT)?;
         ticket.task = task;
     }
+    let before = ticket.clone();
     let previous_executor = (ticket.provider, ticket.endpoint_id);
+    // Named again, even as it was: that machine may answer now.
+    let executor_named =
+        changes.machine.is_some() || changes.provider.is_some() || changes.endpoint_id.is_some();
+    if let Some(named) = changes.machine {
+        ticket.machine = crate::app::optional(Some(named))
+            .map(|named| crate::peers::ticket_machine(state, &named))
+            .transpose()?;
+    }
+    let moved = ticket.machine != before.machine;
+    if moved {
+        // Queued again after a worker had it: its worktree is where it was.
+        if ticket.session_id.is_some() || !ticket.restarts.is_empty() {
+            return Err(ApiError::conflict(format!(
+                "Ticket {} has started, so its machine cannot change; cancel it and plan another",
+                ticket.key
+            )));
+        }
+        // An endpoint is one machine's: a new machine needs its own named.
+        if changes.endpoint_id.is_none() {
+            ticket.endpoint_id = None;
+        }
+    }
     if let Some(name) = changes.provider {
         ticket.provider = provider(&name)?;
         // An endpoint is for one client: a new client needs its own named.
@@ -2487,21 +2619,28 @@ async fn revise(
     if let Some(providers) = changes.providers {
         ticket.routing.providers = (!providers.is_empty()).then_some(providers);
     }
-    let executor_changed = previous_executor != (ticket.provider, ticket.endpoint_id);
-    if routing_changed || executor_changed {
+    let executor_changed = moved || previous_executor != (ticket.provider, ticket.endpoint_id);
+    if ticket.machine.is_none() && (routing_changed || executor_changed) {
         validate_routing(state, &ticket).await?;
     }
-    if executor_changed
+    let executor_asked = executor_changed
         || changes.model.is_some()
         || changes.effort.is_some()
-        || changes.codex_fast.is_some()
-    {
+        || changes.codex_fast.is_some();
+    if executor_asked {
         if executor_changed || changes.model.is_some() {
             ticket.model = crate::app::optional(changes.model);
         }
         if executor_changed || changes.effort.is_some() {
             ticket.effort = crate::app::optional(changes.effort);
         }
+    }
+    if executor_asked && ticket.machine.is_some() {
+        // Looked up there, below, once the rest of the ticket is known.
+        ticket.codex_fast = changes
+            .codex_fast
+            .unwrap_or(!executor_changed && ticket.codex_fast);
+    } else if executor_asked {
         let profile = planned_endpoint(
             state,
             ticket.endpoint_id,
@@ -2591,8 +2730,15 @@ async fn revise(
             "Only a code ticket can be an integration ticket",
         ));
     }
+    machine_change(&before, &ticket)?;
+    let unchecked = if executor_asked || executor_named {
+        check_machine(state, &ticket, &mut Hosts::new()).await?
+    } else {
+        None
+    };
     let has_code_changes = ticket_has_code_changes(state, &ticket).await;
     Ok(Revised {
+        unchecked,
         ticket,
         deliverable_changed,
         push_targets_changed,
@@ -2606,7 +2752,7 @@ async fn update(
     brain: SessionId,
     id: TicketId,
     changes: Changes,
-) -> Result<Ticket, ApiError> {
+) -> Result<(Ticket, Option<String>), ApiError> {
     let (_change, before, revised) =
         lock_unmoved(state, id, |ticket| revise(state, ticket, changes.clone())).await?;
     let Revised {
@@ -2615,11 +2761,12 @@ async fn update(
         push_targets_changed,
         acceptance_changed,
         has_code_changes,
+        unchecked,
     } = revised;
     let (_, tickets) = owned(state, brain, ticket.requirement_id).await?;
     let was_integration = before.integration;
     let integration_changed = ticket.integration != was_integration;
-    let previous_depends = before.depends_on;
+    let previous_depends = before.depends_on.clone();
     // The brain may raise the tier, never lower it; the rules raise it on a
     // new deliverable or push target.
     let mut risk = ticket.risk();
@@ -2649,6 +2796,7 @@ async fn update(
     }
     let tier_changed = risk.tier != tier_before || ticket.risk_record.is_none();
     ticket.risk_record = Some(risk);
+    machine_change(&before, &ticket)?;
     if changes.review.is_some()
         || deliverable_changed
         || acceptance_changed
@@ -2707,7 +2855,7 @@ async fn update(
             let _ = restore_constituent_reviews(state, brain, &removed).await?;
         }
     }
-    Ok(saved)
+    Ok((saved, unchecked))
 }
 
 /// Mark a ticket cancelled in the ledger; the caller holds [`CHANGES`] and,
@@ -3344,7 +3492,7 @@ async fn set_executor(
     Path(id): Path<TicketId>,
     Json(input): Json<ExecutorInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let (_change, _, ticket) = lock_unmoved(&state, id, |ticket| {
+    let (_change, _, (ticket, unchecked)) = lock_unmoved(&state, id, |ticket| {
         with_executor(&state, ticket, input.clone())
     })
     .await?;
@@ -3352,7 +3500,11 @@ async fn set_executor(
     db(&state, move |store| store.update_ticket(&ticket)).await?;
     crate::scheduler::wake();
     let (requirement, tickets) = load(&state, requirement).await?;
-    Ok(Json(person_view(&state, &requirement, &tickets).await?))
+    let mut view = person_view(&state, &requirement, &tickets).await?;
+    if let Some(unchecked) = unchecked {
+        view["warning"] = json!(unchecked);
+    }
+    Ok(Json(view))
 }
 
 /// The ticket with this executor, checked against the endpoint. May wait for
@@ -3361,7 +3513,7 @@ async fn with_executor(
     state: &AppState,
     mut ticket: Ticket,
     input: ExecutorInput,
-) -> Result<Ticket, ApiError> {
+) -> Result<(Ticket, Option<String>), ApiError> {
     if !matches!(ticket.stage, TicketStage::Draft | TicketStage::Queued) {
         return Err(ApiError::conflict(format!(
             "Ticket {} has started; restart it to run it elsewhere",
@@ -3375,6 +3527,14 @@ async fn with_executor(
     }
     if changed || input.effort.is_some() {
         ticket.effort = crate::app::optional(input.effort);
+    }
+    if ticket.machine.is_some() {
+        ticket.codex_fast = input.codex_fast.unwrap_or(!changed && ticket.codex_fast);
+        ticket.provider = provider;
+        ticket.endpoint_id = input.endpoint_id;
+        ticket.updated_at = chrono::Utc::now();
+        let unchecked = check_machine(state, &ticket, &mut Hosts::new()).await?;
+        return Ok((ticket, unchecked));
     }
     let profile = check_endpoint(
         state,
@@ -3402,7 +3562,7 @@ async fn with_executor(
     ticket.provider = provider;
     ticket.endpoint_id = input.endpoint_id;
     ticket.updated_at = chrono::Utc::now();
-    Ok(ticket)
+    Ok((ticket, None))
 }
 
 /// Where a restarted ticket goes on: a client, an endpoint and a model, each
@@ -3637,6 +3797,10 @@ async fn restart(
         None
     };
     let ticket = ticket_record(state, id).await?;
+    // Everything below starts a worker on this machine.
+    if ticket.machine.is_some() {
+        return Err(ApiError::conflict(crate::scheduler::OTHER_MACHINE));
+    }
     // The person sends handed-over work back to a worker that has stopped;
     // one that still runs takes their message as it is.
     let rework = ticket.stage == TicketStage::Review;

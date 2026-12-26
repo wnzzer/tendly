@@ -13,7 +13,7 @@ async fn serve(token: Option<&str>) -> (Fixture, SocketAddr) {
 }
 
 /// `call`, addressed to a fixture bound somewhere other than 8787.
-async fn call_on(
+pub(super) async fn call_on(
     f: &Fixture,
     address: SocketAddr,
     method: &str,
