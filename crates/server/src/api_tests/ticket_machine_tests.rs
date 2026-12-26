@@ -5,6 +5,7 @@ use super::agent_roles_tests::{agent_call, names, running, tools_of};
 use super::orchestrator_tests::{approved, brain_with_token, ticket, view_of};
 use super::peer_tests::{call_on, listen, paired, proving, stop};
 use super::*;
+use std::collections::HashMap;
 use tendly_domain::TicketStage;
 
 /// A machine paired with `here`. It is this build behind a layer that decides
@@ -601,4 +602,108 @@ async fn ticket_machine_name_two_machines_have_needs_an_id() {
     assert_eq!(record(&f, id).machine, Some(two.id));
     stop(one.server).await;
     stop(two.server).await;
+}
+
+#[tokio::test]
+async fn ticket_machine_left_out_keeps_endpoints_reserve_and_lists_as_they_were() {
+    use crate::endpoint_routing::{Pool, candidates};
+    let f = here();
+    let (brain, token) = brain_with_token(&f).await;
+    let own = f.endpoint("codex");
+    let mut spare = f.state.store.get_endpoint_profile(own).unwrap().unwrap();
+    (spare.id, spare.name) = (Uuid::new_v4(), "spare".into());
+    f.state.store.create_endpoint_profile(&spare).unwrap();
+    super::orchestrator_tests::reserve_balance(&f, own, 5.0, 0);
+    let named = with(
+        ticket(&f, "B", &[], "conclusion"),
+        json!({ "fallback_endpoints": [spare.id] }),
+    );
+    let tickets = json!([ticket(&f, "A", &[], "conclusion"), named]);
+    let planned = tool_text(&plan(&f, &token, tickets).await);
+    let requirement = planned["requirement_id"].as_str().unwrap();
+    let pool = Pool::load(&f.state).await.unwrap();
+    let limits = crate::scheduler::settings(&f.state);
+    let list = format!(
+        "/api/orchestrator/requirements?brain_session_id={}&brief=true",
+        brain.id
+    );
+
+    for index in 0..2 {
+        let id = &planned["tickets"][index]["id"];
+        let local = record(&f, id);
+        // Its own endpoint, then the inferred or the named spare.
+        assert_eq!(candidates(&local, &pool, &HashMap::new()), [own, spare.id]);
+        let reserve = crate::quota_reserve::for_ticket(&f.state, &local, &limits, false).await;
+        assert!(reserve.unwrap().unwrap().below_reserve);
+        let view = view_of(&f, requirement).await["tickets"][index].clone();
+        assert_eq!(view["fallback_options"][0]["id"], json!(spare.id));
+        assert_eq!(view["quota_reserve"]["below_reserve"], true);
+        assert!(view.get("machine").is_none() && view.get("machine_name").is_none());
+
+        // The same ticket elsewhere: the endpoint of that id here has no say.
+        let mut remote = local.clone();
+        remote.machine = Some(Uuid::new_v4());
+        assert!(candidates(&remote, &pool, &HashMap::new()).is_empty());
+        let reserve = crate::quota_reserve::for_ticket(&f.state, &remote, &limits, false).await;
+        assert!(reserve.unwrap().is_none());
+    }
+
+    // The list, read in full while open and from the ledger alone once over.
+    let listed = || async {
+        let (code, listed) = call(f.app(), "GET", &list, Value::Null).await;
+        assert_eq!(code, StatusCode::OK, "{listed}");
+        listed["requirements"][0]["tickets"].clone()
+    };
+    let mut elsewhere = record(&f, &planned["tickets"][1]["id"]);
+    elsewhere.machine = Some(Uuid::new_v4());
+    f.state.store.update_ticket(&elsewhere).unwrap();
+    for over in [false, true] {
+        if over {
+            for ticket in planned["tickets"].as_array().unwrap() {
+                let mut ticket = record(&f, &ticket["id"]);
+                ticket.stage = TicketStage::Cancelled;
+                f.state.store.update_ticket(&ticket).unwrap();
+            }
+            let mut done = f
+                .state
+                .store
+                .requirement(requirement.parse().unwrap())
+                .unwrap()
+                .unwrap();
+            done.status = tendly_domain::RequirementStatus::Cancelled;
+            f.state.store.update_requirement(&done).unwrap();
+        }
+        let rows = listed().await;
+        assert_eq!(rows[0].get("quota_reserve").is_none(), over, "{rows}");
+        assert_eq!(rows[0]["endpoint_id"], json!(own));
+        assert!(rows[0].get("machine").is_none() && rows[0].get("machine_name").is_none());
+        assert_eq!(rows[1]["machine"], json!(elsewhere.machine));
+        assert_eq!(rows[1]["machine_name"], Value::Null);
+    }
+}
+
+#[tokio::test]
+async fn ticket_machine_support_is_not_declared_by_this_version() {
+    let f = here();
+    let (other, address, server) = proving().await;
+    let (_, key) = paired(&f, &other, address, peers::Grant::Spawn).await;
+    let request = Request::builder()
+        .uri("/api/peer/hello")
+        .header("host", address.to_string())
+        .header(header::AUTHORIZATION, format!("Bearer {key}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = other.app().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let hello: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(hello["peer_api"], 1);
+    assert!(hello.get("ticket_runs").is_none(), "{hello}");
+    // So two of this version say so, over the channel they really use.
+    let (_, listed) = call(f.app(), "GET", "/api/peers", Value::Null).await;
+    let peer = &listed["peers"][0];
+    assert_eq!(peer["online"], true, "{peer}");
+    let problem = peer["tickets_problem"].as_str().unwrap();
+    assert!(problem.contains("Update Tendly there"), "{problem}");
+    stop(server).await;
 }
