@@ -487,6 +487,62 @@ async fn a_failing_setup_is_reported_and_the_session_still_starts() {
     assert!(crate::launch::prepare(&f.state, &session).await.is_ok());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn check_target_of_a_workers_setup_command_is_its_checkouts_own() {
+    use tendly_domain::AgentRole::Worker;
+    for (role, environment, expected) in [
+        (Some(Worker), json!({}), None),
+        (
+            Some(Worker),
+            json!({"CARGO_TARGET_DIR":{"kind":"literal","value":"custom-target"}}),
+            Some("custom-target"),
+        ),
+        (
+            Some(Worker),
+            json!({"CARGO_TARGET_DIR":{"kind":"unset"}}),
+            Some("target-unset"),
+        ),
+    ] {
+        let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+        let (workspace, sid) = task_fixture(&f, "Set up").await;
+        let id: Uuid = sid.parse().unwrap();
+        f.state.store.set_session_role(id, role).unwrap();
+        let (status, saved) = call(
+            f.app(),
+            "PATCH",
+            &format!("/api/sessions/{sid}/environment"),
+            json!({ "environment": environment }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        call(
+            f.app(),
+            "PATCH",
+            &format!("/api/workspaces/{workspace}"),
+            json!({"worktree_setup":{"command":"(printenv CARGO_TARGET_DIR || echo target-unset) > seen.txt"}}),
+        )
+        .await;
+        let (status, moved) = isolate(&f, &sid, json!({"isolated":true})).await;
+        assert_eq!(status, StatusCode::OK, "{moved}");
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            crate::worktree_setup::ready_for(&f.state, id),
+        )
+        .await
+        .unwrap();
+        let tree = PathBuf::from(moved["checkout_path"].as_str().unwrap());
+        let expected = expected.map_or_else(
+            || tree.join("target").to_string_lossy().into_owned(),
+            str::to_owned,
+        );
+        assert_eq!(
+            fs::read_to_string(tree.join("seen.txt")).unwrap().trim(),
+            expected
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_finished_task_merges_into_its_base_and_is_put_away() {
     let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);

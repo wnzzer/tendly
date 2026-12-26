@@ -37,6 +37,8 @@ Choose an existing host directory in the workspace picker, then create/open a se
 
 Tendly worker and verifier clients launched in isolated worktrees receive `CARGO_TARGET_DIR=<worktree>/target` by default. This overrides the server's inherited Cargo target directory and Cargo's configured `build.target-dir`, including a shared directory in `~/.cargo/config.toml`. The session can explicitly set or unset `CARGO_TARGET_DIR`.
 
+Commands Tendly runs in that worktree for the session follow the same rule, so they build where the worker did: the ticket's acceptance commands, the read-only check attached to a worker's question, and the workspace's worktree setup command. Ticket worktrees therefore never share Cargo output with each other, which matters because Cargo can take another branch's build of the same crate for a fresh one. A ticket that has no isolated worktree, and a requirement's own acceptance commands, keep the environment they had.
+
 This repository ignores `/target`, so Tendly's close and merge actions reclaim the directory with the worktree. Each worktree can use more than 1 GB for Rust builds. To free the cache while keeping a worktree, run `cargo clean --target-dir target` from its root. Other Rust repositories should ignore their root `target/` as well so Git can remove a clean worktree along with its build output.
 
 ### Scratch directories

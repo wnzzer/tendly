@@ -4971,10 +4971,11 @@ fn build_check_env(
             env,
             env_remove,
         };
-        crate::environment::apply(
-            &mut spec,
+        crate::launch::apply_environment(
+            state,
+            session,
             &session.environment,
-            &state.state_dir,
+            &mut spec,
             crate::environment::Launch {
                 main_model: main_model.as_deref(),
                 main_context,

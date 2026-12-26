@@ -8,7 +8,9 @@ use std::{
     env,
     path::{Path, PathBuf},
 };
-use tendly_domain::{AgentRole, InteractionMode, ProviderKind, Session, SessionStatus};
+use tendly_domain::{
+    AgentRole, EnvironmentOverrides, InteractionMode, ProviderKind, Session, SessionStatus,
+};
 use tendly_runtime::SpawnSpec;
 
 /// Resolve the recorded checkout and build configuration away from async I/O.
@@ -85,6 +87,53 @@ fn reopened(state: &AppState, source: &Session) -> Result<Session, ApiError> {
     Ok(session)
 }
 
+pub(crate) const CARGO_TARGET: &str = "CARGO_TARGET_DIR";
+
+/// Apply a session's environment overrides to what runs in its checkout: its
+/// client, and the commands Tendly runs there for it. In a worker's or
+/// verifier's isolated worktree Cargo builds inside the worktree unless the
+/// overrides set or unset `CARGO_TARGET_DIR`. One rule for both, so a check
+/// never builds where the worker did not.
+pub(crate) fn apply_environment(
+    state: &AppState,
+    session: &Session,
+    overrides: &EnvironmentOverrides,
+    spec: &mut SpawnSpec,
+    launch: crate::environment::Launch<'_>,
+) -> Result<(), ApiError> {
+    let role = state
+        .store
+        .session_role(session.id)
+        .map_err(ApiError::internal)?;
+    let isolated_checkout = session.checkout_path.as_deref().filter(|_| {
+        session.checkout_base.is_some()
+            && matches!(role, Some(AgentRole::Worker | AgentRole::Verifier))
+    });
+    // Git removes the ignored build output along with the isolated checkout.
+    // Keep it inside the checkout so workspace-write clients can build there.
+    let default_target = isolated_checkout.map(|_| spec.cwd.join("target"));
+    if let Some(target) = &default_target {
+        spec.env_remove.retain(|removed| removed != CARGO_TARGET);
+        spec.env
+            .insert(CARGO_TARGET.into(), target.to_string_lossy().into_owned());
+    }
+    crate::environment::apply(spec, overrides, &state.state_dir, launch)?;
+    if let Some(target) = default_target
+        && spec
+            .env
+            .get(CARGO_TARGET)
+            .is_some_and(|value| value == &target.to_string_lossy())
+    {
+        if isolated_checkout.map(Path::new) != Some(spec.cwd.as_path()) {
+            return Err(ApiError::conflict(
+                "The isolated worktree directory has changed",
+            ));
+        }
+        crate::workspace_io::reject_symlink(&target)?;
+    }
+    Ok(())
+}
+
 /// No profile/snapshot means native defaults in a fresh, persistent config dir.
 #[cfg(test)]
 pub fn build(state: &AppState, session: &Session, cwd: PathBuf) -> Result<SpawnSpec, ApiError> {
@@ -102,19 +151,6 @@ fn build_with_window(
         .store
         .session_role(session.id)
         .map_err(ApiError::internal)?;
-    // Git removes the ignored build output along with the isolated checkout.
-    // Keep it inside the checkout so workspace-write clients can build there.
-    let isolated_checkout = session.checkout_path.as_deref().filter(|_| {
-        session.checkout_base.is_some()
-            && matches!(role, Some(AgentRole::Worker | AgentRole::Verifier))
-    });
-    const CARGO_TARGET: &str = "CARGO_TARGET_DIR";
-    let default_target = isolated_checkout.map(|_| spec.cwd.join("target"));
-    if let Some(target) = &default_target {
-        spec.env_remove.retain(|removed| removed != CARGO_TARGET);
-        spec.env
-            .insert(CARGO_TARGET.into(), target.to_string_lossy().into_owned());
-    }
     // All endpoint paths, including host and managed accounts, meet here.
     // Global overrides must precede a terminal's resume subcommand.
     let window = crate::model_limits::launch_window(state, session);
@@ -155,28 +191,16 @@ fn build_with_window(
             }
         }
     }
-    crate::environment::apply(
-        &mut spec,
+    apply_environment(
+        state,
+        session,
         &session.environment,
-        &state.state_dir,
+        &mut spec,
         crate::environment::Launch {
             main_model: main_model.as_deref(),
             main_context,
         },
     )?;
-    if let Some(target) = default_target
-        && spec
-            .env
-            .get(CARGO_TARGET)
-            .is_some_and(|value| value == &target.to_string_lossy())
-    {
-        if isolated_checkout.map(Path::new) != Some(spec.cwd.as_path()) {
-            return Err(ApiError::conflict(
-                "The isolated worktree directory has changed",
-            ));
-        }
-        crate::workspace_io::reject_symlink(&target)?;
-    }
     if matches!(role, Some(AgentRole::Reviewer | AgentRole::Verifier))
         && let Some(scratch) = crate::scratch::for_session(state, session.id)?
     {
