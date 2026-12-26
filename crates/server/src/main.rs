@@ -56,6 +56,7 @@ mod native_chat;
 mod native_config;
 mod native_history;
 mod notes;
+mod open_files;
 mod orchestrator;
 mod packages;
 mod paths;
@@ -307,6 +308,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         tracing_subscriber::fmt()
             .with_env_filter(env::var("RUST_LOG").unwrap_or_else(|_| "tendly=info".into()))
             .init();
+        open_files::raise_for_server();
     }
     let state_dir =
         providers::private_dir(&installation::state_directory()?).map_err(|e| e.message)?;
