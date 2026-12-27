@@ -1227,6 +1227,65 @@ async fn unpairing_stops_what_that_machine_left_and_leaves_the_rest_to_the_perso
     rig.end().await;
 }
 
+/// Cleaning up many branches asks what deleting one asks.
+#[tokio::test]
+async fn a_branch_not_taken_yet_is_left_by_the_clean_up_of_many() {
+    let rig = Rig::new(peers::Grant::Spawn).await;
+    let (run, _, _) = rig.finished("result").await;
+    let repo = rig.there.path.join("repo");
+    let branch = crate::remote_runs::branch_of(run);
+    let peer = rig.there.state.peers.list()[0].clone();
+    // Merged there, and checked out nowhere: only the run is a reason to keep it.
+    git(&repo, &["merge", "-q", "--ff-only", &branch]);
+    git(&rig.worktree(run), &["checkout", "-q", "--detach"]);
+    git(&repo, &["branch", "other"]);
+    let url = format!("/api/workspaces/{}/git/branches/cleanup", rig.workspace);
+    let listed = async || {
+        let (status, found) = rig.local("GET", &url, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        let names = found["branches"].as_array().unwrap().iter();
+        let names: Vec<_> = names.map(|one| one["name"].clone()).collect();
+        (found["base"].clone(), names)
+    };
+    let (base, names) = listed().await;
+    assert_eq!(names, ["other"]);
+    let clean = |branches: Vec<&str>| {
+        let worktrees: serde_json::Map<_, _> = branches
+            .iter()
+            .map(|name| ((*name).to_owned(), Value::Null))
+            .collect();
+        json!({ "branches": branches, "confirmed": { "base": base, "worktrees": worktrees } })
+    };
+    let both = clean(vec!["other", &branch]);
+    let (status, said) = rig.local("POST", &url, both).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    let result = |name: &str| {
+        let results = said["results"].as_array().unwrap();
+        results.iter().find(|one| one["name"] == name).unwrap()
+    };
+    assert_eq!(result("other")["removed"], true, "{said}");
+    assert_eq!(result(&branch)["removed"], false, "{said}");
+    let one = json!({ "branch": branch, "force": true });
+    let single = format!("/api/workspaces/{}/git/branches/delete", rig.workspace);
+    let (status, refused) = rig.local("POST", &single, one).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(result(&branch)["reason"], refused["error"]);
+    assert!(refused["error"].as_str().unwrap().contains(&peer.name));
+    assert_ne!(git(&repo, &["branch", "--list", &branch]), "");
+
+    // Once that machine cannot take it any more, it goes like any other.
+    let (status, _) = rig
+        .local("DELETE", &format!("/api/peers/{}", peer.id), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(listed().await.1, [branch.as_str()]);
+    let (status, said) = rig.local("POST", &url, clean(vec![&branch])).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert_eq!(said["results"][0]["removed"], true, "{said}");
+    assert_eq!(git(&repo, &["branch", "--list", &branch]), "");
+    rig.end().await;
+}
+
 #[tokio::test]
 async fn what_was_not_taken_yet_is_put_away_by_hand_only_once_unpaired() {
     let rig = Rig::new(peers::Grant::Spawn).await;

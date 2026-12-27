@@ -360,6 +360,11 @@ impl ProviderKind {
     }
 }
 
+/// How the `error` of a ticket's worker begins that ended before it got its
+/// task. With the status `failed` it is a mark for good: such a session is not
+/// started any more, and what is said to it goes to the ticket's next worker.
+pub const NEVER_BRIEFED: &str = "The worker was stopped before it got its task";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {

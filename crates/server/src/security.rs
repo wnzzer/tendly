@@ -190,16 +190,19 @@ impl Security {
     pub fn required(&self, via_tailnet: bool) -> bool {
         via_tailnet || self.token.is_some()
     }
-    /// This server as a process on the same machine reaches it. One bound to a
-    /// single address of the machine does not answer on loopback.
+    /// This server as a process on the same machine reaches it: at the address
+    /// it was bound to, since it answers at no other, or for a wildcard on
+    /// loopback of the same family. The IPv6 one may not take IPv4 as well.
     pub fn local_url(&self) -> String {
-        let bound = self.bound.to_canonical();
-        let at = if bound.is_unspecified() || bound.is_loopback() {
-            std::net::Ipv4Addr::LOCALHOST.into()
-        } else {
-            bound
+        Self::reached_at(SocketAddr::new(self.bound, self.port))
+    }
+    fn reached_at(bound: SocketAddr) -> String {
+        let at = match bound.ip().to_canonical() {
+            std::net::IpAddr::V4(ip) if ip.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
+            std::net::IpAddr::V6(ip) if ip.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
+            ip => ip,
         };
-        format!("http://{}", SocketAddr::new(at, self.port))
+        format!("http://{}", SocketAddr::new(at, bound.port()))
     }
     /// Whether anything but this machine can connect here at all.
     pub fn listens_beyond_loopback(&self) -> bool {
@@ -243,6 +246,9 @@ impl Security {
             .collect();
         origins.insert(format!("http://127.0.0.1:{}", address.port()));
         origins.insert(format!("http://localhost:{}", address.port()));
+        // What a worker here is told to use, also on port 80, which a client
+        // leaves out of `Host`.
+        origins.insert(Self::reached_at(address));
         for value in env::var("TENDLY_ALLOWED_ORIGINS")
             .unwrap_or_default()
             .split(',')
@@ -595,10 +601,11 @@ mod tests {
     fn a_process_here_is_sent_to_the_address_that_was_bound() {
         for (address, url) in [
             ("127.0.0.1:28789", "http://127.0.0.1:28789"),
-            ("127.0.0.2:28789", "http://127.0.0.1:28789"),
-            ("[::1]:28789", "http://127.0.0.1:28789"),
+            ("127.0.0.2:28789", "http://127.0.0.2:28789"),
+            ("[::1]:28789", "http://[::1]:28789"),
+            ("[::1]:80", "http://[::1]:80"),
             ("0.0.0.0:28789", "http://127.0.0.1:28789"),
-            ("[::]:28789", "http://127.0.0.1:28789"),
+            ("[::]:28789", "http://[::1]:28789"),
             ("192.168.0.254:28902", "http://192.168.0.254:28902"),
             ("[::ffff:192.168.0.254]:28902", "http://192.168.0.254:28902"),
             ("[fd00::12]:28902", "http://[fd00::12]:28902"),

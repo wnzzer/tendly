@@ -167,6 +167,106 @@ async fn messages_sent_while_a_worker_starts_follow_its_task_in_order() {
     t.close().await;
 }
 
+/// A restart asked for in between ends with a notice of its own, which must not
+/// be the first thing the worker hears.
+#[tokio::test]
+async fn a_restart_asked_for_while_a_worker_starts_waits_for_the_turn_of_its_task() {
+    let t = Started::new().await;
+    let (worker, go, pass) = t.launching().await;
+    assert_eq!(t.open(worker).await, StatusCode::OK);
+    let client = t.f.state.chats.get(worker).unwrap();
+    let ask = json!({ "action": "restart", "id": t.id.to_string(), "immediate": true });
+    let said = tool_text(&agent_call(&t.f, &t.token, "tendly_session", ask).await);
+    assert_eq!(said["restart"], "queued", "{said}");
+    assert!(said["message"].as_str().unwrap().contains("its task"));
+    let uri = format!("/api/sessions/{worker}/restart");
+    let (status, said) = call(t.f.app(), "POST", &uri, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert_eq!(said["restart"], "queued", "{said}");
+    // Neither the queued restart nor anything said goes ahead.
+    crate::conversations::run_due_restarts(&t.f.state).await;
+    let early = "too early".to_owned();
+    let refused = crate::conversations::say_if_running(&t.f.state, worker, early).await;
+    assert!(refused.is_err());
+    assert!(client.running() && client.idle(), "not restarted yet");
+    assert!(t.texts(worker).is_empty());
+
+    go.add_permits(1);
+    pass.await.unwrap();
+    let events = || t.f.state.store.conversation(worker).unwrap().events;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !events().iter().any(|event| event["type"] == "restarted") {
+            crate::conversations::run_due_restarts(&t.f.state).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("restarted after the turn");
+    assert!(!client.running());
+    // The task first, its turn to the end, and only then the restart. Its
+    // notice may go with the next message, so it is not looked for alone.
+    let events = events();
+    let at = |wanted: &dyn Fn(&Value) -> bool| events.iter().position(wanted).unwrap();
+    let said = at(&|event| event["role"] == "user");
+    let text = events[said]["text"].as_str().unwrap();
+    assert!(text.starts_with("Ticket A:"), "{text}");
+    let ended = at(&|event| event["type"] == "turn" && event["status"] == "completed");
+    let restarted = at(&|event| event["type"] == "restarted");
+    assert!(said < ended && ended < restarted, "{events:?}");
+    assert_eq!(t.ticket().session_id, Some(worker));
+    t.close().await;
+}
+
+/// Nothing recorded of it later makes a worker that never got its task one that
+/// can be started, or keeps what was said to it from the next.
+#[tokio::test]
+async fn a_worker_that_never_got_its_task_stays_ended_when_it_is_stopped_again() {
+    let t = Started::new().await;
+    let (first, go, pass) = t.launching().await;
+    let session = Ref::uuid(RefKind::Session, first);
+    let note = waits(
+        &t.brain_says(json!({ "target_ref": session, "text": "note 1" }))
+            .await,
+    );
+    t.occupied(first).await;
+    go.add_permits(1);
+    pass.await.unwrap();
+    t.ended_without_task(first);
+
+    let stop = format!("/api/sessions/{first}/stop");
+    for _ in 0..2 {
+        let (status, said) = call(t.f.app(), "POST", &stop, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        t.ended_without_task(first);
+    }
+    let store = &t.f.state.store;
+    store.set_session_auto_stopped(first, "idle").unwrap();
+    store
+        .set_session_status(first, SessionStatus::Running)
+        .unwrap();
+    store.reconcile_after_restart_keeping(&[]).unwrap();
+    store
+        .set_session_checkout(first, None, Some("main"), None, "main")
+        .unwrap();
+    store
+        .switch_session_configuration_with_effort(first, None, None, None)
+        .unwrap();
+    t.ended_without_task(first);
+    assert_eq!(t.open(first).await, StatusCode::CONFLICT);
+    assert!(t.working().is_empty());
+
+    crate::scheduler::retry_now(t.id);
+    crate::scheduler::pass(&t.f.state).await;
+    let second = t.ticket().session_id.unwrap();
+    assert_ne!(second, first);
+    wait_for_message_delivery(&t.f, note).await;
+    let said = t.texts(second);
+    assert!(said[0].starts_with("Ticket A:"), "{said:?}");
+    assert_eq!(said[1].trim(), "note 1");
+    t.ended_without_task(first);
+    t.close().await;
+}
+
 #[tokio::test]
 async fn a_worker_whose_task_could_not_be_sent_stops_and_its_messages_go_to_the_next() {
     let t = Started::new().await;

@@ -16,7 +16,8 @@
 //! A turn in progress is not cut by default: the restart waits for it to end
 //! ([`run_due`], from the scheduler's pass, which a turn's end wakes). An
 //! agent restarting itself always waits, since ending its client would cut
-//! off the very call that asked for it.
+//! off the very call that asked for it. A session that is being started and has
+//! no task yet waits as well, for the turn of that task.
 
 use super::*;
 use commands::{MessageInput, send_now_locked};
@@ -146,7 +147,7 @@ pub(crate) async fn flush_locked(
     id: SessionId,
     carries: bool,
 ) -> Option<Flushed> {
-    if !is_pending(state, id) {
+    if !is_pending(state, id) || crate::agent_sessions::starting(id) {
         return None;
     }
     let runtime = state.chats.get(id).filter(|r| r.running());
@@ -433,14 +434,17 @@ pub(super) fn routes() -> Router<AppState> {
 
 /// Restart `id` on its endpoint's current configuration: now when its client
 /// is idle or stopped, or with `immediate`; otherwise once its turn ends. An
-/// agent's own session always waits for its turn.
+/// agent's own session always waits for its turn, and one that has not got its
+/// task yet for the turn of that, `immediate` or not.
 pub(crate) async fn request(
     state: &AppState,
     id: SessionId,
     by: Requester,
     immediate: bool,
 ) -> Result<Value> {
-    crate::worktree_setup::ready_for(state, id).await;
+    if !crate::agent_sessions::starting(id) {
+        crate::worktree_setup::ready_for(state, id).await;
+    }
     let _guard = state.operations.lock().await;
     let session = session_record(state, id).await?;
     brain_switch::ensure_available(state, id)?;
@@ -451,6 +455,14 @@ pub(crate) async fn request(
     // cannot continue on is worth knowing while the person is still there.
     let current = endpoint(state, &session).await?;
     refresh(&session, current.as_ref()).map_err(ApiError::conflict)?;
+    if crate::agent_sessions::starting(id) {
+        enqueue(&mut state.chats.restarts.lock().expect("restarts"), id, by);
+        return Ok(json!({
+            "restart": "queued",
+            "message": "The session is being started and has not got its task yet. It will restart on its endpoint's current configuration when the turn of that task ends.",
+            "status": view(state, &session).await,
+        }));
+    }
     let runtime = state.chats.get(id).filter(|r| r.running());
     let busy = runtime.as_ref().is_some_and(|r| !r.idle());
     if by == Requester::Itself || (busy && !immediate) {
@@ -494,6 +506,10 @@ pub(crate) async fn run_due(state: &AppState) {
         .collect();
     for id in waiting {
         let _guard = state.operations.lock().await;
+        if crate::agent_sessions::starting(id) {
+            // Its task is still to be sent, and goes first.
+            continue;
+        }
         let runtime = state.chats.get(id).filter(|r| r.running());
         if runtime.as_ref().is_some_and(|r| !r.idle()) {
             continue;

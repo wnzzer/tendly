@@ -565,6 +565,46 @@ struct RemoveWorktreeInput {
     confirm: Option<String>,
 }
 
+/// Refuse to take away by hand a branch that another machine's work goes to, or
+/// comes from, until that is over. One branch or many: they ask the same. Call
+/// it with `operations` held.
+pub(crate) async fn refuse_kept_branch(
+    state: &AppState,
+    repo: &std::path::Path,
+    branch: &str,
+) -> Result<()> {
+    crate::remote_dispatch::refuse_kept_branch(state, repo, branch).await?;
+    crate::remote_runs::refuse_kept_branch(state, repo, branch).await
+}
+
+/// The same for a worktree.
+pub(crate) async fn refuse_kept_worktree(state: &AppState, path: &str) -> Result<()> {
+    crate::remote_dispatch::refuse_kept_worktree(state, path).await?;
+    crate::remote_runs::refuse_kept_worktree(state, path).await
+}
+
+/// Why neither a branch nor the worktree that goes with it may be cleaned up
+/// for now, if so.
+async fn kept_for_another(
+    state: &AppState,
+    repo: &std::path::Path,
+    branch: &str,
+    worktree: Option<&str>,
+) -> Result<Option<String>> {
+    let _guard = state.operations.lock().await;
+    let mut asked = refuse_kept_branch(state, repo, branch).await;
+    if asked.is_ok()
+        && let Some(path) = worktree
+    {
+        asked = refuse_kept_worktree(state, path).await;
+    }
+    match asked {
+        Ok(()) => Ok(None),
+        Err(error) if error.status == StatusCode::CONFLICT => Ok(Some(error.message)),
+        Err(error) => Err(error),
+    }
+}
+
 /// Rename a branch. Sessions in its worktree stay where they are and show
 /// the new name, since what binds them is the directory.
 async fn rename_branch(
@@ -574,8 +614,7 @@ async fn rename_branch(
 ) -> Result<Json<workspace_io::GitBranches>> {
     let _guard = state.operations.lock().await;
     let repo = root(&state, id).await?;
-    crate::remote_dispatch::refuse_kept_branch(&state, &repo, input.from.trim()).await?;
-    crate::remote_runs::refuse_kept_branch(&state, &repo, input.from.trim()).await?;
+    refuse_kept_branch(&state, &repo, input.from.trim()).await?;
     workspace_io::git_branch_rename(&repo, input.from.trim(), input.to.trim()).await?;
     let listed = workspace_io::git_branches(&repo).await?;
     refresh_labels(&state, id, &listed).await;
@@ -589,8 +628,7 @@ async fn delete_branch(
 ) -> Result<Json<workspace_io::GitBranches>> {
     let _guard = state.operations.lock().await;
     let repo = root(&state, id).await?;
-    crate::remote_dispatch::refuse_kept_branch(&state, &repo, input.branch.trim()).await?;
-    crate::remote_runs::refuse_kept_branch(&state, &repo, input.branch.trim()).await?;
+    refuse_kept_branch(&state, &repo, input.branch.trim()).await?;
     workspace_io::git_branch_delete(&repo, input.branch.trim(), input.force).await?;
     Ok(Json(workspace_io::git_branches(&repo).await?))
 }
@@ -651,8 +689,7 @@ async fn claim(
 ) -> Result<crate::worktree_cleanup::Claim> {
     let _guard = state.operations.lock().await;
     crate::worktree_cleanup::unclaimed(path)?;
-    crate::remote_dispatch::refuse_kept_worktree(state, path).await?;
-    crate::remote_runs::refuse_kept_worktree(state, path).await?;
+    refuse_kept_worktree(state, path).await?;
     let bound = bound_to(state, id, path).await?;
     let running = running(state, &bound);
     if running > 0 {
@@ -698,7 +735,11 @@ async fn cleanup_candidates(
     let mut kept = Vec::with_capacity(found.branches.len());
     for candidate in found.branches {
         let tree = candidate.worktree.as_deref();
-        if !just_moved_to(&state, id, &repo, &candidate.name, tree).await? {
+        if kept_for_another(&state, &repo, &candidate.name, tree)
+            .await?
+            .is_none()
+            && !just_moved_to(&state, id, &repo, &candidate.name, tree).await?
+        {
             kept.push(candidate);
         }
     }
@@ -708,8 +749,7 @@ async fn cleanup_candidates(
 
 /// A branch a session was just moved to: its worktree is that session's
 /// checkout and nothing was committed there yet. It reads as merged, but it
-/// is where the session's work is about to go, so it is not cleaned up. Nor is
-/// one that another machine's work goes to, or comes from, until that is over.
+/// is where the session's work is about to go, so it is not cleaned up.
 async fn just_moved_to(
     state: &AppState,
     id: WorkspaceId,
@@ -717,18 +757,9 @@ async fn just_moved_to(
     branch: &str,
     worktree: Option<&str>,
 ) -> Result<bool> {
-    if crate::remote_dispatch::keeps_branch(state, repo, branch).await? {
-        return Ok(true);
-    }
     let Some(path) = worktree else {
         return Ok(false);
     };
-    // Kept for the machine whose ticket it is, until that has the result.
-    if crate::remote_runs::keeps(state, path).await?
-        || crate::remote_dispatch::keeps(state, path).await?
-    {
-        return Ok(true);
-    }
     Ok(!bound_to(state, id, path).await?.is_empty()
         && workspace_io::git_never_committed(repo, branch).await)
 }
@@ -878,6 +909,10 @@ async fn cleanup_branches(
             continue;
         }
         let tree = agreed.filter(|_| !trees.is_empty());
+        if let Some(why) = kept_for_another(&state, &repo, &name, tree).await? {
+            results.push(skip(&why));
+            continue;
+        }
         if just_moved_to(&state, id, &repo, &name, tree).await? {
             results.push(skip(
                 "A session was just moved to it; nothing is committed there yet.",
@@ -905,7 +940,12 @@ async fn cleanup_branches(
         // the branch between the look at the worktrees and the deletion.
         let deleted = {
             let _guard = state.operations.lock().await;
-            workspace_io::git_branch_delete_at(&repo, &name, tip).await
+            match refuse_kept_branch(&state, &repo, &name).await {
+                Ok(()) => workspace_io::git_branch_delete_at(&repo, &name, tip)
+                    .await
+                    .map_err(ApiError::from),
+                Err(error) => Err(error),
+            }
         };
         match deleted {
             Ok(()) => results.push(CleanupResult {

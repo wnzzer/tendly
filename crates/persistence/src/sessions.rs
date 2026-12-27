@@ -3,6 +3,13 @@
 
 use super::*;
 use rusqlite::types::Value as SqlValue;
+use tendly_domain::NEVER_BRIEFED;
+
+/// Whether a row of `sessions` ended before it got its task, which nothing
+/// written later takes back.
+pub(super) fn unbriefed() -> String {
+    format!("(status='failed' AND IFNULL(error,'') GLOB '{NEVER_BRIEFED}*')")
+}
 
 /// Which sessions a page is drawn from, and where in them to start.
 #[derive(Debug, Clone, Default)]
@@ -565,6 +572,9 @@ impl Store {
         self.set_session_result(id, status, None)
     }
 
+    /// Record how a session stands. One that ended before it got its task stays
+    /// as it is ([`tendly_domain::NEVER_BRIEFED`]): a stop, a late word of its
+    /// client or a restart of Tendly does not make it one that can be started.
     pub fn set_session_result(
         &self,
         id: SessionId,
@@ -572,7 +582,12 @@ impl Store {
         error: Option<&str>,
     ) -> Result<bool> {
         Ok(self.connection.lock().expect("sqlite lock").execute(
-            "UPDATE sessions SET status=?1,error=?2,stop_reason=NULL,updated_at=?3 WHERE id=?4",
+            &format!(
+                "UPDATE sessions SET status=CASE WHEN {kept} THEN status ELSE ?1 END,
+                 error=CASE WHEN {kept} THEN error ELSE ?2 END,
+                 stop_reason=NULL,updated_at=?3 WHERE id=?4",
+                kept = unbriefed()
+            ),
             params![
                 status_name(&status),
                 error,
@@ -586,7 +601,11 @@ impl Store {
     /// status change -- a resume, a failure, a stop by someone -- clears it.
     pub fn set_session_auto_stopped(&self, id: SessionId, reason: &str) -> Result<bool> {
         Ok(self.connection.lock().expect("sqlite lock").execute(
-            "UPDATE sessions SET status='stopped',error=NULL,stop_reason=?1,updated_at=?2 WHERE id=?3",
+            &format!(
+                "UPDATE sessions SET status='stopped',error=NULL,stop_reason=?1,updated_at=?2
+                 WHERE id=?3 AND NOT {}",
+                unbriefed()
+            ),
             params![reason, Utc::now().to_rfc3339(), id.to_string()],
         )? == 1)
     }

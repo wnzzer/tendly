@@ -774,7 +774,14 @@ async fn saving_other_settings_drops_what_the_earlier_ones_read() {
 async fn a_worker_behind_a_proxy_still_reaches_tendly_here() {
     use crate::mcp::tests::{RELAY_CHILD, own_address};
     let heard = json!({"content": [{"type": "text", "text": "heard"}]});
-    let addresses = [Some(std::net::Ipv4Addr::LOCALHOST.into()), own_address()];
+    // The IPv6 loopback where this machine has one.
+    let six: std::net::IpAddr = std::net::Ipv6Addr::LOCALHOST.into();
+    let six = std::net::TcpListener::bind((six, 0)).is_ok().then_some(six);
+    let addresses = [
+        Some(std::net::Ipv4Addr::LOCALHOST.into()),
+        six,
+        own_address(),
+    ];
     for address in addresses.into_iter().flatten() {
         let (tendly, reported) = crate::test_clients::web_at(address, 200, heard.clone()).await;
         let (proxy, through_proxy) = web(502, json!({})).await;
@@ -837,6 +844,31 @@ async fn a_worker_behind_a_proxy_still_reaches_tendly_here() {
                 assert!(taken(&through_proxy).is_empty(), "{provider} {fields}");
             }
         }
+    }
+}
+
+/// Tendly bound to the IPv6 loopback alone, or to every address over IPv6, is
+/// reached at the address a worker is given, and answers to it.
+#[tokio::test]
+async fn tendly_on_ipv6_answers_where_its_workers_are_sent() {
+    for bound in ["[::1]:0", "[::]:0"] {
+        let Ok(listener) = tokio::net::TcpListener::bind(bound).await else {
+            eprintln!("skipped: this machine cannot bind {bound}");
+            continue;
+        };
+        let address = listener.local_addr().unwrap();
+        let mut f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+        let token = Some("secret".to_owned());
+        f.state.security = crate::security::Security::new(address, token).unwrap();
+        let url = f.state.security.local_url();
+        assert_eq!(url, format!("http://[::1]:{}", address.port()));
+        let app = f.app();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let ask = client.get(format!("{url}/api/sessions"));
+        let answer = ask.bearer_auth("secret").send().await.unwrap();
+        assert_eq!(answer.status(), 200, "{bound}");
+        server.abort();
     }
 }
 

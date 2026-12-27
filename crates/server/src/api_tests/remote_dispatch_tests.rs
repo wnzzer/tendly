@@ -1810,6 +1810,8 @@ async fn remote_dispatch_keeps_its_branch_out_of_the_clean_up() {
     let (status, said) = rig.git_call("A", "POST", "branches/cleanup", body).await;
     assert_eq!(status, StatusCode::OK, "{said}");
     assert_eq!(said["results"][0]["removed"], false, "{said}");
+    let why = said["results"][0]["reason"].as_str().unwrap();
+    assert!(why.contains("a ticket on another machine"), "{why}");
     assert!(PathBuf::from(rig.here_worktree("A")).is_dir());
     rig.end().await;
 }

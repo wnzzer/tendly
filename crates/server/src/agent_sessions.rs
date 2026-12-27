@@ -49,17 +49,16 @@ impl Drop for StartingGuard {
 /// What someone is told whose message cannot wait for the task.
 pub(crate) const BEING_STARTED: &str =
     "The worker is being started and has not got its task yet. Send this again in a moment.";
-/// Why a ticket's worker that never got its task ended: how its record begins.
-const NEVER_BRIEFED: &str = "The worker was stopped before it got its task";
 
 /// Whether this was made for a ticket and ended without its task. It is not
-/// started any more; what is said to it goes to the ticket's next worker.
+/// started any more; what is said to it goes to the ticket's next worker. The
+/// store keeps the mark whatever is recorded of the session afterwards.
 pub(crate) fn never_briefed(session: &Session) -> bool {
     matches!(session.status, tendly_domain::SessionStatus::Failed)
         && session
             .error
             .as_deref()
-            .is_some_and(|error| error.starts_with(NEVER_BRIEFED))
+            .is_some_and(|error| error.starts_with(tendly_domain::NEVER_BRIEFED))
 }
 
 /// A start under way. One that fails, or whose caller went away in the middle,
@@ -105,7 +104,7 @@ impl Drop for Launching {
 /// End the client of a session whose start failed. Its record and its worktree
 /// stay, for the usual cleaning up.
 async fn abandon(state: &AppState, id: SessionId, why: &str) {
-    let error = format!("{NEVER_BRIEFED}: {why}");
+    let error = format!("{}: {why}", tendly_domain::NEVER_BRIEFED);
     for _ in 0..3 {
         // The lock a start takes: nobody starts it in between.
         let _guard = state.operations.lock().await;

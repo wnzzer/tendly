@@ -77,7 +77,11 @@ pub(crate) async fn first_message(
     crate::worktree_setup::ready_for(state, id).await;
     let _guard = state.operations.lock().await;
     let session = session_record(state, id).await?;
-    send_locked(state, &session, input, true).await.map(|_| ())
+    // Past the check of `send_now_locked`, and no restart is done first: one
+    // asked for meanwhile waits for the turn this starts.
+    dispatch_locked(state, &session, input, true, None)
+        .await
+        .map(|_| ())
 }
 
 /// A session that is being started takes nothing before its task.
@@ -481,8 +485,23 @@ async fn settled_before(
 }
 
 /// `send_locked` without the restart check: for the restart's own notice,
-/// which is sent once the restart has been done.
+/// which is sent once the restart has been done. Every message but a session's
+/// task goes through here or `steer_locked`, and both refuse one that would
+/// reach the client ahead of the task.
 pub(super) async fn send_now_locked(
+    state: &AppState,
+    session: &Session,
+    input: MessageInput,
+    start_if_stopped: bool,
+    preamble: Option<String>,
+) -> Result<CommandAck> {
+    refuse_before_task(session.id)?;
+    dispatch_locked(state, session, input, start_if_stopped, preamble).await
+}
+
+/// Hand a message to the client. Only for `send_now_locked` and
+/// `first_message`.
+async fn dispatch_locked(
     state: &AppState,
     session: &Session,
     input: MessageInput,
@@ -646,6 +665,7 @@ pub(super) async fn steer_locked(
     runtime: &ChatRuntime,
     input: MessageInput,
 ) -> Result<CommandAck> {
+    refuse_before_task(id)?;
     let session = session_record(state, id).await?;
     if let Some(ack) = settled_before(state, &session, &input).await? {
         return Ok(ack);

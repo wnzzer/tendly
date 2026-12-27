@@ -553,23 +553,10 @@ async fn keeps_worktree(state: &AppState, path: &str, by_hand: bool) -> Result<b
     .await
 }
 
-/// Whether the result of a run that is not over goes to this branch of the
-/// repository at `repo`. For what is cleaned up by itself, as [`keeps`].
-pub(crate) async fn keeps_branch(
-    state: &AppState,
-    repo: &std::path::Path,
-    branch: &str,
-) -> Result<bool> {
-    branch_kept(state, repo, branch, false).await
-}
-
-async fn branch_kept(
-    state: &AppState,
-    repo: &std::path::Path,
-    branch: &str,
-    by_hand: bool,
-) -> Result<bool> {
-    let rows = db(state, move |store| holding(store, by_hand)).await?;
+/// Whether the result of a run goes to this branch of the repository at `repo`
+/// and keeps the person from taking it away. Nothing deletes one by itself.
+async fn branch_kept(state: &AppState, repo: &std::path::Path, branch: &str) -> Result<bool> {
+    let rows = db(state, |store| holding(store, true)).await?;
     for row in rows.iter().filter(|row| row.branch == branch) {
         if same_repository(state, row.workspace_id, repo).await? {
             return Ok(true);
@@ -608,7 +595,7 @@ pub(crate) async fn refuse_kept_branch(
     repo: &std::path::Path,
     branch: &str,
 ) -> Result<()> {
-    if branch_kept(state, repo, branch, true).await? {
+    if branch_kept(state, repo, branch).await? {
         return Err(ApiError::conflict(BRANCH_KEPT));
     }
     Ok(())
