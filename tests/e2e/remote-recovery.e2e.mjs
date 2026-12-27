@@ -47,13 +47,23 @@ test('an interrupted ticket goes on when the person says so, and not before', as
   assert.equal(await told(), 0, 'nothing goes on by itself');
 
   // The first try fails and says why, in the page's language; the second is held for a moment.
-  const path = `**/api/orchestrator/tickets/${id}/continue`;
+  // In the page itself: a route set in the browser at times leaves the fonts of new words loading, and no screenshot is taken.
+  const answer = path => {
+    const real = window.fetch;
+    window.asked = 0;
+    window.fetch = async (input, init) => {
+      if (!String(input?.url ?? input).endsWith(path)) return real(input, init);
+      if (!window.asked++) return new Response(JSON.stringify({ error: 'How the run stands changes just now. Look at the ticket again.' }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+      await new Promise(done => { window.letGo = done; });
+      return real(input, init);
+    };
+  };
   let page, actions, go;
   for (const size of ['phone-390', 'desktop']) {
     await page?.context().close();
     page = await openPanel(t, rig, SIZES[size]);
     actions = (await openTicket(page, id)).locator('[data-remote-actions]');
-    await page.route(path, route => route.fulfill({ status: 409, json: { error: 'How the run stands changes just now. Look at the ticket again.' } }));
+    await page.evaluate(answer, `/api/orchestrator/tickets/${id}/continue`);
     go = actions.getByRole('button', { name: '继续', exact: true });
     await go.click();
     const refusal = page.locator('dialog.ticket-details[open] .inline-error[role="alert"]');
@@ -62,19 +72,15 @@ test('an interrupted ticket goes on when the person says so, and not before', as
     await refusal.scrollIntoViewIfNeeded();
     await shoot(page, `continue-failed-${size}-light`);
   }
-  await page.unroute(path);
-  let asked = 0, let_go;
-  const held = new Promise(done => { let_go = done; });
-  await page.route(path, async route => { asked++; await held; await route.continue(); });
   await go.click();
   const busy = actions.getByRole('button', { name: /正在继续/ });
   await busy.waitFor();
   await busy.click({ force: true, timeout: 1000 }).catch(() => {});
   assert.ok(await actions.getByRole('button', { name: '重派…' }).isDisabled());
   await shoot(page, 'continuing-desktop-light');
-  let_go();
+  await page.evaluate(() => window.letGo());
   await rig.settled('Go on', item => item.remote.status === 'finished' && !item.remote.continuing, 'to go on there');
-  assert.equal(asked, 1);
+  assert.equal(await page.evaluate(() => window.asked), 2, 'the one refused and the one held');
   assert.equal((await rig.find('Go on')).remote.session_id, worker.id, 'the same session goes on');
   assert.equal(await told(), 1, 'and is told once');
   await rig.deliver(rig.theirs.api, worker);
