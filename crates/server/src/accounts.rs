@@ -45,8 +45,8 @@ use operation::*;
 pub use refresh::exhausted;
 use refresh::*;
 pub use refresh::{
-    Exhaustion, QuotaRefresh, note_session_error, quota_figures_fresh, quota_summary,
-    reserve_quota, spawn_refresher,
+    Exhaustion, QuotaRefresh, network_changed, note_session_error, quota_figures_fresh,
+    quota_summary, reserve_quota, spawn_refresher,
 };
 pub(crate) use refresh::{quota_observation_fresh, reset_epoch};
 use storage::*;

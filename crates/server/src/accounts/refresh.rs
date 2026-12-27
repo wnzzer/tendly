@@ -61,8 +61,10 @@ pub(super) struct RefreshState {
     pub(super) failures: u32,
     pub(super) not_before: Option<DateTime<Utc>>,
     pub(super) last_error: Option<String>,
-    /// A session was refused for quota: check as soon as the gap allows.
+    /// A session was refused for quota, or the route changed: check as soon as the gap allows.
     pub(super) forced: bool,
+    /// The account's route changed: figures read before are no longer current.
+    pub(super) network_changed: Option<DateTime<Utc>>,
 }
 
 /// An account a session was refused on, as the refusal said.
@@ -310,7 +312,12 @@ pub(super) fn annotate(state: &AppState, id: Uuid, view: &mut AccountView) {
     let automatic = automatic(&crate::preferences::load_blocking(state), id);
     let figures = figures_at(view);
     let stale = has_windows(view.limits.as_ref())
-        && (!recent_figures(figures, now, plan) || unverified_usage(view) || refresh.failures > 0);
+        && (!recent_figures(figures, now, plan)
+            || unverified_usage(view)
+            || refresh.failures > 0
+            || refresh
+                .network_changed
+                .is_some_and(|at| figures.is_some_and(|read| read < at)));
     let next_check_at = automatic.then(|| {
         if refresh.forced {
             return now;
@@ -448,6 +455,70 @@ pub async fn note_session_error(
     }
     tracing::info!(account = %id, "a session was refused for quota; checking the account again");
     state.accounts.wake.notify_one();
+}
+
+/// The endpoint behind an account changed how it reaches the network. What
+/// was wrong before may not be now, so forget the failures and their wait and,
+/// where the account is checked automatically, ask again at once.
+pub fn network_changed(state: &AppState, profile_id: Uuid) {
+    let Some(id) = account_ids(state)
+        .into_iter()
+        .find(|id| record(state, *id).is_ok_and(|record| record.profile_id == profile_id))
+    else {
+        return;
+    };
+    forget_failures(state, id);
+    let operation = state.accounts.operation(id);
+    if let Ok(mut completed) = operation.checks.try_lock() {
+        *completed = None;
+    } else {
+        // A check that started on the old route is still to report.
+        let state = state.clone();
+        tokio::spawn(async move {
+            let guard = operation.lock().await;
+            forget_failures(&state, id);
+            drop(guard);
+            state.accounts.wake.notify_one();
+        });
+    }
+    state.accounts.wake.notify_one();
+}
+
+fn forget_failures(state: &AppState, id: Uuid) {
+    let mut inner = state.accounts.inner.lock().expect("accounts lock");
+    let entry = inner.refresh.entry(id).or_default();
+    entry.failures = 0;
+    entry.not_before = None;
+    entry.last_error = None;
+    entry.forced = true;
+    entry.network_changed = Some(Utc::now());
+    let Some(view) = inner.views.get_mut(&id) else {
+        return;
+    };
+    let failed = view.usage.as_ref().is_some_and(|usage| {
+        matches!(
+            usage.availability.as_str(),
+            "query_failed" | "unauthorized" | "forbidden" | "rate_limited"
+        )
+    });
+    if failed {
+        view.error = None;
+        // Retained figures stay, dated as they were.
+        if let Some(usage) = view
+            .usage
+            .as_mut()
+            .filter(|usage| usage.retained_checked_at.is_some())
+        {
+            usage.availability = "stale".into();
+            usage.retry_after_seconds = None;
+        } else {
+            view.usage = None;
+        }
+    }
+    if view.status == "error" {
+        view.status = "unknown".into();
+        view.error = None;
+    }
 }
 
 /// The official account a session signs in through, if any.

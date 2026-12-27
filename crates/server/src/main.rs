@@ -29,6 +29,7 @@ mod daemon;
 mod directories;
 mod embedded;
 mod endpoint_health;
+mod endpoint_network;
 mod endpoint_routing;
 mod endpoint_usability;
 mod environment;

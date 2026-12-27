@@ -574,6 +574,7 @@ pub async fn endpoint(
             }
             let save = after.clone();
             db(state, move |s| s.update_endpoint_profile(&save)).await?;
+            crate::endpoint_network::saved(state, &before, &after).await?;
             if let Some(windows) = windows_after {
                 crate::model_limits::save_endpoint(&state.state_dir, after.id, windows)?;
             }

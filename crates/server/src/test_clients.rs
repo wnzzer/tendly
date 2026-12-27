@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 fn directory(state_dir: &Path) -> PathBuf {
@@ -14,6 +15,38 @@ fn directory(state_dir: &Path) -> PathBuf {
 pub fn find(state_dir: &Path, command: &str) -> Option<String> {
     let path = directory(state_dir).join(format!("{command}.mjs"));
     path.is_file().then(|| path.to_string_lossy().into_owned())
+}
+
+/// What a stand-in web server was asked: the address as it arrived, whole when
+/// it came through it as a proxy, and the headers.
+#[derive(Clone, Debug)]
+pub struct Asked {
+    pub uri: String,
+    pub headers: axum::http::HeaderMap,
+}
+impl Asked {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name)?.to_str().ok()
+    }
+}
+
+/// A stand-in endpoint, and equally a stand-in HTTP proxy: it answers every
+/// request with `status` and `body` and keeps what it was asked.
+pub async fn web(status: u16, body: Value) -> (String, Arc<Mutex<Vec<Asked>>>) {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let kept = asked.clone();
+    let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+        kept.lock().unwrap().push(Asked {
+            uri: request.uri().to_string(),
+            headers: request.headers().clone(),
+        });
+        let status = axum::http::StatusCode::from_u16(status).unwrap();
+        std::future::ready((status, axum::Json(body.clone())))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, asked)
 }
 
 /// Run `script`, a Node module, whenever `command` is started.

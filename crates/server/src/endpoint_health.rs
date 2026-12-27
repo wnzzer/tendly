@@ -24,10 +24,22 @@ impl Key {
         let secret = profile.secret_ref.as_deref().and_then(|reference| {
             crate::secrets::resolve_reference(&state.state_dir, reference).ok()
         });
-        Self::with_secret(profile, secret.as_deref())
+        Self::with_secret(state, profile, secret.as_deref())
     }
 
-    pub(crate) fn with_secret(profile: &EndpointProfile, secret: Option<&str>) -> Self {
+    /// `secret` is what `secret_ref` holds. Values the environment refers to
+    /// are read here, so replacing one starts afresh as replacing the key does.
+    fn with_secret(state: &AppState, profile: &EndpointProfile, secret: Option<&str>) -> Self {
+        let referenced: Vec<Option<String>> = profile
+            .environment
+            .values()
+            .filter_map(|value| match value {
+                tendly_domain::EnvironmentValue::SecretRef { reference } => {
+                    Some(crate::secrets::resolve_reference(&state.state_dir, reference).ok())
+                }
+                _ => None,
+            })
+            .collect();
         Self {
             id: profile.id,
             connection: Sha256::digest(
@@ -41,6 +53,7 @@ impl Key {
                     profile.api,
                     profile.native_config,
                     profile.environment,
+                    referenced,
                 ])
                 .to_string(),
             )

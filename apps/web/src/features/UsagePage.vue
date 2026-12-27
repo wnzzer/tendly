@@ -253,6 +253,8 @@ const QUOTA_NOTICES: Partial<Record<NonNullable<AccountView["usage"]>["availabil
     "The official Claude OAuth credential could not be read from its native storage. Sign in with Claude Code, then query again.",
   unauthorized:
     "The official Claude usage endpoint rejected the stored credential. Sign in again with Claude Code, then query again.",
+  forbidden:
+    "The official Claude usage endpoint refused this request (403). The cause may be the network it left from or what the account may do; signing in again may not help. Check the proxy in this endpoint's settings, then query again.",
   rate_limited: "The official Claude usage endpoint is rate limited right now. Wait a moment, then query again.",
   stale: "This allowance reading is old. Check usage to get a current reading.",
 };

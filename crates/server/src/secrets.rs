@@ -119,6 +119,10 @@ pub fn resolve_reference(state_dir: &Path, reference: &str) -> Result<String, Ap
 }
 
 pub fn store(state_dir: &Path, name: &str, value: &str) -> Result<(), ApiError> {
+    store_as(state_dir, name, value, false)
+}
+
+fn store_as(state_dir: &Path, name: &str, value: &str, new: bool) -> Result<(), ApiError> {
     if !valid_name(name) {
         return Err(ApiError::bad(
             "Secret names are TENDLY_SECRET_ followed by capitals, digits or _",
@@ -131,8 +135,21 @@ pub fn store(state_dir: &Path, name: &str, value: &str) -> Result<(), ApiError> 
     }
     let _guard = WRITE.lock().expect("secrets lock");
     let mut secrets = load_for_write(state_dir)?;
+    if new && (secrets.contains_key(name) || std::env::var_os(name).is_some()) {
+        return Err(ApiError::conflict("That secret name is already in use"));
+    }
     secrets.insert(name.to_owned(), value.to_owned());
     write(state_dir, &secrets)
+}
+
+/// Keep `value` under a new name nothing can have referred to before: a name
+/// that could be guessed may already stand in another endpoint's settings,
+/// which would then send this key to its own address.
+pub fn create(state_dir: &Path, label: &str, value: &str) -> Result<String, ApiError> {
+    let id = uuid::Uuid::new_v4().simple().to_string().to_uppercase();
+    let name = format!("{PREFIX}{label}_{id}");
+    store_as(state_dir, &name, value, true)?;
+    Ok(name)
 }
 
 /// Whether anything was removed from the file. A name set only in the

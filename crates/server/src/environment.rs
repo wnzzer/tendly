@@ -29,6 +29,62 @@ pub fn apply(
     })
 }
 
+/// What one configured value comes to.
+pub enum Resolved {
+    Set(String),
+    Unset,
+    /// It follows something this launch does not have: leave the variable alone.
+    Keep,
+}
+
+/// One endpoint variable outside a launch, for the queries Tendly sends
+/// itself (endpoint_network.rs).
+pub fn resolve(
+    key: &str,
+    value: &EnvironmentValue,
+    state_dir: &std::path::Path,
+) -> Result<Resolved, ApiError> {
+    resolve_with(key, value, Launch::default(), |name| {
+        crate::secrets::resolve(state_dir, name)
+    })
+}
+
+fn resolve_with(
+    key: &str,
+    value: &EnvironmentValue,
+    launch: Launch<'_>,
+    resolve: impl FnOnce(&str) -> Option<String>,
+) -> Result<Resolved, ApiError> {
+    Ok(match value {
+        EnvironmentValue::Literal { value } => Resolved::Set(value.clone()),
+        EnvironmentValue::SecretRef { reference } => {
+            let value = reference
+                .strip_prefix("env:")
+                .and_then(resolve)
+                .ok_or_else(|| {
+                    ApiError::bad(format!(
+                        "Secret reference for {key} is not configured on the server"
+                    ))
+                })?;
+            if value.len() > 8192 || value.contains('\0') {
+                return Err(ApiError::bad(format!(
+                    "Resolved environment value for {key} exceeds 8192 bytes or contains NUL"
+                )));
+            }
+            Resolved::Set(value)
+        }
+        EnvironmentValue::Unset => Resolved::Unset,
+        // No main model: the variable is left out, so the client keeps
+        // its own default for that slot.
+        EnvironmentValue::MainModel => launch
+            .main_model
+            .map_or(Resolved::Keep, |model| Resolved::Set(model.to_owned())),
+        EnvironmentValue::MainModelContext => launch
+            .main_context
+            .map_or(Resolved::Keep, |window| Resolved::Set(window.to_string())),
+    })
+}
+
 fn apply_with(
     spec: &mut SpawnSpec,
     values: &EnvironmentOverrides,
@@ -37,42 +93,18 @@ fn apply_with(
 ) -> Result<(), ApiError> {
     validate(values)?;
     for (key, value) in values {
-        let resolved = match value {
-            EnvironmentValue::Literal { value } => Some(value.clone()),
-            EnvironmentValue::SecretRef { reference } => {
-                let name = reference.strip_prefix("env:").expect("validated reference");
-                let value = resolve(name).ok_or_else(|| {
-                    ApiError::bad(format!(
-                        "Secret reference for {key} is not configured on the server"
-                    ))
-                })?;
-                if value.len() > 8192 || value.contains('\0') {
-                    return Err(ApiError::bad(format!(
-                        "Resolved environment value for {key} exceeds 8192 bytes or contains NUL"
-                    )));
+        match resolve_with(key, value, launch, &mut resolve)? {
+            Resolved::Set(value) => {
+                spec.env_remove.retain(|removed| removed != key);
+                spec.env.insert(key.clone(), value);
+            }
+            Resolved::Unset => {
+                spec.env.remove(key);
+                if !spec.env_remove.contains(key) {
+                    spec.env_remove.push(key.clone());
                 }
-                Some(value)
             }
-            EnvironmentValue::Unset => None,
-            // No main model: the variable is left out, so the client keeps
-            // its own default for that slot.
-            EnvironmentValue::MainModel => match launch.main_model {
-                Some(model) => Some(model.to_owned()),
-                None => continue,
-            },
-            EnvironmentValue::MainModelContext => match launch.main_context {
-                Some(window) => Some(window.to_string()),
-                None => continue,
-            },
-        };
-        if let Some(value) = resolved {
-            spec.env_remove.retain(|removed| removed != key);
-            spec.env.insert(key.clone(), value);
-        } else {
-            spec.env.remove(key);
-            if !spec.env_remove.contains(key) {
-                spec.env_remove.push(key.clone());
-            }
+            Resolved::Keep => {}
         }
     }
     Ok(())

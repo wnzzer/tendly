@@ -507,17 +507,20 @@ pub(super) async fn set_proxy(
     ensure_not_pending(&state, id)?;
     let proxy = validated_proxy(input.proxy_url.as_deref())?;
     let mut record = record(&state, id)?;
-    record.proxy_url = proxy.clone();
     let path = directory(&state, id)?.join("account.json");
-    let _metadata = state
-        .accounts
-        .metadata
-        .lock()
-        .expect("accounts metadata lock");
-    write_metadata_replace(
-        &path,
-        &serde_json::to_vec(&record).map_err(ApiError::internal)?,
-    )?;
+    let changed = record.proxy_url != proxy;
+    record.proxy_url = proxy.clone();
+    {
+        let _metadata = state
+            .accounts
+            .metadata
+            .lock()
+            .expect("accounts metadata lock");
+        write_metadata_replace(
+            &path,
+            &serde_json::to_vec(&record).map_err(ApiError::internal)?,
+        )?;
+    }
     // Carry it to the account's endpoint profile so sessions started from this
     // account take the same route, instead of the proxy only covering sign-in.
     if let Some(mut profile) = state
@@ -526,11 +529,15 @@ pub(super) async fn set_proxy(
         .map_err(ApiError::internal)?
         && profile.proxy_url != proxy
     {
+        let before = profile.clone();
         profile.proxy_url = proxy.clone();
         state
             .store
             .update_endpoint_profile(&profile)
             .map_err(ApiError::internal)?;
+        crate::endpoint_network::saved(&state, &before, &profile).await?;
+    } else if changed {
+        network_changed(&state, record.profile_id);
     }
     let mut view = view(&state, id)?;
     view.proxy_url = proxy;
@@ -645,7 +652,7 @@ pub(super) fn retain_previous_usage(current: &mut AccountView, previous: Option<
         || !current.usage.as_ref().is_some_and(|usage| {
             matches!(
                 usage.availability.as_str(),
-                "rate_limited" | "query_failed" | "unauthorized" | "not_reported"
+                "rate_limited" | "query_failed" | "unauthorized" | "forbidden" | "not_reported"
             )
         })
         || has_windows(&current.limits)

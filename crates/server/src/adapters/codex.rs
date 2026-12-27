@@ -1,6 +1,6 @@
 //! Codex: `codex`, configured through `CODEX_HOME`, a generated `config.toml`
 //! and `-c` overrides.
-use super::{AccountOperations, CatalogStep, ClientAdapter, EndpointLaunch, encode};
+use super::{AccountOperations, CatalogStep, ClientAdapter, EndpointLaunch, KeyVariable, encode};
 use crate::ApiError;
 use crate::providers::{KEY_VARIABLE, KeyPlacement, key_placement, key_value};
 use crate::usage::{
@@ -53,6 +53,29 @@ impl ClientAdapter for Codex {
     }
     fn inherited_keys(&self) -> &'static [&'static str] {
         &["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"]
+    }
+    fn key_variables(&self) -> &'static [KeyVariable] {
+        &[
+            KeyVariable {
+                name: "OPENAI_API_KEY",
+                header: None,
+            },
+            KeyVariable {
+                name: "CODEX_API_KEY",
+                header: None,
+            },
+        ]
+    }
+    fn address_variable(&self) -> Option<&'static str> {
+        Some("OPENAI_BASE_URL")
+    }
+    // Its generated configuration names the endpoint outright, and Codex reads
+    // no address from the variable (0.179). It still says whose the key beside
+    // it is, so that key goes there and nowhere else.
+    fn reads_address_variable(&self, profile: &tendly_domain::EndpointProfile) -> bool {
+        profile.endpoint_url.is_none()
+            && profile.secret_ref.is_none()
+            && super::environment_has_key(self, profile)
     }
     fn account_prefixes(&self) -> &'static [&'static str] {
         &["OPENAI_", "CODEX_", "AZURE_OPENAI_"]

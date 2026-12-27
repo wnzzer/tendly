@@ -7,6 +7,7 @@
 //! stored or refreshed here.
 
 use super::*;
+use crate::endpoint_network::Otherwise;
 
 const API: &str = "https://api.anthropic.com/api/oauth";
 const MAX_STORED: u64 = 512 * 1024;
@@ -68,10 +69,24 @@ pub(super) async fn usage(
         None
     };
     let mut refused = None;
-    if let Some(token) = &token {
+    let mut client = None;
+    if token.is_some() {
+        match http_client(operation, api) {
+            Ok(built) => client = Some(built),
+            // Not asked at all: its message names the setting to correct.
+            Err(error) => {
+                report.error = Some(error.message);
+                refused = Some(Refused {
+                    availability: "query_failed",
+                    retry_after: None,
+                    timed_out: false,
+                });
+            }
+        }
+    }
+    if let (Some(token), Some(client)) = (&token, client) {
         let api = Api {
-            client: http_client(operation.record.proxy_url.as_deref())
-                .ok_or(Failure::Incomplete)?,
+            client,
             base: api,
             token,
             agent: user_agent(&operation.spec).await,
@@ -230,18 +245,21 @@ pub(super) fn parse_credential(stored: &Value) -> Option<String> {
 
 // ---- The official endpoint ----
 
-/// Only the account's own proxy, never one the server's environment names.
-fn http_client(proxy: Option<&str>) -> Option<reqwest::Client> {
+/// The way Claude Code itself would go: the account's or its endpoint's proxy,
+/// and the one in the client's own settings, never one the server's
+/// environment names.
+fn http_client(operation: &Operation<'_>, api: &str) -> Result<reqwest::Client> {
+    let url = url::Url::parse(api).map_err(ApiError::internal)?;
+    let own_directory = operation.record.native_config.is_none();
     let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy();
-    match proxy {
-        Some(proxy) => builder.proxy(reqwest::Proxy::all(proxy).ok()?),
-        None => builder,
-    }
-    .build()
-    .ok()
+        .redirect(reqwest::redirect::Policy::none());
+    network(operation.state, operation.record)?
+        .with_claude_settings(operation.config_dir(), own_directory)
+        .route(&url, Otherwise::Direct)?
+        .client(builder)
+        .build()
+        .map_err(|_| ApiError::bad("Unable to configure the usage query"))
 }
 
 /// The endpoint answers only Claude Code: without its user agent every request
@@ -298,7 +316,10 @@ impl Api<'_> {
             return Err(Refused {
                 availability: match response.status().as_u16() {
                     429 => "rate_limited",
-                    401 | 403 => "unauthorized",
+                    401 => "unauthorized",
+                    // The credential may be fine: a refused region or
+                    // network, or an account without access, answers so too.
+                    403 => "forbidden",
                     _ => "query_failed",
                 },
                 retry_after: response

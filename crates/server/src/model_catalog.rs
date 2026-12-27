@@ -1,4 +1,5 @@
 //! Read-only model discovery. Explicit UI action only; never runs inference.
+use crate::endpoint_network::{Connection, Network, Otherwise};
 use crate::{ApiError, providers};
 use serde::Serialize;
 use serde_json::Value;
@@ -377,32 +378,34 @@ async fn discover_inner(
     saved: bool,
 ) -> Result<ModelCatalog, ApiError> {
     let state_dir = state.state_dir.as_path();
-    providers::validate_profile(profile)?;
+    // Only a stored profile is sure to hold no key written out.
+    if saved {
+        providers::validate_profile(profile)?;
+    } else {
+        crate::endpoint_network::validate_draft(profile)?;
+    }
     // An official account is asked directly: its client is the authority on
     // which models that account can run, third-party mappings included.
     if let Some(reference) = &profile.native_config {
         return native_models(state, profile, reference).await;
     }
     let client = crate::adapters::agent(profile.provider)?;
+    let network = Network::of(state_dir, profile)?;
+    let connection = crate::endpoint_network::connection(state_dir, profile)?;
     if client.lists_models_unconfigured()
-        && profile.endpoint_url.is_none()
-        && profile.secret_ref.is_none()
+        && connection.profile.endpoint_url.is_none()
+        && connection.secret.is_none()
     {
-        return unconfigured_models(state_dir, client, profile).await;
+        return unconfigured_models(state_dir, client, &network).await;
     }
-    let secret = profile
-        .secret_ref
-        .as_deref()
-        .map(|reference| crate::secrets::resolve_reference(state_dir, reference))
-        .transpose()?;
     let evidence = saved.then(|| {
         (
             &state.endpoint_health,
-            crate::endpoint_health::Key::with_secret(profile, secret.as_deref()),
+            crate::endpoint_health::Key::new(state, profile),
             Instant::now(),
         )
     });
-    let result = fetch(profile, secret.as_deref(), evidence).await;
+    let result = fetch(&connection, &network, evidence).await;
     if saved {
         crate::scheduler::wake();
     }
@@ -414,12 +417,12 @@ async fn discover_inner(
 async fn unconfigured_models(
     state_dir: &std::path::Path,
     client: &'static dyn crate::adapters::ClientAdapter,
-    profile: &EndpointProfile,
+    network: &Network,
 ) -> Result<ModelCatalog, ApiError> {
     let directory = providers::private_dir(
         &std::env::temp_dir().join(format!("tendly-models-{}", uuid::Uuid::new_v4())),
     )?;
-    let program = crate::clients::program(state_dir, &profile.provider);
+    let program = crate::clients::program(state_dir, &client.kind());
     let args = client
         .catalog_args()
         .iter()
@@ -440,18 +443,11 @@ async fn unconfigured_models(
         command.env_remove(key);
     }
     command.env(client.config_key(), &directory);
-    if let Some(proxy) = &profile.proxy_url {
-        for key in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ] {
-            command.env(key, proxy);
-        }
-        command.env("NO_PROXY", "").env("no_proxy", "");
+    for (name, value) in network.variables() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
     }
     let result = ask_client(client, command, Duration::from_secs(8)).await;
     // This directory was created solely for read-only discovery; never remove real session state.
@@ -540,33 +536,26 @@ async fn ask_client(
     result
 }
 async fn fetch(
-    profile: &EndpointProfile,
-    secret: Option<&str>,
+    connection: &Connection,
+    network: &Network,
     evidence: Option<(
         &crate::endpoint_health::Health,
         crate::endpoint_health::Key,
         Instant,
     )>,
 ) -> Result<ModelCatalog, ApiError> {
-    let url = list_url(profile)?;
-    let mut builder = reqwest::Client::builder()
+    let url = list_url(&connection.profile)?;
+    let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none());
-    if let Some(proxy) = profile.proxy_url.as_deref() {
-        builder = builder
-            .no_proxy()
-            .proxy(reqwest::Proxy::all(proxy).map_err(|_| ApiError::bad("Invalid HTTP(S) proxy"))?);
-    }
-    let client = builder
+    let client = network
+        .route(&url, Otherwise::Inherit)?
+        .client(builder)
         .build()
         .map_err(|_| ApiError::bad("Unable to configure the model-list connection"))?;
-    let request = crate::adapters::authorize(
-        crate::adapters::agent(profile.provider)?,
-        profile,
-        client.get(url.clone()).header("Accept", "application/json"),
-        secret,
-    );
+    let request =
+        connection.authorize(client.get(url.clone()).header("Accept", "application/json"));
     // Never return upstream error bodies: they may include echoed credentials.
     let mut response = request.send().await.map_err(|_| {
         ApiError::bad("Cannot connect to the endpoint. Check the URL, proxy and server network.")
@@ -616,7 +605,12 @@ async fn fetch(
     let value = serde_json::from_slice(&bytes).map_err(|_| {
         ApiError::bad("Model endpoint returned non-JSON content; enter a model ID manually")
     })?;
-    let catalog = parse_models(value, url.to_string())?;
+    // An address that is itself a secret is used, never told or kept.
+    let source = connection
+        .shown_as
+        .clone()
+        .unwrap_or_else(|| url.to_string());
+    let catalog = parse_models(value, source)?;
     if let Some((health, key, started)) = evidence {
         health.catalog(key, started, false);
     }
@@ -642,6 +636,20 @@ async fn catalog_auth_error(response: &mut reqwest::Response) -> bool {
     std::str::from_utf8(&body).is_ok_and(crate::failure::is_auth)
 }
 
+/// The client an official account's list is asked of. Of the endpoint's
+/// variables it gets only those that decide the route, and of the server's own
+/// proxies none, as for its quota: it keeps its own address and sign-in.
+pub(crate) fn native_spec(
+    state: &crate::AppState,
+    profile: &EndpointProfile,
+    reference: &tendly_domain::NativeConfigReference,
+    directory: std::path::PathBuf,
+) -> Result<tendly_runtime::SpawnSpec, ApiError> {
+    let mut spec = crate::native_config::build(state, &profile.provider, reference, directory)?;
+    Network::of(&state.state_dir, profile)?.apply_isolated(&mut spec);
+    Ok(spec)
+}
+
 /// Models an official account can actually run, asked of that client itself.
 ///
 /// Both clients already own this answer, including any third-party mapping the
@@ -656,11 +664,7 @@ async fn native_models(
     let directory = providers::private_dir(
         &std::env::temp_dir().join(format!("tendly-models-{}", uuid::Uuid::new_v4())),
     )?;
-    let mut spec =
-        crate::native_config::build(state, &profile.provider, reference, directory.clone())?;
-    if let Some(proxy) = profile.proxy_url.as_deref() {
-        crate::launch::route_through(&mut spec.env, proxy);
-    }
+    let spec = native_spec(state, profile, reference, directory.clone())?;
     let client = crate::adapters::agent(profile.provider)?;
     let catalog_args = client
         .catalog_args()
@@ -915,6 +919,16 @@ mod tests {
             created_at: chrono::Utc::now(),
         }
     }
+    fn connection(profile: EndpointProfile, secret: Option<&str>) -> Connection {
+        Connection::new(profile, secret.map(str::to_owned))
+    }
+    fn direct() -> Network {
+        Network::of(
+            &std::env::temp_dir(),
+            &profile("http://unused.invalid".into()),
+        )
+        .unwrap()
+    }
     #[tokio::test]
     async fn returns_real_ids_and_uses_auth_without_inference() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -930,8 +944,11 @@ mod tests {
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
         });
         let result = fetch(
-            &profile(format!("http://{address}/v1")),
-            Some("fixture-only"),
+            &connection(
+                profile(format!("http://{address}/v1")),
+                Some("fixture-only"),
+            ),
+            &direct(),
             None,
         )
         .await
@@ -982,8 +999,8 @@ mod tests {
             s.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/secret\r\nContent-Length: 0\r\n\r\n").await.unwrap();
         });
         let error = fetch(
-            &profile(format!("http://{addr}/v1")),
-            Some("fixture-only"),
+            &connection(profile(format!("http://{addr}/v1")), Some("fixture-only")),
+            &direct(),
             None,
         )
         .await
@@ -1016,8 +1033,13 @@ mod tests {
         });
         let mut p = profile("http://models.invalid/v1".into());
         p.proxy_url = Some(format!("http://{address}"));
+        let network = Network::of(&std::env::temp_dir(), &p).unwrap();
         assert_eq!(
-            fetch(&p, None, None).await.unwrap().models[0].id,
+            fetch(&connection(p.clone(), None), &network, None)
+                .await
+                .unwrap()
+                .models[0]
+                .id,
             "proxy-model"
         );
         server.await.unwrap();

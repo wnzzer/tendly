@@ -51,6 +51,14 @@ pub struct AccountOperations {
     pub usage: bool,
 }
 
+/// A variable a client reads its API key from.
+pub struct KeyVariable {
+    pub name: &'static str,
+    /// The header it stands for, name and value, in a client with more than
+    /// one. None: the header `authorize` uses.
+    pub header: Option<(&'static str, &'static str)>,
+}
+
 pub trait ClientAdapter: Sync {
     fn kind(&self) -> ProviderKind;
 
@@ -78,6 +86,19 @@ pub trait ClientAdapter: Sync {
     /// Host variables that would route a launch Tendly configures to some
     /// other endpoint, account or model; removed before its own are set.
     fn inherited_keys(&self) -> &'static [&'static str];
+    /// The variables this client reads a key from, the one it prefers first.
+    fn key_variables(&self) -> &'static [KeyVariable] {
+        &[]
+    }
+    /// The variable this client's sessions are given an address in.
+    fn address_variable(&self) -> Option<&'static str> {
+        None
+    }
+    /// Whether that variable, in this profile's environment, decides where a
+    /// session sends its requests, over the profile's own endpoint.
+    fn reads_address_variable(&self, _profile: &EndpointProfile) -> bool {
+        false
+    }
     /// Prefixes of every host variable an isolated account launch drops.
     fn account_prefixes(&self) -> &'static [&'static str];
 
@@ -303,6 +324,16 @@ pub fn authorize(
         // simply sent without it, and the endpoint says so.
         _ => request,
     }
+}
+
+/// Whether a profile's environment sets one of the client's key variables.
+pub fn environment_has_key(client: &dyn ClientAdapter, profile: &EndpointProfile) -> bool {
+    client.key_variables().iter().any(|variable| {
+        profile
+            .environment
+            .get(variable.name)
+            .is_some_and(|value| !matches!(value, tendly_domain::EnvironmentValue::Unset))
+    })
 }
 
 pub fn adapter(kind: ProviderKind) -> Option<&'static dyn ClientAdapter> {

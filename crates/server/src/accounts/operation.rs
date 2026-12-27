@@ -6,6 +6,7 @@
 //! can carry account data, so only the fixed messages here are ever shown.
 
 use super::*;
+use crate::endpoint_network::Network;
 use std::process::Stdio;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -195,7 +196,7 @@ pub(super) async fn operate(
             state,
             record: &record,
             generation,
-            spec: client(state, &record, &reference),
+            spec: client(state, &record, &reference)?,
             reference,
             cancel,
             ready: ready.take(),
@@ -239,34 +240,42 @@ pub(super) async fn operate(
     result
 }
 
-/// The account's client, going through the account's proxy or none at all: an
-/// account without one stays direct rather than silently inheriting whatever
+/// The account's client, going through the account's proxy or its endpoint's:
+/// an account with neither stays direct rather than silently inheriting whatever
 /// the host's shell happened to export.
 fn client(
     state: &AppState,
     record: &AccountRecord,
     reference: &NativeConfigReference,
-) -> SpawnSpec {
+) -> Result<SpawnSpec> {
     let mut spec = account_spec(
         &state.state_dir,
         &record.provider,
         reference,
         reference.config_dir.clone().into(),
     );
-    match record.proxy_url.as_deref() {
-        Some(proxy) => spec.env.extend(
-            proxy_environment(proxy)
-                .into_iter()
-                .chain([("NO_PROXY", String::new()), ("no_proxy", String::new())])
-                .map(|(key, value)| (key.to_owned(), value)),
-        ),
-        None => spec.env_remove.extend(
-            proxy_environment("")
-                .into_iter()
-                .map(|(key, _)| key.to_owned()),
-        ),
-    }
-    spec
+    network(state, record)?.apply_isolated(&mut spec);
+    Ok(spec)
+}
+
+/// How an account's own requests leave: as the sessions of the one endpoint
+/// profile that represents it. Of that profile only the route counts; a key or
+/// an address in its environment never reaches an official interface. Another
+/// endpoint that shares the native directory has no say here.
+pub(super) fn network(state: &AppState, record: &AccountRecord) -> Result<Network> {
+    let profile = state
+        .store
+        .get_endpoint_profile(record.profile_id)
+        .map_err(ApiError::internal)?;
+    let (proxy, environment) = profile
+        .map(|profile| (profile.proxy_url, profile.environment))
+        .unwrap_or_default();
+    Network::new(
+        &state.state_dir,
+        record.provider,
+        record.proxy_url.as_deref().or(proxy.as_deref()),
+        &environment,
+    )
 }
 
 /// Whether a login URL a client reports may be shown to the user: HTTPS, no

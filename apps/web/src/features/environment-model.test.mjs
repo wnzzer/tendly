@@ -1,6 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { environmentRows, mergeEnvironment, newEnvironmentRow, parseEnvironmentRows } from "./environment-model.ts";
+import {
+  connectionEnvironment,
+  environmentRows,
+  mergeEnvironment,
+  newEnvironmentRow,
+  parseEnvironmentRows,
+} from "./environment-model.ts";
 
 const row = (name, value = "", kind = "literal") => ({ id: name, name, kind, value });
 const bytes = value => new TextEncoder().encode(value).byteLength;
@@ -31,6 +37,15 @@ test("environment drafts have stable distinct IDs and explicit rows round trip w
   assert.deepEqual(valid(...rows), source);
   rows[0].value = "edited";
   assert.equal(source.MODE.value, "fixture");
+});
+
+test("only the variables an endpoint's own queries use change its connection", () => {
+  const base = [row("https_proxy", "http://a.test"), row("ANTHROPIC_BASE_URL", "https://b.test")];
+  const same = connectionEnvironment(base);
+  assert.equal(connectionEnvironment([...base].reverse()), same);
+  assert.equal(connectionEnvironment([...base, row("ANTHROPIC_DEFAULT_OPUS_MODEL", "m"), row("MODE", "x")]), same);
+  for (const added of ["NO_PROXY", "all_proxy", "SSL_CERT_FILE", "OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN"])
+    assert.notEqual(connectionEnvironment([...base, row(added, "", "unset")]), same, added);
 });
 
 test("literal values preserve whitespace, empty strings and shell-looking text without expansion", () => {

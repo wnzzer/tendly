@@ -1,6 +1,6 @@
 //! Claude Code: `claude`, configured through `CLAUDE_CONFIG_DIR`, flags and
 //! `ANTHROPIC_*` variables.
-use super::{AccountOperations, CatalogStep, ClientAdapter, EndpointLaunch};
+use super::{AccountOperations, CatalogStep, ClientAdapter, EndpointLaunch, KeyVariable};
 use crate::providers::{KEY_STAND_IN, KEY_VARIABLE, KeyPlacement, key_placement, key_value};
 use crate::usage::{
     Call, FileState, Outcome, Source, Tokens, empty, number, timestamp, timestamp_ms,
@@ -65,6 +65,24 @@ impl ClientAdapter for ClaudeCode {
     }
     fn key_stand_in(&self, profile: &EndpointProfile) -> bool {
         matches!(key_placement(profile), KeyPlacement::Custom(_))
+    }
+    fn key_variables(&self) -> &'static [KeyVariable] {
+        &[
+            KeyVariable {
+                name: "ANTHROPIC_AUTH_TOKEN",
+                header: Some(("Authorization", "Bearer {key}")),
+            },
+            KeyVariable {
+                name: "ANTHROPIC_API_KEY",
+                header: Some(("x-api-key", "{key}")),
+            },
+        ]
+    }
+    fn address_variable(&self) -> Option<&'static str> {
+        Some("ANTHROPIC_BASE_URL")
+    }
+    fn reads_address_variable(&self, _profile: &EndpointProfile) -> bool {
+        true
     }
     fn account_prefixes(&self) -> &'static [&'static str] {
         &["ANTHROPIC_", "CLAUDE_"]

@@ -163,18 +163,7 @@ pub fn validate_profile(p: &EndpointProfile) -> Result<(), ApiError> {
         return Err(ApiError::bad("Invalid permission mode"));
     }
     if let Some(value) = &p.endpoint_url {
-        let url = Url::parse(value)
-            .map_err(|_| ApiError::bad("Endpoint must be an absolute HTTP(S) URL"))?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(ApiError::bad(
-                "Endpoint must use HTTP(S), without embedded credentials, query or fragment",
-            ));
-        }
+        validate_endpoint(value)?;
     }
     if let Some(value) = &p.proxy_url {
         validate_proxy(value)?;
@@ -246,6 +235,22 @@ pub fn private_dir(path: &Path) -> Result<PathBuf, ApiError> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(ApiError::internal)?;
     }
     dunce::canonicalize(path).map_err(ApiError::internal)
+}
+
+pub fn validate_endpoint(value: &str) -> Result<(), ApiError> {
+    let url =
+        Url::parse(value).map_err(|_| ApiError::bad("Endpoint must be an absolute HTTP(S) URL"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ApiError::bad(
+            "Endpoint must use HTTP(S), without embedded credentials, query or fragment",
+        ));
+    }
+    Ok(())
 }
 
 pub fn validate_proxy(value: &str) -> Result<(), ApiError> {

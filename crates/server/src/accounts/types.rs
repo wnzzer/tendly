@@ -34,20 +34,6 @@ pub(super) fn validated_proxy(value: Option<&str>) -> Result<Option<String>> {
     crate::providers::validate_proxy(raw)?;
     Ok(Some(raw.to_owned()))
 }
-/// Clients differ in which case of these names they read, so both are set.
-pub(super) fn proxy_environment(proxy: &str) -> Vec<(&'static str, String)> {
-    [
-        "http_proxy",
-        "https_proxy",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "all_proxy",
-    ]
-    .into_iter()
-    .map(|key| (key, proxy.to_owned()))
-    .collect()
-}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Capabilities {
     pub login: bool,

@@ -473,9 +473,9 @@ async fn undo(
         Undo::RestoreProfile(profile) => {
             let profile = *profile;
             let id = profile.id;
-            let exists = db(&state, move |s| s.get_endpoint_profile(id))
-                .await?
-                .is_some();
+            let changed = db(&state, move |s| s.get_endpoint_profile(id)).await?;
+            let exists = changed.is_some();
+            let restored = profile.clone();
             db(&state, move |s| {
                 if exists {
                     s.update_endpoint_profile(&profile)?;
@@ -487,6 +487,9 @@ async fn undo(
                     .map(|_| ())
             })
             .await?;
+            if let Some(changed) = changed {
+                crate::endpoint_network::saved(&state, &changed, &restored).await?;
+            }
             crate::scheduler::wake();
         }
         Undo::Preferences(value) => {

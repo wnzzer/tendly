@@ -244,7 +244,7 @@ pub(super) async fn create_profile(
     State(state): State<AppState>,
     Json(input): Json<CreateProfile>,
 ) -> Result<(StatusCode, Json<EndpointProfile>)> {
-    let p = EndpointProfile {
+    let mut p = EndpointProfile {
         id: Uuid::new_v4(),
         name: bounded_name(&input.name)?,
         provider: input.provider,
@@ -264,9 +264,12 @@ pub(super) async fn create_profile(
         environment: input.environment,
         created_at: chrono::Utc::now(),
     };
-    providers::validate_profile(&p)?;
+    let keys = crate::endpoint_network::store_written_keys(&state, &mut p)?;
     let save = p.clone();
-    db(&state, move |s| s.create_endpoint_profile(&save)).await?;
+    if let Err(error) = db(&state, move |s| s.create_endpoint_profile(&save)).await {
+        crate::endpoint_network::discard_keys(&state, &keys);
+        return Err(error);
+    }
     Ok((StatusCode::CREATED, Json(p)))
 }
 pub(super) async fn update_profile(
@@ -277,6 +280,7 @@ pub(super) async fn update_profile(
     let mut p = db(&state, move |s| s.get_endpoint_profile(id))
         .await?
         .ok_or_else(|| ApiError::missing("Profile"))?;
+    let before = p.clone();
     let map = input
         .as_object()
         .ok_or_else(|| ApiError::bad("Expected profile object"))?;
@@ -335,10 +339,22 @@ pub(super) async fn update_profile(
             _ => return Err(ApiError::bad("Unknown profile field")),
         }
     }
-    providers::validate_profile(&p)?;
-    let save = p.clone();
-    db(&state, move |s| s.update_endpoint_profile(&save)).await?;
+    save_changed(&state, &mut p).await?;
+    crate::endpoint_network::saved(&state, &before, &p).await?;
     Ok(Json(p))
+}
+/// Write a changed profile, its written-out keys moved to the key store. One
+/// deleted meanwhile is not saved, and leaves no key behind either.
+pub(super) async fn save_changed(state: &AppState, p: &mut EndpointProfile) -> Result<()> {
+    let keys = crate::endpoint_network::store_written_keys(state, p)?;
+    let save = p.clone();
+    let failed = match db(state, move |s| s.update_endpoint_profile(&save)).await {
+        Ok(true) => return Ok(()),
+        Ok(false) => ApiError::missing("Profile"),
+        Err(error) => error,
+    };
+    crate::endpoint_network::discard_keys(state, &keys);
+    Err(failed)
 }
 pub(super) async fn delete_profile(
     State(state): State<AppState>,

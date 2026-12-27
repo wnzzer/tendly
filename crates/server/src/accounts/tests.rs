@@ -11,6 +11,23 @@ use tendly_runtime::RuntimeManager;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tower::ServiceExt;
 
+/// The proxy variables an account's client gets for a proxy, by name.
+fn proxy_environment(proxy: &str) -> Vec<(&'static str, String)> {
+    let mut environment = BTreeMap::new();
+    crate::launch::route_through(&mut environment, proxy);
+    [
+        "http_proxy",
+        "https_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .into_iter()
+    .filter_map(|name| Some((name, environment.remove(name)?)))
+    .collect()
+}
+
 struct Fixture {
     state: AppState,
     root: PathBuf,
