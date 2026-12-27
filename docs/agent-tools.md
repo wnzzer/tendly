@@ -158,7 +158,9 @@ Planning refuses, and says how to fix it:
 
 A machine that no longer accepts this one is not away: planning is refused until the two are paired again. When it cannot be reached or answers 5xx, the ticket is still saved and the result says what was not checked: `warnings` (`key`, `message`) from `plan`, `warning` from `add` and `update`. If the person raises the ticket to R2 or above later, it is held until its machine is changed.
 
-Acceptance commands and reviews still run on this machine. Files on the other machine's disk cannot be read here, so conclusions belong in the report or in commits on the branch.
+Acceptance commands and reviews still run on this machine. Files on the other machine's disk cannot be read here, so conclusions belong in the report or in commits on the branch. The commands run the code that came from the other machine; the ticket says where it is from.
+
+Not supported yet: choosing a machine by itself, R2/R3 tickets, pushing, cloning a missing repository, submodules and Git LFS, attachments, passing a ticket on to a third machine, and Windows.
 
 A ticket that was sent has `remote` in `list` and `get`: `status`, a `message` that says it in a sentence, `updated_at`, and the `workspace` and `session_id` there. Its reports, questions and messages work as for any ticket: `tendly_session message` with the ticket's id reaches the worker there. When its worker was interrupted there, or may not have got a message, nothing goes on by itself; the person decides between two actions:
 

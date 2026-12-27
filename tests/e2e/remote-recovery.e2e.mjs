@@ -1,0 +1,153 @@
+// What the person does when a ticket's machine fails under it, on two real
+// gateways: the one that works is killed as by a power cut and started again.
+// Its ticket says it was interrupted, and "Continue" or "Send out anew" in the
+// window takes it from there. Nothing in the server's answers is changed.
+//
+// TENDLY_E2E_SHOTS=/some/dir also saves a picture of each step.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { after, before, test } from 'node:test';
+import { until } from './harness.mjs';
+import { BUSY, SIZES, commit, openPanel, openTicket, shoot, startRig } from './remote-rig.mjs';
+
+let rig;
+before(async () => { rig = await startRig(); }, { timeout: 60000 });
+after(() => rig?.close());
+
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+/** At work there, killed in the middle of it, and up again. */
+async function interrupted(title) {
+  await rig.plan(title, { task: BUSY });
+  const worker = await rig.worker(title);
+  await rig.there.kill();
+  await rig.settled(title, item => item.remote.reachable === false, 'to be out of reach');
+  await rig.there.up();
+  await rig.settled(title, item => item.remote.status === 'interrupted', 'to be interrupted', 60000);
+  return worker;
+}
+const waiting = async () => (await rig.mine.api('/orchestrator/brains')).brains.find(brain => brain.session.id === rig.brain.id);
+
+test('an interrupted ticket goes on when the person says so, and not before', async t => {
+  const worker = await interrupted('Go on');
+  const { id } = await rig.find('Go on');
+  // What it is told to go on with; it may be reminded to report besides, as any worker is.
+  const told = async () => (await rig.events(rig.theirs.api, worker.id)).filter(event => event.type === 'message' && event.role === 'user' && /was interrupted/.test(event.text)).length;
+  for (const colorScheme of ['light', 'dark']) for (const [size, options] of Object.entries(SIZES)) {
+    const page = await openPanel(t, rig, { ...options, colorScheme });
+    await shoot(page, `interrupted-row-${size}-${colorScheme}`);
+    const dialog = await openTicket(page, id);
+    const actions = dialog.locator('[data-remote-actions]');
+    await actions.getByRole('button', { name: '继续', exact: true }).waitFor();
+    assert.ok(await actions.getByRole('button', { name: '重派…' }).isEnabled());
+    await shoot(page, `interrupted-${size}-${colorScheme}`);
+  }
+  assert.equal(await told(), 0, 'nothing goes on by itself');
+
+  const page = await openPanel(t, rig);
+  const actions = (await openTicket(page, id)).locator('[data-remote-actions]');
+  // The first try fails and says why; the second is held for a moment.
+  const path = `**/api/orchestrator/tickets/${id}/continue`;
+  await page.route(path, route => route.fulfill({ status: 409, json: { error: 'The ticket changed; look at it again' } }));
+  const go = actions.getByRole('button', { name: '继续', exact: true });
+  await go.click();
+  await page.locator('dialog.ticket-details[open]').getByText('The ticket changed; look at it again').or(page.locator('dialog.ticket-details[open] [role="alert"]')).first().waitFor();
+  await shoot(page, 'continue-failed-desktop-light');
+  await page.unroute(path);
+  let asked = 0, let_go;
+  const held = new Promise(done => { let_go = done; });
+  await page.route(path, async route => { asked++; await held; await route.continue(); });
+  await go.click();
+  const busy = actions.getByRole('button', { name: /正在继续/ });
+  await busy.waitFor();
+  await busy.click({ force: true, timeout: 1000 }).catch(() => {});
+  assert.ok(await actions.getByRole('button', { name: '重派…' }).isDisabled());
+  await shoot(page, 'continuing-desktop-light');
+  let_go();
+  await rig.settled('Go on', item => item.remote.status === 'finished' && !item.remote.continuing, 'to go on there');
+  assert.equal(asked, 1);
+  assert.equal((await rig.find('Go on')).remote.session_id, worker.id, 'the same session goes on');
+  assert.equal(await told(), 1, 'and is told once');
+  await rig.deliver(rig.theirs.api, worker);
+  await rig.settled('Go on', item => item.stage === 'delivered', 'to be delivered');
+});
+
+test('sent out anew to this machine, a late result of the old run stays out of the new work', async t => {
+  const worker = await interrupted('Anew');
+  const old = await rig.find('Anew');
+  const page = await openPanel(t, rig);
+  const actions = (await openTicket(page, old.id)).locator('[data-remote-actions]');
+  await actions.getByRole('button', { name: '重派…' }).waitFor();
+  // Cut off, the old session still commits and hands over: nobody here hears of it yet.
+  rig.line.unplugged = true;
+  await rig.theirs.api(`/sessions/${worker.id}/start`, {});
+  await commit(worker.checkout_path, 'late.txt');
+  await rig.tool(rig.theirs.api, worker.id, 'tendly_report', { state: 'ready', summary: 'A late result' });
+  await until(async () => (await rig.theirs.api(`/sessions/${worker.id}/reports`)).reports.some(report => report.summary === 'A late result'), 20000, 'the late report');
+
+  await actions.getByRole('button', { name: '重派…' }).click();
+  await actions.locator('[data-anew-machine]').selectOption('');
+  await actions.locator('[data-left-there]').waitFor();
+  await actions.getByRole('button', { name: '确认重派' }).click();
+  await rig.settled('Anew', item => !item.machine && item.session_id && item.session_id !== old.session_id && item.stage === 'running', 'to run here');
+  const now = await rig.find('Anew');
+  const local = await rig.mine.api(`/sessions/${now.session_id}`);
+  rig.line.unplugged = false;
+  await until(async () => !['running', 'starting'].includes((await rig.theirs.api(`/sessions/${worker.id}`)).status), 60000, 'the old session to stop');
+  await new Promise(done => setTimeout(done, 3000));
+  const after = await rig.find('Anew');
+  assert.deepEqual([after.stage, after.session_id], ['running', now.session_id]);
+  assert.ok(!existsSync(`${local.checkout_path}/late.txt`));
+  const { reports } = await rig.mine.api(`/sessions/${now.session_id}/reports`);
+  assert.ok(!reports.some(report => report.summary === 'A late result'));
+  await rig.deliver(rig.mine.api, local);
+  await rig.settled('Anew', item => item.stage === 'delivered', 'to be delivered');
+  assert.doesNotMatch(git(rig.here.workspace, 'log', '--format=%s', after.checkout_branch), /late/);
+});
+
+test('sending out anew names the machines, their endpoints and what stays behind', async t => {
+  const worker = await interrupted('Choose');
+  await commit(worker.checkout_path, 'half.txt');
+  await rig.settled('Choose', item => item.remote.head_there && item.remote.head_there !== item.remote.base, 'to say what it committed', 75000);
+  const { id } = await rig.find('Choose');
+  for (const colorScheme of ['light', 'dark']) for (const [size, options] of Object.entries(SIZES)) {
+    const page = await openPanel(t, rig, { ...options, colorScheme });
+    const dialog = await openTicket(page, id), actions = dialog.locator('[data-remote-actions]');
+    await actions.getByRole('button', { name: '重派…' }).click();
+    await until(async () => /Claude there/.test(await actions.locator('[data-anew-endpoint]').innerText()), 15000, 'the endpoints there');
+    assert.equal(await actions.locator('[data-anew-machine]').inputValue(), rig.machine);
+    assert.match(await actions.locator('[data-left-there]').innerText(), /提交/);
+    await actions.locator('[data-left-there]').scrollIntoViewIfNeeded();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    await shoot(page, `anew-${size}-${colorScheme}`);
+    await actions.locator('[data-anew-machine]').selectOption('');
+    await until(async () => /Claude here/.test(await actions.locator('[data-anew-endpoint]').innerText()), 5000, 'the endpoints here');
+  }
+  await rig.mine.api(`/orchestrator/tickets/${id}/cancel`, {});
+});
+
+test('waiting for the person is counted alike before and after the panel is opened', async t => {
+  const count = async () => (await waiting()).waiting;
+  await until(async () => !(await count()), 20000, 'nothing to wait');
+  await interrupted('Counted');
+  assert.equal(await count(), 1, JSON.stringify(await waiting()));
+  const { id } = await rig.find('Counted');
+  const page = await openPanel(t, rig);
+  await openTicket(page, id);
+  assert.equal(await count(), 1);
+  await rig.mine.api(`/orchestrator/tickets/${id}/cancel`, {});
+  await until(async () => !(await count()), 20000, 'it to be settled');
+});
+
+test('a ticket cancelled while its machine is away is cancelled there once it is back', async () => {
+  await rig.plan('Away', { task: BUSY });
+  const worker = await rig.worker('Away');
+  await rig.there.kill();
+  await rig.settled('Away', item => item.remote.reachable === false, 'to be out of reach');
+  await rig.mine.api(`/orchestrator/tickets/${(await rig.find('Away')).id}/cancel`, {});
+  assert.equal((await rig.find('Away')).stage, 'cancelled');
+  assert.ok(existsSync(worker.checkout_path));
+  await rig.there.up();
+  await until(() => !existsSync(worker.checkout_path), 90000, 'its worktree there to go');
+  assert.ok(!['running', 'starting'].includes((await rig.theirs.api(`/sessions/${worker.id}`)).status));
+});

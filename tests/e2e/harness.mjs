@@ -87,13 +87,15 @@ export async function startGateway({ host = '127.0.0.1', server = process.env.TE
     if (child.exitCode === null) { child.kill('SIGTERM'); await Promise.race([exited, new Promise(done => setTimeout(done, 5000))]); }
     if (child.exitCode === null) { child.kill('SIGKILL'); await exited; }
   }
+  /** Ends it as a crash or a power cut does: at once, with nothing said or saved. */
+  async function kill() { if (child.exitCode === null) child.kill('SIGKILL'); await exited; }
   await up();
   return {
     base, home, workspace, token: TOKEN, output,
     /** The same gateway again: its address, its state, and pages left open on it. */
     async restart() { await down(); await up(); },
     /** Its two halves, for what happens while it is away. */
-    down, up,
+    down, up, kill,
     async stop() {
       process.off('exit', orphan);
       await down();
@@ -151,7 +153,7 @@ export async function setLayout(api, root) {
 }
 /** Models for the endpoints below, listed on this machine: a client's default endpoint is on the network. */
 let catalog;
-function modelCatalog() {
+export function modelCatalog() {
   catalog ??= new Promise((done, fail) => {
     const server = createHttpServer((_, response) => response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [{ id: 'fixture-model' }] })));
     server.on('error', fail).listen(0, '127.0.0.1', () => done(`http://127.0.0.1:${server.address().port}`)).unref();

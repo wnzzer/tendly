@@ -111,3 +111,14 @@ change to the panel or to what counts as waiting.
 checks that they overlap neither each other nor the composer, an approval's
 buttons or a dialog's: one pane, a split, a phone, its keyboard and its dialogs,
 light and dark. The measuring is in `toast-trouble.mjs`.
+
+Tickets on another machine run on two paired gateways, each with its own state,
+port and clone. `remote-run.e2e.mjs` carries tickets through (code and report
+come back, a conclusion, a start whose answer is lost, a cancel, a ticket that
+stays here, a machine that is too old), and `remote-recovery.e2e.mjs` kills the
+machine at work with SIGKILL and goes on, sends out anew or cancels.
+`remote-rig.mjs` pairs the two through a small proxy that can be unplugged or
+lose an answer. `TENDLY_E2E_OLD_SERVER` names a build from before tickets ran
+elsewhere for the last case of the first. `remote-ticket.e2e.mjs` checks how
+such tickets look; its lost pairing, unconfirmed message, long absence and failed
+fetch are put into the server's answer. All save pictures to `TENDLY_E2E_SHOTS`.

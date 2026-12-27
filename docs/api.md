@@ -569,6 +569,7 @@ POST   /api/peers/invite               { grant } a one-time invite to this machi
 PUT    /api/peers/{id}                 { grant } what that machine may do here
 DELETE /api/peers/{id}                 unpair, on both sides
 GET    /api/peers/{id}/sessions        its workspaces and sessions
+GET    /api/peers/{id}/endpoints       its endpoints, for a ticket sent there: {endpoints:[{id,name,provider,model,usable,reason}],problem}
 GET    /api/peers/sessions             every paired machine's sessions at once, each with online and problem (the sidebar)
 ANY    /api/machines/:id/*             a call or socket for a session of a paired machine, passed on with this machine's key; needs full control there
 POST   /api/peers/{id}/open            { session_id? } a link to its window, signed in once
@@ -590,6 +591,8 @@ The other side of [the runs below](#tickets-run-for-another-machine): a ticket w
 
 While it waits, `waiting_for` names the machine in `reason`, and its `kind` is `machine` (another ticket is being sent there), `machine_away` (it does not answer), `machine_endpoint` (the endpoint there cannot run it now, for its quota for example), `machine_slots` (no place is free there) or `quota_reserve` (the endpoint there is down to the quota that machine keeps back by its own settings; `endpoint` is then the name of the machine). A full endpoint or its reserve holds up only the tickets for that endpoint. What needs a person is in `blocked`: no workspace there has this repository, the pairing is gone or refuses, or the ticket is no longer one that may be sent (R2 or above, a push target, code without `isolated`). It never starts here instead.
 
+`GET /api/peers/{id}/endpoints` is what the window offers when a ticket is sent out anew. It needs the `spawn` grant there. A machine that is away answers 200 with no endpoints and the reason in `problem`; one that refuses, or is too old to run tickets, is an error.
+
 Tickets carry `remote` once they were sent, in every answer that shows them to the person:
 
 | Field | Meaning |
@@ -608,6 +611,7 @@ Tickets carry `remote` once they were sent, in every answer that shows them to t
 | `endpoint` | `{id,name,provider}` of the endpoint the worker uses there; null from an older version |
 | `session_id`, `can_open` | the worker's session there, and whether this machine has full control and so can open it |
 | `branch`, `base`, `head` | its branch there, the commit it started from, and the last commit fetched to here |
+| `head_there` | the commit the worker is at there, as last heard; other than `head` when it has commits that are not here yet |
 | `fetch_error` | why its newest code could not be fetched; the ticket does not go to review meanwhile |
 | `reason`, `last_turn`, `last_activity_at`, `last_reply`, `approval`, `failure`, `uncommitted` | as in the view below, as text to show |
 | `messages` | `waiting` (not known to have arrived), `taken` (the machine has it, the worker not yet), and `uncertain`: `{message_id,text,error}` of each message it is not known whether the worker got, `text` being how it begins. Such a one is never sent again by itself; `continue` with `resend` sends it as a new one |
@@ -619,6 +623,7 @@ Which workspace: only one that shares history with this repository will do, what
 - Reports are taken once each, by run and number; one that is here already fetches no code and starts no acceptance again. A `check` or `command` in one is shown and never run here.
 - The machine is told to clean up once the ticket is delivered and its reviews have ended, or it is cancelled. If it is away, that is kept and done later. Commits it made after the delivery are put on a branch `tendly/late-<run>` first. So is a result that arrives while the ticket is being delivered; its report is then kept as `progress` and says so.
 - Nothing goes on, is sent out anew or is started here by itself after an interruption or a loss of contact; see [When it does not simply go on](#when-it-does-not-simply-go-on).
+- `waiting` of `GET /api/orchestrator/brains` counts such a ticket by how its run stands, whether or not the super agent's panel is open: once when it is `lost`, `refused`, `interrupted` or has an `uncertain` message, and not for these while a decided `continue` is on its way or the machine is only away. Any other counts by the rules for a ticket here.
 - In `ticket_sessions` the stand-in's entry alone has `ticket_id`, `requirement_id`, `machine` and `machine_name`: opening it opens the ticket.
 - The stand-in cannot be started, restarted or given a terminal (409), nor deleted before the machine has cleaned up. Messages to it go to the worker there.
 - Until the machine has cleaned up, the ticket's worktree and branch stay: `worktrees/remove`, `task/merge`, `task/close` (for any session in that worktree), `branches/rename` and `branches/delete` answer 409, and the clean-ups leave both out. If the worktree is lost all the same, acceptance and review fail and say so; they never look at the workspace directory instead.

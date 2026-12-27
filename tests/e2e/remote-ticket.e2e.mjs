@@ -2,8 +2,9 @@
 // paired and a real ticket goes from one to the other: it runs, asks for
 // approval, opens in a tab here, is out of reach while that machine is down,
 // comes back and is handed over. What two gateways on one computer cannot be
-// brought to in reasonable time (a lost pairing, a message nobody knows the
-// fate of) is that same ticket with other fields in the server's answer.
+// brought to in reasonable time (a lost pairing, half an hour out of reach, a
+// message nobody knows the fate of) is that same ticket with other fields in
+// the server's answer. One interrupted for real is in remote-recovery.e2e.mjs.
 //
 // TENDLY_E2E_SHOTS=/some/dir also saves a picture of each state, on a desktop
 // and a phone.
@@ -181,17 +182,19 @@ test('its details say where it runs, which workspace was taken and that it is ju
 const STATES = {
   approval: [{ status: 'waiting_for_approval', message: 'Waiting for approval on studio' }, /在 studio 上等待批准/, { activity: 'waiting_for_approval' }],
   away: [{ status: 'running', reachable: false, problem: 'connection refused', updated_at: new Date(Date.now() - 12 * 60_000).toISOString() }, /联系不上 studio · 最后更新 12 分钟前/],
-  interrupted: [{ status: 'interrupted', reason: 'restarted' }, /被中断/, { activity: 'stopped' }],
-  uncertain: [{ status: 'running', messages: { waiting: 0, taken: 0, uncertain: [{ message_id: 'm', error: 'timed out' }] } }, /不确定对方（studio）是否收到上一条消息，不会自动重发/],
+  interrupted: [{ status: 'interrupted', reason: 'restarted', can_continue: true }, /被中断/, { activity: 'stopped' }],
+  uncertain: [{ status: 'running', messages: { waiting: 0, taken: 0, uncertain: [{ message_id: 'm', text: 'Use the new column names', error: 'timed out' }] }, can_continue: true }, /不确定对方（studio）是否收到上一条消息，不会自动重发/],
   lost: [{ status: 'lost', reachable: false, problem: 'this machine was paired anew' }, /与 studio 失联|与该机器失联/, { activity: 'stopped' }],
+  longaway: [{ status: 'running', reachable: false, long_away: true, problem: 'studio cannot be reached', updated_at: new Date(Date.now() - 50 * 60_000).toISOString() }, /联系不上 studio · 最后更新 50 分钟前/],
+  strange: [{ status: 'running', reachable: false, problem: 'the frobnicator is wedged' }, /联系不上 studio/],
   fetch: [{ status: 'finished', fetch_error: 'no space left on device' }, /结果还没从 studio 取回|取回/],
   unknown: [{ status: 'teleported', message: 'Doing something new on studio' }, /Doing something new on studio/],
   markup: [{ status: 'teleported', message: '<img src=x onerror=alert(1)> <b>bold</b>' }, /<img src=x onerror=alert\(1\)> <b>bold<\/b>/],
 };
-const TITLES = { approval: 'Waits for approval', away: 'Out of reach', interrupted: 'Interrupted', uncertain: 'Message not confirmed', lost: 'Paired anew', fetch: 'Result not here', unknown: 'A newer state', markup: 'Text, not markup', long: 'A machine with a long name and a long title that does not fit', queued: 'Waits for the machine', slots: 'Waits for a slot', blocked: 'Cannot be sent' };
+const TITLES = { approval: 'Waits for approval', away: 'Out of reach', interrupted: 'Interrupted', uncertain: 'Message not confirmed', lost: 'Paired anew', longaway: 'Out of reach for long', strange: 'An unknown reason', fetch: 'Result not here', unknown: 'A newer state', markup: 'Text, not markup', long: 'A machine with a long name and a long title that does not fit', queued: 'Waits for the machine', slots: 'Waits for a slot', blocked: 'Cannot be sent' };
 const gallery = items => {
   const real = items.find(item => item.key === 'R1'), local = items.find(item => item.key === 'L1');
-  const made = (name, changes) => ({ ...real, id: `state-${name}`, key: name.toUpperCase().slice(0, 4), title: TITLES[name], stage: 'running', ...changes });
+  const made = (name, changes) => ({ ...real, id: `state-${name}`, key: name.toUpperCase().slice(0, 4), title: TITLES[name], stage: 'running', stall: null, ...changes });
   const rows = Object.entries(STATES).map(([name, [remote, , changes]]) => made(name, { ...changes, remote: { ...real.remote, message: 'AN ENGLISH SENTENCE', ...remote } }));
   const queued = { stage: 'queued', remote: null, session_id: null, activity: null };
   return [
@@ -218,6 +221,17 @@ test('each state is said in the page\'s language, fits, and offers nothing that 
     assert.match(await said(page, 'state-queued'), /等 studio：那边没有空位/);
     assert.match(await said(page, 'state-slots'), /3\/3.*其中 2 个是其他机器派来的/);
     assert.match(await said(page, 'state-blocked'), /studio 上没有包含这个仓库的工作区/);
+    // State first, machine after it; the machines end at one line, unless a button follows.
+    const ends = await page.locator('.orch-drawer .tr-line:has(.run-machine)').evaluateAll(lines => lines
+      .filter(line => !/选择下一步/.test(line.innerText))
+      .map(line => {
+        const machine = line.querySelector('.run-machine').getBoundingClientRect();
+        const states = [...line.querySelectorAll('.tr-st, .run-what, .run-time')].filter(state => state.getClientRects().length);
+        return { end: Math.round(machine.right), before: states.every(state => state.getBoundingClientRect().right <= machine.left + 1) };
+      }));
+    assert.ok(ends.length > 2);
+    assert.ok(ends.every(row => row.before), JSON.stringify(ends));
+    assert.ok(Math.max(...ends.map(row => row.end)) - Math.min(...ends.map(row => row.end)) <= 1, JSON.stringify(ends));
     // A long name is cut, and whole in the hover.
     const long = rowOf(page, 'state-long').locator('.run-machine > span');
     assert.equal(await long.evaluate(name => name.scrollWidth > name.clientWidth), true);
@@ -233,16 +247,34 @@ test('each state is said in the page\'s language, fits, and offers nothing that 
 test('the details of what went wrong there say why, and what was left behind', async t => {
   const kept = { reason: 'uncommitted_changes', message: 'It has uncommitted changes', files: ['src/orders.ts', 'src/export.ts'] };
   const change = items => gallery(items).map(item => item.id === 'state-away' || item.id === 'state-lost' ? { ...item, remote: { ...item.remote, kept } } : item);
-  for (const [size, options] of Object.entries(SIZES)) {
-    const page = await open(t, options, { change });
+  /** What each says, and what the person can do about it. */
+  const cases = {
+    approval: [/请到 studio 上批准/, []],
+    away: [/那边没有应答/, []],
+    strange: [/原文/, []],
+    longaway: [/那边没有应答/, ['重派…', '取消工单']],
+    fetch: [/磁盘已满/, []],
+    interrupted: [/不会自动继续/, ['继续', '重派…']],
+    uncertain: [/Use the new column names/, ['重新发送', '重派…']],
+    lost: [/失联.*有未提交的改动 · src\/orders\.ts/s, ['重派…', '取消工单']],
+  };
+  for (const [size, options] of Object.entries(SIZES)) for (const colorScheme of ['light', 'dark']) {
+    const page = await open(t, { ...options, colorScheme }, { change });
     await panel(page);
-    for (const [name, expected] of Object.entries({
-      approval: /请到 studio 上批准/, away: /connection refused/, fetch: /no space left on device/, interrupted: /不会自动继续/, lost: /失联.*有未提交的改动 · src\/orders\.ts/s,
-    })) {
+    for (const [name, [expected, buttons]] of Object.entries(cases)) {
       const dialog = await details(page, `state-${name}`);
-      assert.match(await dialog.locator('[data-there]').innerText(), expected, name);
+      const text = await dialog.locator('[data-there]').innerText();
+      assert.match(text, expected, name);
+      // The server's own words are not shown as they are; unknown ones are folded.
+      assert.doesNotMatch(text, /paired anew|cannot be reached|connection refused|no space left|timed out|frobnicator/, name);
+      assert.deepEqual(await dialog.locator('[data-remote-actions] button').allInnerTexts(), buttons, name);
+      if (name === 'strange') {
+        await dialog.locator('.machine-why summary').click();
+        assert.match(await dialog.locator('.machine-why pre').innerText(), /^the frobnicator is wedged$/);
+      }
+      if (buttons.length) await dialog.locator('[data-remote-actions]').scrollIntoViewIfNeeded();
       await tidy(page, `${name} ${size}`);
-      await shoot(page, `details-${name}-${size}`);
+      await shoot(page, `details-${name}-${size}-${colorScheme}`);
       await page.keyboard.press('Escape');
       await dialog.waitFor({ state: 'hidden' });
     }
@@ -292,7 +324,8 @@ test('a paired machine says how many tickets run there and whether it takes them
     await page.goto(here.base + '/settings/machines');
     await page.locator('.machine-row').nth(2).waitFor();
     const text = await page.locator('.machines-page').innerText();
-    for (const why of [/版本过旧/, /只允许查看/, /不能接工单.*联系不上/]) assert.match(text, why);
+    for (const why of [/版本过旧/, /只允许查看/, /不能接工单.*联系不上/, /那边没有应答/]) assert.match(text, why);
+    assert.doesNotMatch(text, /connection refused/);
     await tidy(page, size);
     await shoot(page, `machines-reasons-${size}`);
   }
@@ -345,6 +378,9 @@ test('while the other machine is down its tab says so, keeps what it showed, and
     const banner = page.locator('.remote-pane-down');
     await banner.waitFor({ timeout: 30000 });
     assert.match(await banner.innerText(), /联系不上 studio/);
+    assert.match(await banner.innerText(), /那边没有应答/);
+    // The sidebar says the same, without waiting for its own next look.
+    if (size === 'desktop') await page.locator('.other-machine[data-machine="studio"] .other-machine-dot.offline').waitFor({ timeout: 5000 });
     assert.ok(await page.locator('.remote-pane .chat-messages, .remote-pane .chat-log, .remote-pane textarea').count());
     await tidy(page, size);
     await shoot(page, `disconnected-${size}`);
@@ -355,6 +391,7 @@ test('while the other machine is down its tab says so, keeps what it showed, and
   for (const [, page] of pages) await page.locator('.remote-pane-down').waitFor({ state: 'detached', timeout: 30000 });
   // It can be talked to again, without a reload.
   const [, page] = pages[0];
+  await page.locator('.other-machine[data-machine="studio"] .other-machine-dot.online').waitFor({ timeout: 5000 });
   const input = page.locator('.remote-pane textarea[data-pane-input]');
   await input.click(); await input.fill('are you back');
   await page.locator('.remote-pane button.chat-send:not(.chat-stop):not([disabled])').click({ timeout: 20000 });
