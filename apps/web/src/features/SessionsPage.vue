@@ -9,6 +9,7 @@ import { filterSessionList, isEphemeralSession, isSessionArchived } from "./sess
 import type { SessionArchiveFilter, SessionEphemeralFilter } from "./session-list";
 import { invertSelection, selectRange } from "./session-selection";
 import { isBrain, ticketMarks } from "./orchestrator";
+import { standInMachine } from "./ticket-remote";
 import PageShell from "./PageShell.vue";
 import RowMore from "./RowMore.vue";
 import SessionBadge from "./SessionBadge.vue";
@@ -282,7 +283,9 @@ const menuItems = (session: Session) =>
       open: () => emit("openSession", session),
       info: () => (infoId.value = session.id),
       rename: () => emit("renameRequest", session.id),
-      environment: () => emit("sessionEnvironment", session.id),
+      environment: ticketMarks.value.get(session.id)?.machine
+        ? undefined
+        : () => emit("sessionEnvironment", session.id),
       keep: () => emit("keepSession", session),
       archive: archived => emit("archiveSession", session, archived),
       remove: () => emit("deleteSessions", [session]),
@@ -294,6 +297,11 @@ const menuItems = (session: Session) =>
     },
     t,
   );
+/** The machine its worker is really on, of a session that only stands in for it. */
+const onMachine = (session: Session) => {
+  const mark = ticketMarks.value.get(session.id);
+  return mark?.machine ? standInMachine(mark, t) : "";
+};
 const infoId = ref<string>();
 const infoSession = computed(() => props.sessions.find(session => session.id === infoId.value));
 /**
@@ -518,7 +526,7 @@ function relative(at?: string | null) {
                           : ticketMarks.get(entry.session.id)!.role === "verifier"
                             ? ` · ${t("Acceptance session")}`
                             : ""
-                      }}</span
+                      }}{{ onMachine(entry.session) && ` · ${onMachine(entry.session)}` }}</span
                     ></template
                   ><template v-if="isEphemeralSession(entry.session)"> · {{ t("Temporary") }}</template
                   ><template v-if="isSessionArchived(entry.session)"> · {{ t("Archived") }}</template></small
@@ -531,6 +539,7 @@ function relative(at?: string | null) {
             <span role="cell"
               ><span v-if="doing(entry.session)" class="status-pill"
                 ><Spinner :size="11" />{{ doing(entry.session) }}</span
+              ><span v-else-if="onMachine(entry.session)" class="status-pill">{{ t("On another machine") }}</span
               ><span v-else :class="['status-pill', sessionState(entry.session)]" :title="stateHint(entry.session)"
                 ><SessionBadge inline :session="entry.session" />{{ t(STATE_LABEL[sessionState(entry.session)]) }}</span
               ></span

@@ -33,12 +33,24 @@ import {
   ticketStatus,
   ticketStatusText,
   reviewWaiting,
+  heldText,
   waitingText,
   type ProgressNote,
   type Ticket,
   type TicketConfiguration,
 } from "./orchestrator";
 import { ticketExecutor } from "./ticket-executor";
+import {
+  isRemoteTicket,
+  keptText,
+  lastHeard,
+  machineName,
+  openHint,
+  remoteDetail,
+  remoteKind,
+  remoteText,
+  workspaceChoice,
+} from "./ticket-remote";
 import type { TicketTokens } from "./ticket-run";
 import TicketRunChip from "./TicketRunChip.vue";
 
@@ -69,7 +81,11 @@ const emit = defineEmits<{
 const { t } = useI18n();
 const dialog = ref<HTMLDialogElement>();
 const modelChip = ref<InstanceType<typeof ChatModelChip>>();
-const editable = computed(() => props.ticket.stage === "draft" || props.ticket.stage === "queued");
+const elsewhere = computed(() => isRemoteTicket(props.ticket));
+// The endpoints here do not run a ticket of another machine.
+const editable = computed(
+  () => !elsewhere.value && (props.ticket.stage === "draft" || props.ticket.stage === "queued"),
+);
 const configuring = computed(() => editable.value || props.restarting);
 const endpoint = ref(
   props.destinations.some(profile => profile.id === props.ticket.endpoint_id) ? (props.ticket.endpoint_id ?? "") : "",
@@ -167,17 +183,24 @@ const executor = computed(() => ticketExecutor(props.ticket, props.profiles, t))
 const conditions = computed(() => acceptanceSummary(props.ticket.acceptance));
 const acceptance = computed(() => ticketAcceptanceActions(props.ticket));
 /** Worker exited or disappeared: one-click restart on its current configuration leads. */
-const restartNowFirst = computed(() => props.ticket.stage === "running" && props.ticket.stall?.kind === "exited");
+const restartNowFirst = computed(
+  () => !elsewhere.value && props.ticket.stage === "running" && props.ticket.stall?.kind === "exited",
+);
 /** Running on a worker that stopped or ran short: moving it is what to do, so it is the one loud button. */
 const restartFirst = computed(
   () =>
+    !elsewhere.value &&
     !restartNowFirst.value &&
     ["stuck", "reserve"].includes(ticketAttention(props.ticket)?.kind ?? "") &&
     props.ticket.stage === "running",
 );
-const restartInMenu = computed(() => props.ticket.stage === "running" && !restartFirst.value);
+const restartInMenu = computed(() => !elsewhere.value && props.ticket.stage === "running" && !restartFirst.value);
 const restartNowInMenu = computed(
-  () => props.ticket.stage === "running" && !restartNowFirst.value && ticketAttention(props.ticket)?.kind === "stuck",
+  () =>
+    !elsewhere.value &&
+    props.ticket.stage === "running" &&
+    !restartNowFirst.value &&
+    ticketAttention(props.ticket)?.kind === "stuck",
 );
 const hasMenu = computed(
   () =>
@@ -203,8 +226,8 @@ const notes = computed(() => {
     !reserve?.message && reserve?.unknown ? t("Quota unknown") : "",
   ].filter(Boolean);
   const said: { text: string; original?: string }[] = [
-    plain(server(ticket.start_error)),
-    plain(ticket.stage === "queued" && ticket.waiting_for ? waitingText(ticket.waiting_for, t) : ""),
+    plain(heldText(ticket, ticket.start_error, t)),
+    plain(ticket.stage === "queued" && ticket.waiting_for ? waitingText(ticket.waiting_for, t, ticket) : ""),
     plain(slotWait ? waitingText(slotWait, t) : ""),
     stalled(ticket.stall?.pending_failover ? ticket.stall.reason : ""),
     plain(server(ticket.stall?.pending_failover ? ticket.blocked : "")),
@@ -222,8 +245,32 @@ const notes = computed(() => {
     plain(ticket.effort_ignored ? t("The worker ignored the requested thinking depth.") : ""),
     ...(ticket.stall_recoveries ?? []).map(recovery => plain(recoveryText(recovery, t))),
   ];
-  // Once each, by what it says.
-  return said.filter((note, index) => note.text && said.findIndex(other => other.text === note.text) === index);
+  // Once each, by what it says; how it stands on another machine is the section below.
+  const below = ticket.remote ? remoteText(ticket, t) : "";
+  return said.filter(
+    (note, index) => note.text && note.text !== below && said.findIndex(other => other.text === note.text) === index,
+  );
+});
+/** Where it runs, when that is another machine: how it stands there, and what this machine can do about it. */
+const there = computed(() => {
+  const ticket = props.ticket;
+  if (!elsewhere.value) return undefined;
+  const run = ticket.remote ?? undefined;
+  const kind = run && remoteKind(run);
+  return {
+    machine: machineName(ticket, t),
+    status: remoteText(ticket, t, props.now) || t("Not sent there yet"),
+    detail: run ? remoteDetail(run) : "",
+    heard: run ? lastHeard(run.updated_at, t, props.now) : "",
+    heardAt: run?.updated_at ? new Date(run.updated_at).toLocaleString() : "",
+    workspace: run?.workspace ?? undefined,
+    choice: workspaceChoice(ticket, t),
+    opens: !!run?.can_open && !!run.session_id,
+    hint: openHint(ticket, t),
+    kept: keptText(ticket, t),
+    interrupted: kind === "interrupted" && ticket.stage === "running",
+    code: ticket.deliverable !== "conclusion",
+  };
 });
 /** One quiet list of label and value; what is empty is left out. */
 const properties = computed(() => {
@@ -380,11 +427,11 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
         <TicketRunChip class="td-run" :ticket="ticket" :tokens="tokens" />
         <span class="td-tools">
           <button
-            v-if="ticket.session_id"
+            v-if="there ? there.opens : ticket.session_id"
             type="button"
             class="td-icon"
-            :title="t('Worker session')"
-            :aria-label="t('Worker session')"
+            :title="t(there ? 'Open its session there' : 'Worker session')"
+            :aria-label="t(there ? 'Open its session there' : 'Worker session')"
             @click="emit('openWorker')"
           >
             <Icon name="terminal" :size="15" />
@@ -479,10 +526,52 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
     </header>
 
     <div class="td-body" @scroll.passive="scrolled = ($event.target as HTMLElement).scrollTop > 0">
+      <section v-if="there" class="td-sec" data-there>
+        <h3>
+          {{ t("On another machine") }}<span :title="there.heardAt">{{ there.heard }}</span>
+        </h3>
+        <dl class="td-props">
+          <dt>{{ t("Machine") }}</dt>
+          <dd>{{ there.machine }}</dd>
+          <dt>{{ t("State there") }}</dt>
+          <dd>
+            {{ there.status }}
+            <p v-if="there.detail" class="td-there-note td-there-detail">{{ there.detail }}</p>
+          </dd>
+          <template v-if="there.workspace">
+            <dt>{{ t("Workspace there") }}</dt>
+            <dd>
+              {{ there.workspace.name }}
+              <p v-if="there.workspace.path" class="td-there-note td-mono">{{ there.workspace.path }}</p>
+              <p v-if="there.choice" class="td-there-note">{{ there.choice }}</p>
+            </dd>
+          </template>
+          <template v-if="there.opens || there.hint">
+            <dt>{{ t("Session there") }}</dt>
+            <dd>
+              <button v-if="there.opens" type="button" class="small-button td-there-open" @click="emit('openWorker')">
+                {{ t("Open its session there") }}
+              </button>
+              <p v-else class="td-there-hint">{{ there.hint }}</p>
+            </dd>
+          </template>
+          <template v-if="there.kept">
+            <dt>{{ t("Left there") }}</dt>
+            <dd class="td-there-note">{{ there.kept }}</dd>
+          </template>
+        </dl>
+        <!-- Whether an interrupted run goes on or is sent out anew is the person's to say. The server has no
+             call for either yet: the two buttons go in here. -->
+        <div v-if="there.interrupted && $slots.interrupted" class="td-there-actions"><slot name="interrupted" /></div>
+      </section>
+
       <section v-if="ticket.acceptance.length || asking" class="td-sec">
         <h3 v-if="ticket.acceptance.length">
           {{ t("Acceptance conditions") }}<span>{{ conditions.met }}/{{ conditions.total }}</span>
         </h3>
+        <p v-if="there?.code" class="td-there-note" data-code-from>
+          {{ t("Code from {machine}, checked on this machine", { machine: there.machine }) }}
+        </p>
         <div class="td-checklist"><slot name="acceptance" /></div>
       </section>
 
@@ -597,7 +686,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
           </p>
         </form>
         <dl class="td-props">
-          <template v-if="!configuring && ticket.provider === 'codex' && ticket.session_id">
+          <template v-if="!there && !configuring && ticket.provider === 'codex' && ticket.session_id">
             <dt>{{ t("Speed") }}</dt>
             <dd><CodexSpeed :ticket-id="ticket.id" :session-id="ticket.session_id" :refresh="speedRefresh" /></dd>
           </template>
@@ -635,7 +724,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
             </dd>
           </template>
           <template v-if="checkout">
-            <dt>{{ t("Workspace") }}</dt>
+            <dt>{{ t(there ? "Worktree here" : "Workspace") }}</dt>
             <dd class="td-path" :title="checkout">
               <span class="td-path-head">{{ path.head }}</span><span v-if="path.tail" class="td-path-tail">{{
                 path.tail
@@ -951,6 +1040,25 @@ h3 span {
   line-height: 1.7;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.td-there-note,
+.td-there-hint {
+  margin: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.td-there-note {
+  font-size: var(--text-xs);
+  white-space: pre-line;
+}
+/* A quiet button has no edge to line up by: its words do, with the values above it. */
+.td-there-open {
+  margin: -6px 0 -6px -9px;
+}
+.td-there-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
 }
 .td-soft {
   color: var(--ink-soft);

@@ -1,0 +1,317 @@
+/**
+ * A ticket whose worker is on a paired machine (`machine`, docs/api.md "Tickets
+ * sent to another machine"): how it stands there, in the page's language.
+ *
+ * The server says it whole in `remote.message`, in English. The page words it
+ * from the fields instead, in the same order of what matters most, and falls
+ * back to that sentence only for a status it does not know. What came from the
+ * other machine is text, never markup.
+ */
+import type { Ticket, TicketTone, Waiting } from "./orchestrator";
+
+type Translate = (source: string, values?: Record<string, string>) => string;
+
+export interface TicketRemote {
+  run_id: string;
+  machine_id: string;
+  machine_name: string;
+  state: "placing" | "starting" | "running" | "closing" | "closed";
+  /** What that machine said last; a newer server may say one not known here. */
+  status: string;
+  /** All of it in an English sentence. */
+  message: string;
+  activity?: string;
+  reachable: boolean;
+  /** Why it did not answer, or what it refused with. */
+  problem?: string | null;
+  /** When it last answered. */
+  updated_at?: string | null;
+  workspace?: { id: string; name: string; path?: string } | null;
+  other_workspaces?: { id: string; name: string; path?: string }[] | null;
+  workspace_note?: string | null;
+  session_id?: string | null;
+  /** This machine has full control there, so the session opens here. */
+  can_open?: boolean;
+  branch?: string | null;
+  base?: string | null;
+  head?: string | null;
+  fetch_error?: string | null;
+  reason?: string | null;
+  last_activity_at?: string | null;
+  last_reply?: string | null;
+  approval?: { kind?: string; count?: number } | null;
+  failure?: { kind?: string; message?: string } | null;
+  messages?: { waiting: number; taken: number; uncertain: { message_id: string; error?: string | null }[] } | null;
+  acknowledged?: boolean;
+  kept?: { reason?: string; message?: string; files?: string[] } | null;
+}
+type Remote = Pick<Ticket, "machine" | "machine_name" | "remote">;
+
+/** Whether it is worked on elsewhere: a local ticket's page and row say nothing of machines. */
+export const isRemoteTicket = (ticket: Pick<Ticket, "machine">) => !!ticket.machine;
+
+/** What the machine is called; one no longer paired keeps the name its run was sent under. */
+export const machineName = (ticket: Remote, t: Translate): string =>
+  ticket.machine_name || ticket.remote?.machine_name || t("a machine no longer paired");
+
+/** The same for the mark of a session that stands in for a worker there. */
+export const standInMachine = (mark: { machine_name?: string | null }, t: Translate): string =>
+  mark.machine_name || t("a machine no longer paired");
+
+export type RemoteKind =
+  | "lost"
+  | "closed"
+  | "away"
+  | "fetch"
+  | "uncertain"
+  | "placing"
+  | "starting"
+  | "closing"
+  | "running"
+  | "approval"
+  | "question"
+  | "interrupted"
+  | "undelivered"
+  | "start_failed"
+  | "cancelled"
+  | "failed"
+  | "finished"
+  | "unknown";
+
+/** Which of the things that may be true at once is the one to say: the server's own order. */
+export function remoteKind(remote: TicketRemote): RemoteKind {
+  if (remote.status === "lost") return "lost";
+  if (remote.state === "closed") return "closed";
+  if (!remote.reachable) return "away";
+  if (remote.fetch_error) return "fetch";
+  if (remote.messages?.uncertain.length || remote.status === "delivery_uncertain") return "uncertain";
+  if (remote.state === "placing" || remote.state === "starting" || remote.state === "closing") return remote.state;
+  switch (remote.status) {
+    case "received":
+    case "starting":
+      return "starting";
+    case "running":
+      return "running";
+    case "waiting_for_approval":
+      return "approval";
+    case "waiting_for_answer":
+      return "question";
+    case "interrupted":
+    case "start_failed":
+    case "cancelled":
+      return remote.status;
+    case "delivery_failed":
+      return "undelivered";
+    case "finished":
+      return remote.failure ? "failed" : "finished";
+    default:
+      return "unknown";
+  }
+}
+
+/** The word for a row and the details' head, a text key. Those left out read as any ticket does. */
+const WORD: Partial<Record<RemoteKind, { label: string; tone: TicketTone }>> = {
+  lost: { label: "Contact lost", tone: "danger" },
+  away: { label: "Out of reach", tone: "wait" },
+  fetch: { label: "Result not here yet", tone: "wait" },
+  uncertain: { label: "Message not confirmed", tone: "wait" },
+  approval: { label: "Waits for approval", tone: "wait" },
+  interrupted: { label: "Interrupted", tone: "danger" },
+  undelivered: { label: "Message not delivered", tone: "wait" },
+  start_failed: { label: "Could not start", tone: "danger" },
+  failed: { label: "Stopped with an error", tone: "danger" },
+  unknown: { label: "Unrecognised state", tone: "wait" },
+};
+/** The person decides what comes next: nothing goes on by itself. */
+const YOURS: readonly RemoteKind[] = ["lost", "uncertain", "interrupted"];
+
+/** How it stands there, when that is not what an ordinary running ticket says. Over tickets say nothing of it. */
+export function remoteTrouble(ticket: Pick<Ticket, "machine" | "remote" | "stage">) {
+  const remote = ticket.machine ? ticket.remote : undefined;
+  if (!remote || (ticket.stage !== "running" && ticket.stage !== "review")) return undefined;
+  const kind = remoteKind(remote);
+  // Handed over: that its worker rests or cannot be asked just now holds up nothing here.
+  if (ticket.stage === "review" && !["lost", "away", "fetch", "uncertain", "approval", "interrupted"].includes(kind))
+    return undefined;
+  const word = WORD[kind];
+  return word && { kind, ...word, yours: ticket.stage === "running" && YOURS.includes(kind) };
+}
+
+/** Nothing said about its turn holds while the machine cannot be asked. */
+export const remoteSilent = (ticket: Pick<Ticket, "machine" | "remote">) =>
+  !!ticket.machine && !!ticket.remote && ["lost", "away"].includes(remoteKind(ticket.remote));
+
+const INTERRUPTED: Record<string, string> = {
+  restarted: "Tendly there was restarted",
+  client_exited: "its client exited",
+  turn_interrupted: "its turn was stopped there",
+  session_deleted: "its session there was deleted",
+};
+
+/** When it last answered, for beside what may have changed since. */
+export function lastHeard(time: string | null | undefined, t: Translate, now: number): string {
+  if (!time) return t("never answered");
+  const minutes = Math.max(0, Math.floor((now - Date.parse(time)) / 60_000));
+  if (minutes < 1) return t("updated just now");
+  if (minutes < 60) return t("last updated {n} min ago", { n: String(minutes) });
+  if (minutes < 24 * 60) return t("last updated {n} h ago", { n: String(Math.floor(minutes / 60)) });
+  return t("last updated {n} d ago", { n: String(Math.floor(minutes / 1440)) });
+}
+
+/** How the run stands, in a sentence that names the machine. */
+export function remoteText(ticket: Remote, t: Translate, now = Date.now()): string {
+  const remote = ticket.remote;
+  if (!remote) return "";
+  const machine = machineName(ticket, t);
+  switch (remoteKind(remote)) {
+    case "lost":
+      return t("Lost touch with {machine}. What the worker did stays there; nothing was started here.", { machine });
+    case "closed":
+      return t("Finished on {machine}", { machine });
+    case "away":
+      return `${t("{machine} is out of reach", { machine })} · ${lastHeard(remote.updated_at, t, now)}`;
+    case "fetch":
+      return t("The result is not fetched from {machine} yet", { machine });
+    case "uncertain":
+      return t("Not sure {machine} got the last message. It is not sent again by itself.", { machine });
+    case "placing":
+      return t("Waiting to start on {machine}", { machine });
+    case "starting":
+      return t("Starting on {machine}", { machine });
+    case "closing":
+      return t("Waiting for {machine} to clean up", { machine });
+    case "running":
+      return t("Running on {machine}", { machine });
+    case "approval":
+      return t("Waiting for approval on {machine}", { machine });
+    case "question":
+      return t("The worker on {machine} waits for an answer", { machine });
+    case "interrupted": {
+      const why = INTERRUPTED[remote.reason ?? ""];
+      return why
+        ? t("Interrupted on {machine}: {why}. It does not go on by itself.", { machine, why: t(why) })
+        : t("Interrupted on {machine}. It does not go on by itself.", { machine });
+    }
+    case "undelivered":
+      return t("The worker on {machine} could not take the message; it is sent again", { machine });
+    case "start_failed":
+      return t("It could not start on {machine}", { machine });
+    case "cancelled":
+      return t("Cancelled on {machine}", { machine });
+    case "failed":
+      return t("The worker on {machine} stopped with an error", { machine });
+    case "finished":
+      return t("The worker on {machine} ended its turn", { machine });
+    default:
+      return remote.message || t("{machine} reports a state this version does not know", { machine });
+  }
+}
+
+/** What the machine, or fetching from it, says is wrong: its own words, shown as they are. */
+export function remoteDetail(remote: TicketRemote): string {
+  const kind = remoteKind(remote);
+  if (kind === "lost" || kind === "away") return remote.problem ?? "";
+  if (kind === "fetch") return remote.fetch_error ?? "";
+  if (kind === "failed") return remote.failure?.message ?? "";
+  if (kind === "uncertain") return remote.messages?.uncertain.at(-1)?.error ?? "";
+  return "";
+}
+
+/** The line under its row: only what is out of the ordinary, and where an approval is decided. */
+export const remoteNote = (ticket: Ticket, t: Translate, now = Date.now()): string =>
+  remoteTrouble(ticket) ? remoteText(ticket, t, now) : "";
+
+const KEPT: Record<string, string> = {
+  uncommitted_changes: "it has changes that were not committed",
+  ignored_files: "it has files git ignores",
+  hidden_changes: "it has changes git was told not to show",
+  other_commits: "it has commits that are not here",
+  in_use: "it is in use",
+  unknown_worktree: "it is not known to be the one made for this ticket",
+  busy: "something else was working in it",
+  changed: "it changed while it was being cleaned up",
+  workspace_gone: "its workspace is gone",
+  failed: "deleting it failed",
+  not_fetched: "its last commits could not be taken over",
+  lost: "contact was lost before it could clean up",
+};
+/** What was left on the machine and why, in one line. */
+export function keptText(ticket: Remote, t: Translate): string {
+  const kept = ticket.remote?.kept;
+  if (!kept) return "";
+  const why = KEPT[kept.reason ?? ""] ? t(KEPT[kept.reason!]!) : (kept.message ?? "");
+  const line = t("The work directory was kept on {machine}", { machine: machineName(ticket, t) });
+  const files = kept.files ?? [];
+  const named = files.slice(0, 3).join(", ") + (files.length > 3 ? " …" : "");
+  return [why ? t("{what}: {why}", { what: line, why }) : line, named].filter(Boolean).join(" · ");
+}
+
+/** Which of several workspaces there it runs in, and by what rule; nothing where there was no choice. */
+export function workspaceChoice(ticket: Remote, t: Translate): string {
+  const others = ticket.remote?.other_workspaces ?? [];
+  if (!others.length) return "";
+  return t(
+    "{n} workspaces there have this repository. This one was chosen for having the starting commit and most of the same history. Others: {names}",
+    { n: String(others.length + 1), names: others.map(other => other.name).join(", ") },
+  );
+}
+
+/** Where its approvals and its conversation are, when they do not open here. */
+export function openHint(ticket: Remote, t: Translate): string {
+  const remote = ticket.remote;
+  if (!remote || remote.can_open || !remote.session_id || remote.state === "closed") return "";
+  // Another grant does not bring back a run that machine no longer ties to this one.
+  if (remoteKind(remote) === "lost") return "";
+  const machine = machineName(ticket, t);
+  return remoteKind(remote) === "approval"
+    ? t(
+        "Decide it on {machine}. To do that from here, choose Full control for this machine in Settings → Machines there.",
+        {
+          machine,
+        },
+      )
+    : t(
+        "Its session opens on {machine} only. To open it here, choose Full control for this machine in Settings → Machines there.",
+        {
+          machine,
+        },
+      );
+}
+
+/** What a queued ticket waits for of its machine; undefined for the waits any ticket has. */
+export function machineWaiting(waiting: Pick<Waiting, "kind">, machine: string, t: Translate): string | undefined {
+  switch (waiting.kind) {
+    case "machine":
+      return t("Waiting for {machine}: another ticket is being sent there", { machine });
+    case "machine_away":
+      return t("Waiting for {machine}: it is out of reach", { machine });
+    case "machine_endpoint":
+      return t("Waiting for {machine}: the endpoint there cannot run it now", { machine });
+    case "machine_slots":
+      return t("Waiting for {machine}: no slot is free there", { machine });
+    default:
+      return undefined;
+  }
+}
+
+/** Fixed sentences about a machine, whose name leads or is inside: looked up with the name taken out. */
+const HELD: readonly (readonly [RegExp, string])[] = [
+  [
+    /^(.+) has no workspace with this repository\. Add the repository there as a workspace first; it is not cloned for you\.$/,
+    "{machine} has no workspace with this repository. Add the repository there as a workspace first; it is not cloned for you.",
+  ],
+  [
+    /^(.+): (.+)\. Pair the two machines again, or change the ticket's machine\.$/,
+    "{machine}: {why}. Pair the two machines again, or change the ticket's machine.",
+  ],
+  [/^(.+) could not start it: ([^]+)$/, "{machine} could not start it: {why}"],
+  [/^The code cannot be sent to (.+?): ([^]+)$/, "The code cannot be sent to {machine}: {why}"],
+];
+/** What holds a ticket back that is to go to a machine, in the page's language when it is one of those. */
+export function machineHeld(text: string, t: Translate): string | undefined {
+  for (const [pattern, key] of HELD) {
+    const found = pattern.exec(text);
+    if (found) return t(key, { machine: found[1]!, why: found[2] ?? "" });
+  }
+  return undefined;
+}

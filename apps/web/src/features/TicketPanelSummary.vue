@@ -16,6 +16,7 @@ import {
   SLOTLESS_REASON_TEXT,
   workingWithoutSlot,
   type Ticket,
+  slotsForOthersText,
 } from "./orchestrator";
 import { reviewSummaryCounts } from "./ticket-review";
 import { formatTokens, type TicketTokens } from "./ticket-run";
@@ -147,6 +148,7 @@ const ownTickets = computed(() => new Set(props.tickets.map(ticket => ticket.id)
 const slotTitle = computed(() =>
   [
     slotLabel.value,
+    slotsForOthersText(t),
     holders.value?.length
       ? t("Holding a slot: {keys}", {
           keys: holders.value

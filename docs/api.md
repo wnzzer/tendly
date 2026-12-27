@@ -60,7 +60,7 @@ POST /api/orchestrator/tickets/:id/restart [{provider?,endpoint_id?,model?,effor
 POST /api/orchestrator/tickets/:id/continue [{message?,resend?}]  (a ticket on another machine whose worker was interrupted, or may not have got a message)
 GET  /api/orchestrator/endpoint-holds                     -> {holds:[{endpoint_id,kind,reason,since,until}]}
 DELETE /api/orchestrator/endpoint-holds/:endpoint_id      -> {released}
-GET  /api/orchestrator/brains                             -> {brains:[{session,running,waiting,requirements,worker_session_ids,ticket_sessions:[{session_id,ticket_key,role:worker|reviewer|verifier}]}]}
+GET  /api/orchestrator/brains                             -> {brains:[{session,running,waiting,requirements,worker_session_ids,ticket_sessions:[{session_id,ticket_key,role:worker|reviewer|verifier,ticket_id?,requirement_id?,machine?,machine_name?}]}]}
 POST /api/orchestrator/brains {provider?,endpoint_profile_id,title?}  -> 201 session (role brain; claude_code by default; several may run, sharing the slots; 400 without a usable endpoint_profile_id)
 POST /api/orchestrator/brains/:id/switch {provider,endpoint_profile_id,configuration_revision,confirmed:true} -> {switch:"done",session,error} | {switch:"queued",to}
 DELETE /api/orchestrator/brains/:id/switch -> {cancelled} (drops only a waiting switch)
@@ -582,7 +582,7 @@ An invite answers with `code`, `expires_in` (seconds), `links`, one `{ kind, url
 
 In a listing, `url` is the address in use just now and `via` what it is (`lan`, `tailnet` or `other`); while the machine does not answer, `via` is absent and `url` is the one it is known by. `loopback_only` is true when it is reached over the tailnet and said itself that it listens on loopback only; `back_by_tailnet` when the address in use, or the one it was paired at, is on a LAN, this machine listens on loopback only with no `TENDLY_PUBLIC_URL`, and its tailnet address is published. The tailnet is then the only way back there may be; it does not say that the other machine can use it. `PUT` answers with both, or with neither when the machine was not reached. `hello` and `sessions` answer with the called machine's `url` and `lan`, and `set` when `url` is its `TENDLY_PUBLIC_URL`; a caller says with `X-Tendly-Channel` that it takes channels, as `channel` in the answer to `pair` does, and names its own LAN address in `X-Tendly-Lan` (empty for none); older versions ignore all of these, and `peer_api` stays 1.
 
-`GET /api/peers` also gives each machine that answered `tickets_problem`, including one that no longer accepts this machine (`online` is false then; one that is only away has none): why it cannot run tickets for this one, or null when it can. It needs a grant of at least `spawn` and a `ticket_runs` of 1 or more in its `hello`. Absent means it does not support them.
+`GET /api/peers` also gives each machine that answered `tickets_problem`, including one that no longer accepts this machine (`online` is false then; one that is only away has none): why it cannot run tickets for this one, or null when it can. It needs a grant of at least `spawn` and a `ticket_runs` of 1 or more in its `hello`. Absent means it does not support them. `tickets_running` is how many tickets of this machine it is at work on, as last heard; absent when there are none.
 
 ### Tickets sent to another machine
 
@@ -619,6 +619,7 @@ Which workspace: only one that shares history with this repository will do, what
 - Reports are taken once each, by run and number; one that is here already fetches no code and starts no acceptance again. A `check` or `command` in one is shown and never run here.
 - The machine is told to clean up once the ticket is delivered and its reviews have ended, or it is cancelled. If it is away, that is kept and done later. Commits it made after the delivery are put on a branch `tendly/late-<run>` first. So is a result that arrives while the ticket is being delivered; its report is then kept as `progress` and says so.
 - Nothing goes on, is sent out anew or is started here by itself after an interruption or a loss of contact; see [When it does not simply go on](#when-it-does-not-simply-go-on).
+- In `ticket_sessions` the stand-in's entry alone has `ticket_id`, `requirement_id`, `machine` and `machine_name`: opening it opens the ticket.
 - The stand-in cannot be started, restarted or given a terminal (409), nor deleted before the machine has cleaned up. Messages to it go to the worker there.
 - Until the machine has cleaned up, the ticket's worktree and branch stay: `worktrees/remove`, `task/merge`, `task/close` (for any session in that worktree), `branches/rename` and `branches/delete` answer 409, and the clean-ups leave both out. If the worktree is lost all the same, acceptance and review fail and say so; they never look at the workspace directory instead.
 - A message or repair counts against `per_requirement` from when it is queued until the machine was asked how the worker stands after it. While a machine is away, a waiting message does not make this one ask more often.

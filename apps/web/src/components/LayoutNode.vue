@@ -16,7 +16,7 @@ import { lastQuickProvider } from "../features/quick-session";
 import MenuItems from "../features/MenuItems.vue";
 import type { MaybeEntry } from "../features/row-menu";
 import { appSessionActions, sessionMenuDelete, sessionMenuMain } from "../features/session-menu";
-import { isBrain } from "../features/orchestrator";
+import { isBrain, ticketMarks } from "../features/orchestrator";
 import { SESSION_ACTIONS } from "../features/session-actions-context";
 import SessionBadge from "../features/SessionBadge.vue";
 import { STATE_LABEL, sessionState } from "../features/session-badge";
@@ -127,7 +127,11 @@ const tabMenuItems = computed<MaybeEntry[]>(() => {
     all = tabs.value,
     { left, right, others } = tabsAround(all, pane.id);
   const actions = session &&
-    sessionActions && { ...appSessionActions(session, sessionActions, isBrain(session.id)), open: undefined };
+    sessionActions && {
+      ...appSessionActions(session, sessionActions, isBrain(session.id)),
+      open: undefined,
+      ...(ticketMarks.value.get(session.id)?.machine && { environment: undefined }),
+    };
   return [
     ...(session && actions ? sessionMenuMain(session, actions, t) : []),
     !!paneMenuSessionId(pane) && {

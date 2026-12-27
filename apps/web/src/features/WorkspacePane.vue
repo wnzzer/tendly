@@ -10,6 +10,8 @@ import RemoteSessionPane from "./RemoteSessionPane.vue";
 import FilePane from "./FilePane.vue";
 import GitPane from "./GitPane.vue";
 import OrchestratorPane from "./OrchestratorPane.vue";
+import { ticketMarks } from "./orchestrator";
+import { standInMachine } from "./ticket-remote";
 import Icon from "./Icon.vue";
 import { useI18n } from "../i18n";
 const { t } = useI18n();
@@ -21,7 +23,7 @@ const props = defineProps<{
   gitRefresh: Record<string, number>;
 }>();
 const emit = defineEmits<{
-  openRemoteSession: [machine: { id: string; name: string }, session: Session];
+  openRemoteSession: [machine: { id: string; name: string }, session: { id: string; title: string; provider: string }];
   sessionChanged: [];
   newSession: [id: string | undefined, provider?: ProviderKind];
   openSession: [session: Session];
@@ -81,6 +83,11 @@ const fileShown = computed(
 );
 /** A session still being set up: a tab with the form, until Create binds it to the new session. */
 const draft = computed(() => isAgent.value && !session.value && props.pane.metadata?.draft === true);
+/** The mark of a session that only stands in for a worker on another machine. */
+const standIn = computed(() => {
+  const mark = session.value && ticketMarks.value.get(session.value.id);
+  return mark?.machine ? mark : undefined;
+});
 const draftProvider = computed(() => paneString(props.pane, "provider") as ProviderKind | undefined);
 const callbacks = computed(() => {
   const id = workspace.value?.id,
@@ -123,6 +130,7 @@ function renameSession(id: string) {
     @brain-created="emit('brainCreated', pane.id, $event)"
     @requirement-taken="emit('requirementTaken', pane)"
     @open-session="emit('openSession', $event)"
+    @open-remote-session="(machine, session) => emit('openRemoteSession', machine, session)"
     @changed="emit('sessionChanged')"
     @rename-request="renameSession"
     @environment="emit('sessionEnvironment', $event)"
@@ -152,6 +160,13 @@ function renameSession(id: string) {
           )
         }}
       </p>
+    </div>
+    <!-- Bound to a ticket whose worker is on another machine: nobody here to talk to. -->
+    <div v-else-if="session && standIn" class="pane-empty" data-stand-in>
+      <Icon name="monitor" :size="26" />
+      <h3>{{ t("This ticket runs on {machine}", { machine: standInMachine(standIn, t) }) }}</h3>
+      <p>{{ t("Its conversation is there. The ticket shows how it stands and what you can do.") }}</p>
+      <button type="button" class="small-button" @click="emit('openSession', session)">{{ t("Open ticket") }}</button>
     </div>
     <SessionPane
       v-else-if="isAgent && session"

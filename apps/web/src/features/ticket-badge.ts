@@ -1,4 +1,5 @@
 import { acceptanceStatus, isWorking, ticketAttention, workingAfterDelivery, type Ticket } from "./orchestrator";
+import { remoteTrouble } from "./ticket-remote";
 
 /**
  * The corner mark a ticket row puts on its worker's client icon: the ticket's
@@ -94,6 +95,9 @@ export function ticketBadge(ticket: Ticket): TicketBadge {
   }
   // Only waiting for a slot or quota: a ring with clock hands, neutral, nothing to do.
   if (ticket.stage === "queued") return badge(ticket.waiting_for ? "lined" : "queued");
+  // On another machine: running for all anyone knows, and nothing moves that nobody sees.
+  const trouble = remoteTrouble(ticket);
+  if (trouble) return { ...badge("idle"), labelKey: trouble.label };
   if (ticket.activity === "starting") return badge("starting", true);
   if (isWorking(ticket)) return badge("running", true);
   // Running with a worker between turns, or one not started yet.

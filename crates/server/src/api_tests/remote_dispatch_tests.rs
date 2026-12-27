@@ -1631,6 +1631,54 @@ async fn remote_dispatch_opens_the_worker_with_full_control_only() {
     rig.end().await;
 }
 
+/// What the interface needs to show where a ticket is and to open it: on the
+/// mark of a stand-in alone, and on a machine that is at work alone.
+#[tokio::test]
+async fn remote_dispatch_marks_the_stand_in_and_counts_what_a_machine_runs() {
+    let mut rig = Rig::new().await;
+    let looks = async |rig: &Rig, path: &str| {
+        let (status, answer) = call(rig.here.app(), "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer
+    };
+    let peers = looks(&rig, "/api/peers").await;
+    assert!(
+        peers["peers"][0].get("tickets_running").is_none(),
+        "{peers}"
+    );
+
+    let run = rig
+        .sent("A", "conclusion", json!({ "task": "SIMULATE_APPROVAL" }))
+        .await;
+    let view = rig
+        .until("A", "waits", |view| {
+            view["remote"]["status"] == "waiting_for_approval"
+        })
+        .await;
+    let peers = looks(&rig, "/api/peers").await;
+    assert_eq!(peers["peers"][0]["tickets_running"], 1, "{peers}");
+
+    // The same ticket as one of this machine has the mark it always had.
+    let marks = async |rig: &Rig| {
+        looks(rig, "/api/orchestrator/brains").await["brains"][0]["ticket_sessions"].clone()
+    };
+    let ticket = rig.ticket("A");
+    let mut plain = json!({ "session_id": ticket.session_id, "ticket_key": "A", "role": "worker" });
+    let mut local = ticket.clone();
+    local.machine = None;
+    rig.here.state.store.update_ticket(&local).unwrap();
+    assert_eq!(marks(&rig).await, json!([plain]));
+    rig.here.state.store.update_ticket(&ticket).unwrap();
+    plain["ticket_id"] = json!(ticket.id);
+    plain["requirement_id"] = json!(ticket.requirement_id);
+    plain["machine"] = json!(ticket.machine);
+    plain["machine_name"] = view["machine_name"].clone();
+    assert_eq!(marks(&rig).await, json!([plain]));
+
+    rig.ready(run, "Done").await;
+    rig.end().await;
+}
+
 // ---- The worktree and the branch the result goes to.
 
 fn kept(answer: &(StatusCode, Value)) {

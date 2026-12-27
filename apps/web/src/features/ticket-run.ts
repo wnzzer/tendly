@@ -5,6 +5,7 @@
  * client did not report.
  */
 import type { Ticket } from "./orchestrator";
+import { remoteSilent } from "./ticket-remote";
 
 /**
  * The server's token sum for one ticket, over every worker session it has had
@@ -59,6 +60,8 @@ export interface TicketRun {
  */
 export function ticketRun(ticket: Ticket): TicketRun | undefined {
   if (!ticket.session_id || (ticket.stage !== "running" && ticket.stage !== "review")) return undefined;
+  // On a machine that cannot be asked: what it did last is not what it does now.
+  if (remoteSilent(ticket)) return undefined;
   switch (ticket.activity) {
     case "working": {
       const started = ticket.run?.turn_started_at ? Date.parse(ticket.run.turn_started_at) : NaN;

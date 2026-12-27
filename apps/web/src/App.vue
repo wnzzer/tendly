@@ -30,7 +30,7 @@ import HostFilePreview from "./features/HostFilePreview.vue";
 import HostUsage from "./features/HostUsage.vue";
 import { requestJump } from "./features/file-jumps";
 import { requestFind, searchConversations } from "./features/conversation-finds";
-import { isBrain, knownBrains, managedTicketSessions, refreshBrains } from "./features/orchestrator";
+import { isBrain, knownBrains, managedTicketSessions, refreshBrains, ticketMarks } from "./features/orchestrator";
 import { resolveWithTerminalCwd } from "./features/terminal-links";
 import { announceFilesChanged, createFileWatch } from "./features/file-watch";
 import { onPageReturn } from "./features/page-return";
@@ -726,6 +726,12 @@ function openSession(session: Session) {
     openOrchestrator(session.id);
     return;
   }
+  // Nor is there anything to say to one that stands in for a worker on another machine: its ticket opens.
+  const mark = ticketMarks.value.get(session.id);
+  if (mark?.machine) {
+    openStandIn(session.id);
+    return;
+  }
   if (!workspaces.value.some(workspace => workspace.id === session.workspace_id)) {
     // A session can arrive before its workspace does -- one opened in a
     // worktree made a moment ago, from inside a pane. Fetch it rather than
@@ -750,6 +756,12 @@ function openSession(session: Session) {
   if (opensOnArrival(session)) sessionConnections.requestOpen(session.id);
   sidebarOpen.value = false;
   canvas.value?.openPane(sessionPane(session));
+}
+/** The ticket a stand-in session belongs to, in its super agent's pane. */
+function openStandIn(id: string) {
+  const mark = ticketMarks.value.get(id),
+    brain = knownBrains.value.find(entry => entry.ticket_sessions?.some(own => own.session_id === id));
+  if (mark && brain) void openOrchestrator(brain.session.id, mark.requirement_id, mark.ticket_id);
 }
 /** A paired machine's session, in a tab here. Starting it is decided as for one of ours, on what that machine says of it. */
 async function openRemoteSession(

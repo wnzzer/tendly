@@ -54,6 +54,7 @@ import ModalDialog from "./ModalDialog.vue";
 import PermissionRequest from "./PermissionRequest.vue";
 import { approvalTitle, permissionKey, permissionTarget } from "./chat-approvals";
 import { ticketExecutor } from "./ticket-executor";
+import { machineName, remoteNote, remoteText, remoteTrouble } from "./ticket-remote";
 import { runChipSaysRunning, tokensSummary } from "./ticket-run";
 import { errorMessage } from "./api";
 import { AGENT_CLIENTS, agentClient, providerLabel } from "./clients";
@@ -118,6 +119,7 @@ import {
   FINISHED_PAGE,
   ticketBranches,
   ticketNote,
+  heldText,
   waitingText,
   stageAtWork,
   ticketStatus,
@@ -212,6 +214,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   brainCreated: [session: Session];
   openSession: [session: Session];
+  /** The worker of a ticket on another machine, in a tab here. */
+  openRemoteSession: [machine: { id: string; name: string }, session: { id: string; title: string; provider: string }];
   changed: [];
   renameRequest: [id: string];
   environment: [id: string];
@@ -639,8 +643,22 @@ function restartTicketNow(ticket: Ticket) {
 /** Sessions by id: every row looks its worker up, and a brain can have thousands. */
 const sessionById = computed(() => new Map(props.sessions.map(session => [session.id, session])));
 const sessionOf = (ticket: Ticket) => (ticket.session_id ? sessionById.value.get(ticket.session_id) : undefined);
+const opensThere = (ticket: Ticket) => !!ticket.remote?.can_open && !!ticket.remote.session_id;
+/** Whether its worker has a session to open from here, on this machine or its own. */
+const opens = (ticket: Ticket) => (ticket.machine ? opensThere(ticket) : !!sessionOf(ticket));
 /** A session opens beside the drawer: the requirement's page, a modal, steps aside for it. */
 function openTicket(ticket: Ticket) {
+  // What is bound to it here only stands in for the worker there.
+  if (ticket.machine) {
+    if (!opensThere(ticket)) return;
+    detailId.value = undefined;
+    emit(
+      "openRemoteSession",
+      { id: ticket.machine, name: machineName(ticket, t) },
+      { id: ticket.remote!.session_id!, title: `${ticket.key} · ${ticket.title}`, provider: ticket.provider },
+    );
+    return;
+  }
   const session = sessionOf(ticket);
   if (!session) return;
   detailId.value = undefined;
@@ -900,7 +918,7 @@ function primary(item: AttentionItem) {
 
 // A row's one main action and its menu follow the ticket's state; the same
 // ones in the drawer, on the requirement's page and in the waiting list.
-const rowActions = (ticket: Ticket): RowActions => ticketRowActions(ticket, { session: !!sessionOf(ticket) });
+const rowActions = (ticket: Ticket): RowActions => ticketRowActions(ticket, { session: opens(ticket) });
 /** The one thing a list row still shows as a button: answering, accepting or restarting, the person's to do. */
 function rowPill(ticket: Ticket) {
   const actions = rowActions(ticket);
@@ -959,7 +977,7 @@ const placeNow = (place: Place, id: string): Place =>
     : place === "drawer" && !drawerOpen.value && waitingTickets.value.has(id)
       ? "att"
       : place;
-const workerStopped = (ticket: Ticket) => !!ticket.session_id && ticket.activity === "stopped";
+const workerStopped = (ticket: Ticket) => !ticket.machine && !!ticket.session_id && ticket.activity === "stopped";
 const swapChoices = () => swapDestinations(props.profiles, endpointHolds.value);
 const swapStart = (ticket: Ticket) =>
   swapDefault(ticket, swapChoices(), preferenceFor(ticket.provider)?.last_endpoint_profile_id);
@@ -1425,7 +1443,8 @@ const ticketTip = (ticket: Ticket) =>
     branchOf(ticket),
     ticketBranches(ticket, t),
     // In full: the row's hint is one line of it.
-    ...[ticket.start_error, ticket.stall?.reason].map(reason => serverText(reason, t)),
+    ...[ticket.start_error, ticket.stall?.reason].map(reason => heldText(ticket, reason, t)),
+    ticket.remote && remoteText(ticket, t, now.value),
     stallDetail(ticket),
     workerAsleep(ticket) && serverText(ticket.worker_stop_reason, t),
     ticket.verifier_activity === "stopped" && serverText(ticket.verifier_stop_reason, t),
@@ -1468,6 +1487,7 @@ const rowExtras = (ticket: Ticket) =>
 /** A cancelled ticket's worker is stopped; where the work it left stays. */
 function cancelledNote(ticket: Ticket) {
   if (ticket.stage !== "cancelled" || !ticket.session_id) return "";
+  if (ticket.machine) return "";
   if (ticket.activity && ticket.activity !== "stopped") return t("Cancelled; its worker is still stopping");
   const path = sessionOf(ticket)?.checkout_path ?? ticket.checkout_path;
   return path
@@ -1492,8 +1512,8 @@ function rowHint(ticket: Ticket) {
   return (
     cancelledNote(ticket) ||
     serverText(ticket.held_endpoint?.reason, t) ||
-    oneLine(serverText(ticket.start_error, t) || attentionText(ticket, need, t)) ||
-    (ticket.stage === "queued" && ticket.waiting_for ? waitingText(ticket.waiting_for, t) : "") ||
+    oneLine(heldText(ticket, ticket.start_error, t) || attentionText(ticket, need, t)) ||
+    (ticket.stage === "queued" && ticket.waiting_for ? waitingText(ticket.waiting_for, t, ticket) : "") ||
     automaticSwitchNote(ticket) ||
     afterOf(ticket)
   );
@@ -1503,7 +1523,9 @@ function rowNote(ticket: Ticket) {
   if (ticket.stage === "review" && ticket.approvals?.length) return t("Accept after the pending approval is decided");
   const recovery = ticket.stall_recoveries?.at(-1);
   const deferred = reviewDeferredText(ticket, t);
-  return [rowHint(ticket), deferred, recovery && recoveryText(recovery, t)].filter(Boolean).join(" · ");
+  const hint = rowHint(ticket);
+  const there = remoteNote(ticket, t, now.value);
+  return [hint, there !== hint && there, deferred, recovery && recoveryText(recovery, t)].filter(Boolean).join(" · ");
 }
 
 /** What waits for the person is read here, not in a hover: a question in full unless very long, else two lines. */
@@ -1623,13 +1645,17 @@ const drawerScope = computed(() =>
     .filter(Boolean)
     .join(" · "),
 );
-/** A notice about an approval opens its whole card, not only the row that waits for it. */
+/**
+ * A notice about an approval opens its whole card, not only the row that waits
+ * for it. So does a session that stands in for a worker on another machine:
+ * the card is all there is of it here.
+ */
 async function showApproval() {
   const asked = detailTicketId.value;
-  const waits = () =>
-    !!asked &&
-    detailTicketId.value === asked &&
-    !!selected.value?.tickets.find(ticket => ticket.id === asked)?.approvals?.length;
+  const waits = () => {
+    const ticket = selected.value?.tickets.find(own => own.id === asked);
+    return !!asked && detailTicketId.value === asked && (!!ticket?.machine || !!ticket?.approvals?.length);
+  };
   if (!asked || !selected.value) return;
   // The list on screen may be from before the approval.
   if (!waits()) await refresh();
@@ -2538,6 +2564,7 @@ async function setUp() {
                       {{ rowNote(ticket) }}
                     </p>
                     <TicketAsk
+                      v-if="!ticket.machine || remoteTrouble(ticket)?.kind !== 'interrupted'"
                       :ticket="ticket"
                       :busy="locked(ticket.id)"
                       @reply="text => sendInline(ticket, text, 'drawer')"

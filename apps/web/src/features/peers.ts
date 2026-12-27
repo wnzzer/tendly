@@ -10,7 +10,8 @@ export const GRANT_LABELS: Record<Grant, string> = {
 };
 export const GRANT_NOTES: Record<Grant, string> = {
   view: "Workspace and session names and status. Never conversations.",
-  spawn: "Also start sessions and follow them: what its agents use tendly_spawn with machine for.",
+  spawn:
+    "Also start sessions and follow them, and receive the code of tickets and run it: what its agents use a machine for.",
   control: "Also open this machine's window from there, signed in, with everything that allows.",
 };
 
@@ -34,6 +35,32 @@ export interface Peer {
   online?: boolean | null;
   version?: string | null;
   problem?: string | null;
+  /** Why it takes no tickets of this machine, or null when it does; absent while it is only away, and from an older server. */
+  tickets_problem?: string | null;
+  /** How many tickets of this machine it is at work on; absent when there are none. */
+  tickets_running?: number;
+}
+/** Its server names the version in one of them; the rest are fixed. */
+const TOO_OLD = /^Its version of Tendly \((.*)\) does not run tickets for another machine\. Update Tendly there\.$/;
+/**
+ * Whether tickets can be sent to it, and if not why and what to do. Nothing for
+ * one that only calls here, nor from a server that does not say.
+ */
+export function ticketsLine(
+  peer: Peer,
+  t: (source: string, values?: Record<string, string>) => string,
+): { ok: boolean; text: string } | undefined {
+  if (peer.tickets_problem === null) return { ok: true, text: t("Takes tickets") };
+  const why = peer.tickets_problem;
+  if (why === undefined)
+    return peer.online === false ? { ok: false, text: t("Takes no tickets now: it is out of reach") } : undefined;
+  const old = TOO_OLD.exec(why);
+  return {
+    ok: false,
+    text: t("Takes no tickets: {why}", {
+      why: old ? t("its Tendly ({version}) is too old. Update Tendly there.", { version: old[1]! }) : t(why),
+    }),
+  };
 }
 export interface Peers {
   name: string;

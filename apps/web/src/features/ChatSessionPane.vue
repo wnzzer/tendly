@@ -34,6 +34,7 @@ import { agentClient, clientTone } from "./clients";
 import { sessionConnections } from "./session-connection";
 import { createSessionStream, type SessionStreamState } from "./session-stream";
 import { onPageReturn } from "./page-return";
+import { REMOTE_RETURNS } from "./remote-session";
 import {
   acknowledgeDraft,
   appendChatEvents,
@@ -2446,18 +2447,25 @@ onMounted(() => {
  * `load()` without an open intent never starts a process or resends anything.
  */
 let stopPageReturn = () => {};
+/** The same when the machine a session is on comes back; its sockets from before are not to be trusted. */
+const returns = inject(REMOTE_RETURNS, undefined);
+watch(
+  () => returns?.value,
+  () => pageReturned(true),
+);
+function pageReturned(stale: boolean) {
+  if (mounted.value) {
+    void refreshRestart();
+    void refreshBrainHandoff();
+  }
+  if (!mounted.value || isPreview.value || loading.value || actionBusy.value || mode.value !== "structured") return;
+  // A view that gave up re-reads the conversation; a live or retrying one is
+  // woken, which replaces a stale socket and probes one that looks open.
+  if (streamState.value === "disconnected" || streamState.value === "error") void load();
+  else stream?.wake(stale);
+}
 onMounted(() => {
-  stopPageReturn = onPageReturn(stale => {
-    if (mounted.value) {
-      void refreshRestart();
-      void refreshBrainHandoff();
-    }
-    if (!mounted.value || isPreview.value || loading.value || actionBusy.value || mode.value !== "structured") return;
-    // A view that gave up re-reads the conversation; a live or retrying one is
-    // woken, which replaces a stale socket and probes one that looks open.
-    if (streamState.value === "disconnected" || streamState.value === "error") void load();
-    else stream?.wake(stale);
-  });
+  stopPageReturn = onPageReturn(pageReturned);
 });
 onBeforeUnmount(() => {
   stopPageReturn();

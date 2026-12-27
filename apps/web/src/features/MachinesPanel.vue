@@ -28,6 +28,7 @@ import {
   routeNotes,
   readyToPair,
   splitInvite,
+  ticketsLine,
   openPeer,
   peerSessions,
   readPeers,
@@ -595,6 +596,15 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
             </div>
             <p v-for="note in routeNotes(peer)" :key="note" class="machine-hint machine-route">{{ t(note) }}</p>
             <p v-if="peer.problem" class="machine-problem">{{ peer.problem }}</p>
+            <p v-if="ticketsLine(peer, t) || peer.tickets_running" class="machine-hint machine-route machine-tickets">
+              <span v-if="peer.tickets_running" data-tickets-running>{{
+                t(peer.tickets_running === 1 ? "1 ticket running there" : "{n} tickets running there", {
+                  n: String(peer.tickets_running),
+                })
+              }}</span><span v-if="ticketsLine(peer, t)" :data-takes-tickets="ticketsLine(peer, t)!.ok">{{
+                ticketsLine(peer, t)!.text
+              }}</span>
+            </p>
             <p v-if="removeProblems.has(peer.id)" class="machine-problem" role="alert">
               {{ t("Not removed: {reason}", { reason: removeProblems.get(peer.id)! }) }}
             </p>
@@ -1587,6 +1597,16 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
 }
 .machine-route {
   margin-left: 19px;
+}
+.machine-tickets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 6px;
+  overflow-wrap: anywhere;
+}
+.machine-tickets > span + span::before {
+  content: "·";
+  margin-right: 6px;
 }
 .machine-links {
   list-style: none;

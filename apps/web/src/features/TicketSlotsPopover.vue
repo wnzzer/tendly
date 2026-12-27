@@ -15,6 +15,7 @@ import {
   schedulerSettings,
   SLOT_WORK_TEXT,
   SLOTLESS_REASON_TEXT,
+  slotsForOthers,
   workingWithoutSlot,
   type Ticket,
 } from "./orchestrator";
@@ -136,6 +137,9 @@ const idleStop = computed(() => {
         </li>
       </ul>
     </template>
+    <p v-if="slotsForOthers()" class="pop-row pop-group" data-remote-runs>
+      <span>{{ t("Tickets other machines sent here") }}</span><span>{{ slotsForOthers() }}</span>
+    </p>
     <template v-if="slotless.length">
       <h4 class="pop-row">
         <span>{{ t("At work without a slot") }}</span><b>+{{ slotless.length }}</b>

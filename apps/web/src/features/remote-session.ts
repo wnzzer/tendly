@@ -1,8 +1,10 @@
-import type { InjectionKey } from "vue";
+import type { InjectionKey, Ref } from "vue";
 import type { PaneNode, ProviderKind } from "@tendly/protocol";
 
 /** Under a paired machine's session: what needs this machine's own dialogs is not offered. */
 export const IS_REMOTE_PANE: InjectionKey<boolean> = Symbol("remote-pane");
+/** Goes up each time that machine answers again after it did not: what gave up meanwhile connects anew. */
+export const REMOTE_RETURNS: InjectionKey<Readonly<Ref<number>>> = Symbol("remote-returns");
 
 /**
  * The tab for a session of a paired machine. It says `remote_session_id`, not

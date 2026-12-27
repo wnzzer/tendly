@@ -1402,7 +1402,18 @@ async fn list(State(state): State<AppState>) -> Json<Value> {
         .list()
         .into_iter()
         .map(|peer| glance(&state, peer));
-    let peers = futures_util::future::join_all(looks).await;
+    let (mut peers, running) = tokio::join!(
+        futures_util::future::join_all(looks),
+        crate::remote_dispatch::running(&state)
+    );
+    // Only where there are any: a list without them reads as it always did.
+    let running = running.unwrap_or_default();
+    for peer in &mut peers {
+        let id = peer["id"].as_str().and_then(|id| id.parse::<Uuid>().ok());
+        if let Some(count) = id.and_then(|id| running.get(&id)) {
+            peer["tickets_running"] = json!(count);
+        }
+    }
     Json(json!({ "name": own_name(&state), "peers": peers }))
 }
 
