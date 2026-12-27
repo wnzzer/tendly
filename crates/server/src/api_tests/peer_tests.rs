@@ -399,6 +399,135 @@ async fn a_changed_grant_is_told_to_the_other_side() {
     );
 }
 
+/// A peer that speaks plain HTTP so the test can interrupt an answer after
+/// the request has arrived. Pairing itself gets one successful hello.
+async fn probe_fixture(app: axum::Router) -> Fixture {
+    let listener = listen("127.0.0.1:0".parse().unwrap()).await;
+    let address = listener.local_addr().unwrap();
+    let app = app.route(
+        "/api/peer/pair",
+        axum::routing::post(|| async {
+            axum::Json(
+                json!({"peer_api": 1, "name": "there", "token": "fixture", "grant": "control"}),
+            )
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (status, _) = call(
+        here.app(),
+        "POST",
+        "/api/peers",
+        json!({"address": address.to_string(), "code": "test", "grant": "view"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    here
+}
+
+fn broken_answer() -> Body {
+    Body::from_stream(futures_util::stream::once(async {
+        Err::<String, _>(std::io::Error::other("connection lost"))
+    }))
+}
+
+#[tokio::test]
+async fn only_read_only_probes_retry_a_broken_answer() {
+    use axum::routing::{get, post};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let (reading, writing) = (reads.clone(), writes.clone());
+    let app = axum::Router::new()
+        .route(
+            "/api/peer/hello",
+            get(move || {
+                let n = reading.fetch_add(1, SeqCst);
+                async move {
+                    match n {
+                        0 | 2 => Body::from(r#"{"peer_api":1,"name":"there"}"#),
+                        _ => broken_answer(),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/peer/ticket",
+            post(move || {
+                writing.fetch_add(1, SeqCst);
+                async { broken_answer() }
+            }),
+        );
+    let here = probe_fixture(app).await;
+    assert_eq!(reads.load(SeqCst), 1);
+    assert_eq!(listed(&here).await["online"], true);
+    assert_eq!(reads.load(SeqCst), 3);
+    assert_eq!(listed(&here).await["online"], false);
+    assert_eq!(reads.load(SeqCst), 5);
+
+    let path = format!("/api/peers/{}/open", only(&here).id);
+    let (status, _) = call(here.app(), "POST", &path, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(writes.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_stalled_tls_handshake_is_not_a_slow_reply() {
+    let here = probe_fixture(
+        axum::Router::new().route("/api/peer/hello", axum::routing::get(|| async { "{}" })),
+    )
+    .await;
+    // TCP connects, but there is no TLS ServerHello.
+    let silent = listen("127.0.0.1:0".parse().unwrap()).await;
+    let address = silent.local_addr().unwrap();
+    here.state.peers.amend(only(&here).id, |peer| {
+        peer.url = Some(format!("https://{address}/"))
+    });
+    let peer = listed(&here).await;
+    assert_eq!(peer["online"], false);
+    assert!(
+        peer["problem"]
+            .as_str()
+            .unwrap()
+            .contains("connection timeout"),
+        "{peer}"
+    );
+}
+
+#[tokio::test]
+async fn a_connected_but_silent_peer_gets_one_retry_within_the_list_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = requests.clone();
+    let app = axum::Router::new()
+        .route("/api/peer/hello", axum::routing::get(|| async { "{}" }))
+        .route(
+            "/api/peer/sessions",
+            axum::routing::get(move || {
+                count.fetch_add(1, SeqCst);
+                std::future::pending::<StatusCode>()
+            }),
+        );
+    let here = probe_fixture(app).await;
+    let (_, listing) = tokio::time::timeout(
+        Duration::from_secs(8),
+        call(here.app(), "GET", "/api/peers/sessions", Value::Null),
+    )
+    .await
+    .expect("the retry must not double the wait");
+    let peer = &listing["machines"][0];
+    assert_eq!(peer["online"], false);
+    assert!(
+        peer["problem"]
+            .as_str()
+            .unwrap()
+            .contains("connection was established"),
+        "{peer}"
+    );
+    assert_eq!(requests.load(SeqCst), 2);
+}
+
 #[tokio::test]
 async fn a_machine_that_stopped_answering_is_shown_offline_and_says_why() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

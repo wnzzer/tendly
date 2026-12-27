@@ -53,7 +53,7 @@ use serde_json::{Value, json};
 use std::{
     net::IpAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 use tendly_domain::{Session, SessionId};
@@ -69,8 +69,12 @@ const INVITE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const TICKET_LIFETIME: Duration = Duration::from_secs(60);
 /// Wrong invite codes tolerated before every open invite is withdrawn.
 const INVITE_FAILURES: u32 = 10;
-/// How long a look at another machine may take before it counts as offline.
-const GLANCE: Duration = Duration::from_secs(4);
+/// Leave time for an answer even after a slow TLS handshake over a relay.
+const CONNECT: Duration = Duration::from_secs(5);
+const GLANCE: Duration = Duration::from_secs(6);
+/// All routes and the retry share this budget for each machine in a list.
+const PROBE_BUDGET: Duration = Duration::from_secs(7);
+const NO_REPLY: &str = "the connection was established, but it did not answer in time";
 /// The longest a forwarded call may take: `tendly_session` wait is 120 s.
 const LONGEST_CALL: Duration = Duration::from_secs(150);
 /// How long planning a ticket waits for another machine's endpoints: it may
@@ -715,13 +719,16 @@ fn pairing_target(address: &str, code: Option<&str>) -> Result<(url::Url, Option
     Ok((url, code))
 }
 
-fn client() -> reqwest::Client {
+/// Share established HTTPS connections with the session pane. Downloads
+/// have no overall timeout, so callers set their own request deadlines.
+pub(crate) static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(CONNECT)
+        .retry(reqwest::retry::never())
         .build()
-        .unwrap_or_default()
-}
+        .expect("build peer HTTP client")
+});
 
 /// Why a call to another machine came to nothing.
 #[derive(Debug, Clone)]
@@ -800,7 +807,7 @@ async fn send(
     limit: Duration,
 ) -> std::result::Result<Value, Failure> {
     let url = format!("{}{}", base.trim_end_matches('/'), path);
-    let request = client().request(method, url).timeout(limit);
+    let request = CLIENT.request(method, url).timeout(limit);
     answered(base, None, request, body).await
 }
 
@@ -819,7 +826,11 @@ async fn answered(
         .text()
         .await
         .map_err(|error| Failure::Unreachable {
-            why: error.to_string(),
+            why: if error.is_timeout() {
+                NO_REPLY.into()
+            } else {
+                error.to_string()
+            },
             sent: true,
         })?;
     let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -857,12 +868,16 @@ async fn responded(
         Ok(response) => Ok(response),
         Err(error) => {
             let sent = !error.is_connect();
-            let why = if error.is_timeout() {
-                "it did not answer in time".into()
-            } else if sent {
-                error.to_string()
+            let why = if error.is_connect() {
+                if error.is_timeout() {
+                    "nothing answered at its address before the connection timeout. Check the network and that Tendly is running there.".into()
+                } else {
+                    not_connected(base).await
+                }
+            } else if error.is_timeout() {
+                NO_REPLY.into()
             } else {
-                not_connected(base).await
+                error.to_string()
             };
             Err(Failure::Unreachable { why, sent })
         }
@@ -943,22 +958,51 @@ async fn try_call(
     limit: Duration,
 ) -> std::result::Result<(Value, Route), Failure> {
     let again = method == reqwest::Method::GET;
-    let (answer, route) = walked(
-        state,
-        peer,
-        method,
-        path,
-        limit,
-        again,
-        |base, channel, request| {
-            Box::pin(async move { answered(&base, channel, request, body).await })
-        },
-    )
-    .await?;
+    let ask = || {
+        walked(
+            state,
+            peer,
+            method.clone(),
+            path,
+            limit,
+            again,
+            |base, channel, request| {
+                Box::pin(async move { answered(&base, channel, request, body).await })
+            },
+        )
+    };
+    let (answer, route) =
+        if again && limit == GLANCE && matches!(path, "/api/peer/hello" | "/api/peer/sessions") {
+            probe(ask).await?
+        } else {
+            ask().await?
+        };
     if let Some(peer) = state.peers.get(peer.id) {
         peer_route::consider_answer(state, &peer, &route, &answer);
     }
     Ok((answer, route))
+}
+
+/// Only for read-only probes. A refusal, including a failed identity check,
+/// is an answer. If the retry runs out of time, keep the first diagnosis.
+async fn probe<T, F>(ask: impl Fn() -> F) -> std::result::Result<T, Failure>
+where
+    F: Future<Output = std::result::Result<T, Failure>>,
+{
+    let deadline = tokio::time::Instant::now() + PROBE_BUDGET;
+    let first = tokio::time::timeout_at(deadline, ask())
+        .await
+        .map_err(|_| Failure::Unreachable {
+            why: "no route answered within the probe deadline".into(),
+            sent: true,
+        })?;
+    if matches!(first, Err(Failure::Unreachable { .. })) {
+        tokio::time::timeout_at(deadline, ask())
+            .await
+            .unwrap_or(first)
+    } else {
+        first
+    }
 }
 
 /// Make a call at the first address of `peer` that takes it, with `make`
@@ -985,7 +1029,7 @@ async fn walked<'a, T>(
     // On the heap: the handshakes in it are more than a deep caller's stack holds.
     while let Some(mut route) = Box::pin(walk.next()).await {
         let url = format!("{}{path}", route.base.trim_end_matches('/'));
-        let mut request = client()
+        let mut request = CLIENT
             .request(method.clone(), url)
             .timeout(limit)
             .bearer_auth(&route.secret);
@@ -1003,7 +1047,7 @@ async fn walked<'a, T>(
         let outcome = tokio::time::timeout(limit, make(route.base.clone(), channel, request)).await;
         let outcome = outcome.unwrap_or_else(|_| {
             Err(Failure::Unreachable {
-                why: "it did not answer in time".into(),
+                why: NO_REPLY.into(),
                 sent: true,
             })
         });
@@ -1836,7 +1880,7 @@ async fn discover(State(state): State<AppState>) -> Result<Json<Value>> {
         let paired = &paired;
         async move {
             let url = crate::tailscale::url(&machine.name);
-            let health = send(&url, reqwest::Method::GET, "/api/health", None, GLANCE).await;
+            let health = probe(|| send(&url, reqwest::Method::GET, "/api/health", None, GLANCE)).await;
             let tendly = health
                 .as_ref()
                 .ok()

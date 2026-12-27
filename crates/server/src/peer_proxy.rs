@@ -27,7 +27,7 @@ use axum::{
     routing::any,
 };
 use futures_util::{Sink, SinkExt, StreamExt, stream::BoxStream};
-use std::{net::SocketAddr, pin::Pin, sync::LazyLock, time::Duration};
+use std::{net::SocketAddr, pin::Pin, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 use tower::ServiceExt;
@@ -53,16 +53,6 @@ const NOT_ANSWERED: [HeaderName; 5] = [
     header::UPGRADE,
     header::CONTENT_ENCODING,
 ];
-
-static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    // One client, so a pane's calls share a connection. No overall limit: a
-    // download takes as long as it takes.
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .unwrap_or_default()
-});
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -144,7 +134,7 @@ async fn forward(
             message: format!("{} cannot be reached", peer.name),
         };
         let mut route = walk.next().await.ok_or_else(unreachable)?;
-        let mut outgoing = CLIENT
+        let mut outgoing = peers::CLIENT
             .request(asked.method.clone(), format!("{}{rest}", route.base))
             .bearer_auth(&route.secret)
             .header("X-Tendly-Client", "peer");
