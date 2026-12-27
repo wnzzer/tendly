@@ -3,7 +3,10 @@ mod agent;
 mod runner;
 #[cfg(test)]
 mod tests;
-use crate::{ApiError, AppState, db};
+use crate::{
+    ApiError, AppState, db,
+    endpoint_network::{Network, Otherwise, same_queries, session_key},
+};
 pub(crate) use agent::{call, tool};
 use axum::{
     Json, Router,
@@ -244,20 +247,27 @@ async fn execute(
     let key = if config.auth == (Auth::None {}) {
         None
     } else {
-        let reference = config
-            .secret_ref
-            .as_ref()
-            .or(profile.secret_ref.as_ref())
-            .ok_or("Configure a saved key or choose no authentication")?;
-        Some(
-            crate::secrets::resolve_reference(&state.state_dir, reference)
+        Some(match &config.secret_ref {
+            Some(reference) => crate::secrets::resolve_reference(&state.state_dir, reference)
                 .map_err(|_| "Balance key is unavailable".to_owned())?,
-        )
+            // The key a session would use. It goes where the configuration
+            // says and nowhere else, like any other key here.
+            None => session_key(&state.state_dir, &profile)
+                .map_err(|error| error.message)?
+                .ok_or("Configure a saved key or choose no authentication")?,
+        })
     };
+    // Every request of a query stays on this address's origin.
+    let route = Network::of(&state.state_dir, &profile)
+        .and_then(|network| {
+            let url = runner::allowed_url(&config.query_url).map_err(ApiError::bad)?;
+            network.route(&url, Otherwise::Direct)
+        })
+        .map_err(|error| error.message)?;
     let unit = config.unit.clone();
     let value = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        runner::run(config, key, profile.proxy_url)
+        runner::run(config, key, Some(route))
     })
     .await
     .map_err(|_| "Balance runner failed".to_owned())??;
@@ -282,7 +292,7 @@ pub(crate) async fn query(state: &AppState, id: Uuid) -> Result<View, ApiError> 
         ));
     }
     let _guard = QueryGuard(id);
-    let profile = profile(state, id).await?;
+    let asked = profile(state, id).await?;
     let (mut document, before) = load(state, id).await?;
     let config = document
         .config
@@ -295,7 +305,7 @@ pub(crate) async fn query(state: &AppState, id: Uuid) -> Result<View, ApiError> 
     {
         return Ok(document.into());
     }
-    match execute(state, profile, config).await {
+    match execute(state, asked.clone(), config).await {
         Ok(reading) => {
             document.reading = Some(reading);
             document.error = None;
@@ -305,16 +315,51 @@ pub(crate) async fn query(state: &AppState, id: Uuid) -> Result<View, ApiError> 
     document.attempted_at = Some(Utc::now());
     let after = serde_json::to_string(&document).map_err(ApiError::internal)?;
     let before = before.unwrap_or_default();
-    if !db(state, move |s| {
+    let written = db(state, move |s| {
         s.update_endpoint_balance_result(id, &before, &after)
     })
-    .await?
-    {
+    .await?;
+    // Saving the endpoint clears its reading, but a first query had none to
+    // clear: look again now that this one's is written.
+    let moved = !same_queries(&asked, &profile(state, id).await?);
+    if moved {
+        forget_reading(state, id).await?;
+    }
+    if !written || moved {
         return Err(ApiError::conflict(
             "Balance configuration or result changed during this query; refresh to see it",
         ));
     }
     Ok(document.into())
+}
+/// Drop what was read through an endpoint's earlier key or route; the query
+/// itself stays. Whatever is current when this is called goes.
+pub(crate) async fn forget_reading(state: &AppState, id: Uuid) -> Result<(), ApiError> {
+    for _ in 0..4 {
+        let (document, before) = load(state, id).await?;
+        let Some(before) = before else {
+            return Ok(());
+        };
+        if document.reading.is_none() && document.error.is_none() && document.attempted_at.is_none()
+        {
+            return Ok(());
+        }
+        let after = serde_json::to_string(&Document {
+            config: document.config,
+            ..Document::default()
+        })
+        .map_err(ApiError::internal)?;
+        if db(state, move |s| {
+            s.update_endpoint_balance_result(id, &before, &after)
+        })
+        .await?
+        {
+            return Ok(());
+        }
+    }
+    Err(ApiError::conflict(
+        "The endpoint was saved, but its balance is still changing; query it again",
+    ))
 }
 async fn get_config(
     State(state): State<AppState>,

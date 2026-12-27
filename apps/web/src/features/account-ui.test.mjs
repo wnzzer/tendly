@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import {
   accountLimitPercent,
@@ -14,6 +15,7 @@ import {
   QUOTA_RESET_STORAGE_KEY,
   QUOTA_RESET_STORAGE_WARNING,
 } from "./account-ui.ts";
+import { useI18n } from "../i18n/index.ts";
 import { markupOf, styleOf } from "../source-text.mjs";
 
 const fixture = (changes = {}) => ({
@@ -339,4 +341,20 @@ test("a window that has reset counts as unused, and nothing shows without a real
     accountQuota({ status: "signed_in", limits: { primary: { used_percent: Number.NaN } } }, now),
     undefined,
   );
+});
+test("a refused official query is told from a refused credential on both pages, in both languages", async () => {
+  const [dialog, usage] = await Promise.all(
+    ["AccountsDialog.vue", "UsagePage.vue"].map(file => readFile(new URL(file, import.meta.url), "utf8")),
+  );
+  const refused =
+    "The official Claude usage endpoint refused this request (403). The cause may be the network it left from or what the account may do; signing in again may not help. Check the proxy in this endpoint's settings, then query again.";
+  const { t, setLocale } = useI18n();
+  for (const page of [dialog, usage]) {
+    assert.ok(page.includes(refused) && page.includes("forbidden"));
+    assert.ok(page.includes("unauthorized"), "readings kept by an earlier version still say what they said");
+  }
+  setLocale("zh-CN");
+  assert.match(t(refused), /网络出口或账号权限.*代理/);
+  setLocale("en");
+  assert.equal(t(refused), refused);
 });

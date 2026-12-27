@@ -1362,6 +1362,8 @@ export const zhCN: Readonly<Record<string, string>> = {
     "Claude 官方用量接口拒绝了当前凭证，请用 Claude Code 重新登录后再查询。",
   "The official Claude usage endpoint rejected the stored credential. Sign in again with Claude Code, then query again. Tendly does not refresh or replace official tokens.":
     "Claude 官方用量接口拒绝了当前凭证，请用 Claude Code 重新登录后再查询。Tendly 不会刷新或替换官方 token。",
+  "The official Claude usage endpoint refused this request (403). The cause may be the network it left from or what the account may do; signing in again may not help. Check the proxy in this endpoint's settings, then query again.":
+    "Claude 官方用量接口拒绝了这次请求（403），可能是网络出口或账号权限的问题，重新登录不一定有用。请检查该端点设置里的代理，然后重新查询。",
   "The official Claude OAuth credential was not available to Tendly. Sign in with Claude Code, then query again. No token is shown or stored in the browser.":
     "Tendly 无法取得 Claude 官方 OAuth 凭证。请先在 Claude Code 登录，再重新查询；token 不会显示或存入浏览器。",
   "The official Claude usage endpoint could not be reached. Check the server network or proxy, then query again.":

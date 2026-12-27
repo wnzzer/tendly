@@ -8,6 +8,7 @@ mod brain_handoff_tests;
 mod canvas_tests;
 mod conversation_tests;
 mod endpoint_admin_tests;
+mod endpoint_network_tests;
 mod git_ops_tests;
 mod history_tests;
 mod host_tests;

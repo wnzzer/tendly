@@ -977,6 +977,13 @@ onBeforeUnmount(() => {
                   )
                 }}
               </p>
+              <p v-else-if="selected.usage?.availability === 'forbidden'" class="account-quiet">
+                {{
+                  t(
+                    "The official Claude usage endpoint refused this request (403). The cause may be the network it left from or what the account may do; signing in again may not help. Check the proxy in this endpoint's settings, then query again.",
+                  )
+                }}
+              </p>
               <p v-else-if="selected.usage?.availability === 'capture_missing'" class="account-quiet">
                 {{
                   t(

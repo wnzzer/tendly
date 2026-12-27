@@ -492,3 +492,227 @@ else console.log('Gemini Models\tFive Hour Limit Remaining\t60%\t1970-01-01T00:0
     assert_eq!(shown.email.as_deref(), Some("a@example.com"));
     assert_eq!(shown.limits.unwrap().primary.unwrap().used_percent, 40.0);
 }
+
+// ---- The way an official check goes out (endpoint_network.rs) ----
+
+const SIGNED_IN: &str = r#"
+const args = process.argv.slice(2).join(' ');
+if (args === '--version') console.log('2.1.358 (Claude Code)');
+else if (args === 'auth status --json') console.log(JSON.stringify({ loggedIn: true }));
+else process.exit(1);
+"#;
+
+/// A signed-in Claude account, and what a check of `http://official.invalid`
+/// reports: a name nothing resolves, so only a proxy can answer for it.
+struct Official {
+    f: Fixture,
+    account: AccountView,
+}
+impl Official {
+    async fn new() -> Self {
+        let f = Fixture::new();
+        let account = f.create(ProviderKind::ClaudeCode).await;
+        test_clients::install(&f.root, "claude", SIGNED_IN);
+        let stored = json!({"claudeAiOauth": {"accessToken": "official-token"}});
+        fs::write(
+            Path::new(&account.storage_path).join(".credentials.json"),
+            stored.to_string(),
+        )
+        .unwrap();
+        Self { f, account }
+    }
+    fn environment(&self, environment: Value) {
+        let store = &self.f.state.store;
+        let mut profile = store
+            .get_endpoint_profile(self.account.profile_id)
+            .unwrap()
+            .unwrap();
+        profile.environment = serde_json::from_value(environment).unwrap();
+        store.update_endpoint_profile(&profile).unwrap();
+    }
+    fn settings(&self, text: &str) {
+        fs::write(
+            Path::new(&self.account.storage_path).join("settings.json"),
+            text,
+        )
+        .unwrap();
+    }
+    async fn check(&self, api: &str) -> Report {
+        let record = record(&self.f.state, self.account.id).unwrap();
+        let (_, reference) = pin(&self.f.state, &format!("account:{}", record.id)).unwrap();
+        let home = PathBuf::from(&self.account.storage_path);
+        let operation = Operation {
+            state: &self.f.state,
+            record: &record,
+            generation: Uuid::new_v4(),
+            spec: account_spec(&self.f.root, &ProviderKind::ClaudeCode, &reference, home),
+            reference,
+            cancel: None,
+            ready: None,
+        };
+        claude::usage(&operation, api).await.unwrap()
+    }
+}
+fn third_party_key(f: &Fixture) -> Value {
+    let name = "TENDLY_SECRET_THIRD_PARTY";
+    crate::secrets::store(&f.state.state_dir, name, "third-party-key").unwrap();
+    json!({"kind": "secret_ref", "reference": format!("env:{name}")})
+}
+fn literal(value: &str) -> Value {
+    json!({"kind": "literal", "value": value})
+}
+
+#[tokio::test]
+async fn endpoint_network_carries_the_official_claude_check() {
+    let official = Official::new().await;
+    let answer = json!({"five_hour": {"utilization": 42}});
+    let (named, through_named) = test_clients::web(200, answer.clone()).await;
+    let (settings, through_settings) = test_clients::web(200, answer).await;
+    let api = "http://official.invalid/oauth";
+    let used = |report: &Report| report.usage.as_ref().unwrap().availability.clone();
+
+    assert_eq!(used(&official.check(api).await), "query_failed", "direct");
+
+    // The endpoint's own, with a third party's address and keys beside it:
+    // neither may reach the official request.
+    official.environment(json!({
+        "HTTP_PROXY": literal(&named),
+        "ANTHROPIC_BASE_URL": literal("http://third-party.invalid"),
+        "ANTHROPIC_AUTH_TOKEN": third_party_key(&official.f),
+        "ANTHROPIC_API_KEY": third_party_key(&official.f),
+    }));
+    assert_eq!(used(&official.check(api).await), "available");
+    let asked = std::mem::take(&mut *through_named.lock().unwrap());
+    assert_eq!(asked.len(), 2);
+    for asked in asked {
+        assert!(asked.uri.starts_with("http://official.invalid/oauth/"));
+        assert_eq!(asked.header("authorization"), Some("Bearer official-token"));
+        assert!(!format!("{asked:?}").contains("third-party"));
+    }
+
+    // Claude Code's own settings, when the endpoint says nothing.
+    official.environment(json!({}));
+    official.settings(
+        &json!({"apiKeyHelper": "PRIVATE-A", "env": {"HTTP_PROXY": settings, "ANTHROPIC_AUTH_TOKEN": "PRIVATE-B",
+            "ANTHROPIC_BASE_URL": "http://third-party.invalid"}})
+        .to_string(),
+    );
+    let report = official.check(api).await;
+    assert_eq!(used(&report), "available");
+    assert!(!format!("{report:?}").contains("PRIVATE"));
+    let asked = std::mem::take(&mut *through_settings.lock().unwrap());
+    assert_eq!(asked.len(), 2);
+    assert!(!format!("{asked:?}").contains("PRIVATE"));
+    assert!(
+        asked
+            .iter()
+            .all(|asked| asked.uri.starts_with("http://official.invalid/oauth/"))
+    );
+
+    // The account's saved proxy sets the names Claude Code reads first.
+    let proxy = ProxyPatch {
+        proxy_url: Some(named.clone()),
+    };
+    let _ = set_proxy(
+        State(official.f.state.clone()),
+        RoutePath(official.account.id),
+        Json(proxy),
+    )
+    .await
+    .unwrap();
+    assert_eq!(used(&official.check(api).await), "available");
+    assert_eq!(through_named.lock().unwrap().len(), 2);
+    assert!(through_settings.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn endpoint_network_reads_past_a_broken_claude_settings_file() {
+    let official = Official::new().await;
+    let (api, seen) = test_clients::web(200, json!({"five_hour": {"utilization": 42}})).await;
+    for broken in ["{\"env\": {\"HTTP_PROXY\": PRIVATE", "[]", ""] {
+        official.settings(broken);
+        let report = official.check(&api).await;
+        assert_eq!(report.usage.as_ref().unwrap().availability, "available");
+        assert!(report.error.is_none() && !format!("{report:?}").contains("PRIVATE"));
+    }
+    assert_eq!(seen.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn endpoint_network_tells_a_refused_request_from_a_refused_credential() {
+    let official = Official::new().await;
+    for (status, availability) in [(401, "unauthorized"), (403, "forbidden")] {
+        let (api, _) = test_clients::web(status, json!({"error": "provider-diagnostic"})).await;
+        let report = official.check(&api).await;
+        assert_eq!(report.usage.as_ref().unwrap().availability, availability);
+        assert!(!format!("{report:?}").contains("provider-diagnostic"));
+    }
+}
+
+#[tokio::test]
+async fn endpoint_network_reaches_the_client_of_every_official_check() {
+    let f = Fixture::new();
+    let account = f.create(ProviderKind::Gemini).await;
+    let store = &f.state.store;
+    let mut profile = store
+        .get_endpoint_profile(account.profile_id)
+        .unwrap()
+        .unwrap();
+    profile.environment = serde_json::from_value(json!({
+        "HTTPS_PROXY": literal("http://127.0.0.1:1001"), "GEMINI_API_KEY": third_party_key(&f),
+    }))
+    .unwrap();
+    store.update_endpoint_profile(&profile).unwrap();
+    let log = f.root.join("environment.json");
+    test_clients::install(
+        &f.root,
+        "agy",
+        &format!(
+            "import {{ writeFileSync }} from 'node:fs'; const {{ HTTPS_PROXY, GEMINI_API_KEY }} = process.env; writeFileSync({}, JSON.stringify({{ HTTPS_PROXY, GEMINI_API_KEY }}));",
+            json!(log)
+        ),
+    );
+    let record = record(&f.state, account.id).unwrap();
+    let _ = run_operation(&f.state, record, Job::Usage).await;
+    let seen: Value = serde_json::from_slice(&fs::read(log).unwrap()).unwrap();
+    assert_eq!(seen, json!({"HTTPS_PROXY": "http://127.0.0.1:1001"}));
+}
+
+#[tokio::test]
+async fn endpoint_network_changes_make_earlier_quota_failures_and_figures_old() {
+    let official = Official::new().await;
+    let (state, id) = (&official.f.state, official.account.id);
+    let mut failed = view(state, id).unwrap();
+    failed.usage = Some(serde_json::from_value(json!({"availability": "forbidden"})).unwrap());
+    note_attempt(state, id, ProviderKind::ClaudeCode, Ok(&failed));
+    state
+        .accounts
+        .inner
+        .lock()
+        .unwrap()
+        .views
+        .insert(id, failed);
+    assert_eq!(view(state, id).unwrap().quota_refresh.unwrap().failures, 1);
+    network_changed(state, official.account.profile_id);
+    let after = view(state, id).unwrap();
+    assert!(after.usage.is_none());
+    let refresh = after.quota_refresh.unwrap();
+    assert_eq!((refresh.failures, refresh.last_error), (0, None));
+
+    // Figures from the old route stay, as earlier ones.
+    let mut read = view(state, id).unwrap();
+    read.limits = Some(
+        serde_json::from_value(
+            json!({"primary": {"used_percent": 100.0, "resets_at": 4_000_000_000_i64}}),
+        )
+        .unwrap(),
+    );
+    read.checked_at = Some(chrono::Utc::now().to_rfc3339());
+    read.usage = Some(serde_json::from_value(json!({"availability": "available"})).unwrap());
+    state.accounts.inner.lock().unwrap().views.insert(id, read);
+    assert!(!view(state, id).unwrap().quota_refresh.unwrap().stale);
+    network_changed(state, official.account.profile_id);
+    let after = view(state, id).unwrap();
+    assert!(after.quota_refresh.unwrap().stale);
+    assert!(after.exhausted.is_some(), "still the same used-up account");
+}

@@ -9,7 +9,11 @@
 //!
 //! A check is billed by the endpoint as one very short call per model, which is
 //! why the interface says so before it runs and why the batch is capped.
-use crate::{ApiError, providers};
+use crate::{
+    ApiError,
+    endpoint_network::{Connection, Network, Otherwise, Route},
+    providers,
+};
 use futures_util::StreamExt;
 use serde::Serialize;
 use std::{
@@ -75,10 +79,11 @@ pub fn plan(profile: &EndpointProfile) -> Result<ProbePlan, ApiError> {
         ));
     }
     let client = crate::adapters::agent(profile.provider)?;
-    let api = client.probe_api(profile);
+    let addressed = crate::endpoint_network::literal_address(profile)?;
+    let api = client.probe_api(&addressed);
     // The path is the one a check would use; a placeholder model names it
     // without implying anything about a real one.
-    let Some((suffix, _)) = client.probe_call(profile, "model") else {
+    let Some((suffix, _)) = client.probe_call(&addressed, "model") else {
         return Err(ApiError::bad(format!(
             "{} cannot be checked without starting it",
             client.kind().label()
@@ -87,7 +92,7 @@ pub fn plan(profile: &EndpointProfile) -> Result<ProbePlan, ApiError> {
     Ok(ProbePlan {
         client: client.kind().label(),
         api,
-        path: probe_url(profile, &suffix)?.path().to_owned(),
+        path: probe_url(&addressed, &suffix)?.path().to_owned(),
         // A client with a choice of API (Pi) guesses when the profile is silent.
         guessed: !client.apis().is_empty() && profile.api.is_none(),
     })
@@ -110,11 +115,9 @@ pub async fn probe(
     }
     let models = clean(models)?;
     let client = crate::adapters::agent(profile.provider)?;
-    let secret = profile
-        .secret_ref
-        .as_deref()
-        .map(|reference| crate::secrets::resolve_reference(state_dir, reference))
-        .transpose()?;
+    let network = Network::of(state_dir, profile)?;
+    let endpoint = crate::endpoint_network::connection(state_dir, profile)?;
+    let profile = &endpoint.profile;
     // What each client would send, per model: a check is only worth running if
     // it is the request that client makes.
     let mut plan = Vec::with_capacity(models.len());
@@ -128,15 +131,15 @@ pub async fn probe(
         plan.push((model, probe_url(profile, &suffix)?, body));
     }
     let api = client.probe_api(profile);
-    let connection = connection(profile)?;
+    // Every check goes to the one endpoint, so they share its route.
+    let route = network.route(&probe_url(profile, "")?, Otherwise::Inherit)?;
+    let connection = connection(route)?;
     let mut results: Vec<(usize, ProbeResult)> =
         futures_util::stream::iter(plan.into_iter().enumerate())
             .map(|(index, (model, url, body))| {
                 let run = Run {
                     connection: &connection,
-                    client,
-                    profile,
-                    secret: secret.as_deref(),
+                    endpoint: &endpoint,
                     api,
                 };
                 async move {
@@ -180,30 +183,25 @@ pub fn probe_url(profile: &EndpointProfile, suffix: &str) -> Result<Url, ApiErro
     Ok(url)
 }
 
-/// What every check in a run shares: the connection, the client whose request
-/// shape is used, the profile that decides headers and proxy, the credential
-/// and the protocol being spoken.
+/// What every check in a run shares: the connection, the endpoint with the
+/// credential its sessions use, and the protocol being spoken.
 struct Run<'a> {
     connection: &'a reqwest::Client,
-    client: &'static dyn crate::adapters::ClientAdapter,
-    profile: &'a EndpointProfile,
-    secret: Option<&'a str>,
+    endpoint: &'a Connection,
     api: &'static str,
 }
 
 async fn one(run: &Run<'_>, model: String, url: Url, body: serde_json::Value) -> ProbeResult {
     let Run {
         connection,
-        client,
-        profile,
-        secret,
+        endpoint,
         api,
     } = *run;
     let request = connection
         .post(url)
         .header("Accept", "application/json")
         .json(&body);
-    let request = crate::adapters::authorize(client, profile, request, secret);
+    let request = endpoint.authorize(request);
     let started = Instant::now();
     let response = match tokio::time::timeout(TIMEOUT, request.send()).await {
         Ok(Ok(response)) => response,
@@ -337,17 +335,13 @@ async fn read(mut response: reqwest::Response) -> Vec<u8> {
     bytes
 }
 
-fn connection(profile: &EndpointProfile) -> Result<reqwest::Client, ApiError> {
-    let mut builder = reqwest::Client::builder()
+fn connection(route: Route) -> Result<reqwest::Client, ApiError> {
+    let builder = reqwest::Client::builder()
         .timeout(TIMEOUT)
         .connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none());
-    if let Some(proxy) = profile.proxy_url.as_deref() {
-        builder = builder
-            .no_proxy()
-            .proxy(reqwest::Proxy::all(proxy).map_err(|_| ApiError::bad("Invalid HTTP(S) proxy"))?);
-    }
-    builder
+    route
+        .client(builder)
         .build()
         .map_err(|_| ApiError::bad("Unable to configure the model-check connection"))
 }

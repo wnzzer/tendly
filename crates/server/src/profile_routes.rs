@@ -277,6 +277,7 @@ pub(super) async fn update_profile(
     let mut p = db(&state, move |s| s.get_endpoint_profile(id))
         .await?
         .ok_or_else(|| ApiError::missing("Profile"))?;
+    let before = p.clone();
     let map = input
         .as_object()
         .ok_or_else(|| ApiError::bad("Expected profile object"))?;
@@ -338,6 +339,7 @@ pub(super) async fn update_profile(
     providers::validate_profile(&p)?;
     let save = p.clone();
     db(&state, move |s| s.update_endpoint_profile(&save)).await?;
+    crate::endpoint_network::saved(&state, &before, &p).await?;
     Ok(Json(p))
 }
 pub(super) async fn delete_profile(

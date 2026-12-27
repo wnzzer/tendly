@@ -11,7 +11,7 @@
 //!
 //! agy keeps each conversation in a SQLite database of its own encoding;
 //! gemini_usage.rs reads what each one spent, for the usage page.
-use super::{AccountOperations, CatalogStep, ClientAdapter, EndpointLaunch};
+use super::{AccountOperations, CatalogStep, ClientAdapter, EndpointLaunch, KeyVariable};
 use crate::model_catalog::ModelCatalog;
 use crate::usage::{FileState, Source};
 use crate::{ApiError, AppState};
@@ -222,6 +222,27 @@ impl ClientAdapter for Gemini {
             "GOOGLE_GEMINI_BASE_URL",
             "AGY_ADC_AUTH",
         ]
+    }
+    fn key_variables(&self) -> &'static [KeyVariable] {
+        &[
+            KeyVariable {
+                name: "GEMINI_API_KEY",
+                header: None,
+            },
+            KeyVariable {
+                name: "GOOGLE_API_KEY",
+                header: None,
+            },
+        ]
+    }
+    fn secret_variable(&self, _profile: &EndpointProfile) -> Option<&'static str> {
+        Some("GEMINI_API_KEY")
+    }
+    // Without an endpoint or key agy stays on its Google account, which has no
+    // use for an address.
+    fn endpoint_variable(&self, profile: &EndpointProfile) -> Option<&'static str> {
+        (configures_endpoint(profile) || super::environment_has_key(self, profile))
+            .then_some("GOOGLE_GEMINI_BASE_URL")
     }
     fn account_prefixes(&self) -> &'static [&'static str] {
         &["GEMINI_", "GOOGLE_GEMINI_", "AGY_", "ANTIGRAVITY_"]

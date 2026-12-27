@@ -1,5 +1,6 @@
 //! A fresh QuickJS VM for each query: no filesystem, process, modules or ambient network.
 use super::{Auth, Config, KEY_PLACEHOLDER, RESERVED_HEADERS, Unit};
+use crate::endpoint_network::Route;
 use rquickjs::{Context, Function, Promise, Runtime};
 use serde_json::{Value, json};
 use std::{
@@ -84,28 +85,27 @@ pub(super) fn normalize(value: &Value, unit: &Unit) -> Result<String, String> {
 pub(super) fn run(
     config: Config,
     key: Option<String>,
-    proxy: Option<String>,
+    route: Option<Route>,
 ) -> Result<String, String> {
-    run_with_deadline(config, key, proxy, DEADLINE)
+    run_with_deadline(config, key, route, DEADLINE)
 }
 fn run_with_deadline(
     config: Config,
     key: Option<String>,
-    proxy: Option<String>,
+    route: Option<Route>,
     duration: Duration,
 ) -> Result<String, String> {
     let deadline = Instant::now() + duration;
     let base = allowed_url(&config.query_url)?;
-    let mut builder = reqwest::blocking::Client::builder()
+    let builder = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(duration)
-        .no_proxy();
-    if let Some(proxy) = proxy {
-        builder = builder.proxy(reqwest::Proxy::all(&proxy).map_err(|_| "Invalid profile proxy")?);
+        .timeout(duration);
+    let client = match route {
+        Some(route) => route.blocking(builder),
+        None => builder.no_proxy(),
     }
-    let client = builder
-        .build()
-        .map_err(|_| "Cannot initialize balance HTTP client")?;
+    .build()
+    .map_err(|_| "Cannot initialize balance HTTP client")?;
     let runtime = Runtime::new().map_err(|_| "Cannot initialize JavaScript")?;
     runtime.set_memory_limit(16 * 1024 * 1024);
     runtime.set_max_stack_size(512 * 1024);

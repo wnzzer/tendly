@@ -52,6 +52,14 @@ Unix 上目录为 0700，受管理 manifest、配置、凭证和 reset 元数据
 
 点击“查询用量”时，Tendly 会从官方客户端的 native store（macOS Keychain `Claude Code-credentials`，或 Linux/兼容环境的官方 `.credentials.json`）在服务端内存中取得 OAuth access token，并请求官方 `GET https://api.anthropic.com/api/oauth/usage`。该请求参考 [CPA Usage Keeper](https://github.com/Willxup/cpa-usage-keeper) 使用的 [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 逻辑：解析 `five_hour`、`seven_day`、模型窗口的 `utilization` 和 `resets_at`。默认只有用户点击时触发（打开该账号的「自动查询剩余额度」后由服务端按下节的节奏查询），不把 token 写进数据库/日志/浏览器；凭证找不到或官方接口不可用时明确显示原因。
 
+查询走的网络与该账号的会话一致，按以下顺序决定代理：
+
+1. 该账号对应的端点（一个账号只对应一个端点）环境变量里的 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY`（大小写均可，包括“移除该变量”和密钥引用），其次是账号的代理设置；
+2. Claude 账号再按 Claude Code 自己的规则叠加它配置目录下 `settings.json` 的 `env`：同名变量以该文件为准，小写名优先于大写名。Tendly 只取这四种代理变量；文件不存在、超过 1 MiB 或格式错误时忽略。独立账号只读自己的目录；
+3. 都没有时直连，不使用 Tendly 服务器 shell 里的代理。
+
+同一端点里的密钥和 `ANTHROPIC_BASE_URL` 等地址变量不影响官方查询：官方凭证只发往官方地址。接口返回 401 时提示重新登录；返回 403 表示官方拒绝了这次请求，可能是网络出口或账号权限，应先检查端点代理。
+
 Claude 的 quota reset 仍不提供。CPA/CLIProxyAPI 的 `reset-quota` 主要清理其代理路由的 cooldown，不等于重置 Anthropic 订阅额度，不能直接当作 Claude 官方额度重置。
 
 Anthropic 官方说明：未经批准，不允许第三方开发者为产品提供 claude.ai 登录或额度，包括基于 Agent SDK 的产品。这里的实现不新增登录流程、不交换 token、不代理模型请求，只在用户主动点击时读取本机官方登录上下文并调用官方 usage endpoint；遇到官方拒绝或接口变化，应明确提示 unavailable，而不是伪造数字。

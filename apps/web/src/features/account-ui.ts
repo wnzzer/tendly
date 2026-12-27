@@ -22,6 +22,7 @@ export type AccountUsageAvailability =
   | "query_failed"
   | "rate_limited"
   | "unauthorized"
+  | "forbidden"
   | "cached";
 /** Explicit Claude usage snapshot; source identifies OAuth or status-line data. */
 export interface AccountUsage {
