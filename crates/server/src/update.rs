@@ -790,11 +790,24 @@ pub async fn install(
         "tendly-server"
     });
     // Trust the binary, not the package's name for it.
-    let answer = Command::new(&binary)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
+    let answer = async {
+        let mut command = Command::new(&binary);
+        command
+            .arg("--version")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        // A concurrent fork during unpack can keep the binary open for writing
+        // until that child execs. Allow a short, bounded wait for ETXTBSY.
+        for delay in [5, 10, 20, 40] {
+            match command.output().await {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                result => return result,
+            }
+        }
+        command.output().await
+    };
     let answer = tokio::time::timeout(Duration::from_secs(30), answer)
         .await
         .map_err(|_| "The new binary did not answer".to_owned())?

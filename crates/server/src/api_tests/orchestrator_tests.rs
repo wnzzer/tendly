@@ -3133,18 +3133,24 @@ async fn retrying_a_queued_ticket_lifts_its_wait_and_only_queued_tickets_retry()
 
 #[tokio::test]
 async fn ready_reports_inside_the_idle_window_send_together() {
+    use crate::scheduler::pass_with_delivery_clock;
     let (f, brain, workers) = inbox_fixture().await;
     assert_eq!(crate::scheduler::settings(&f.state).brain_window_ms, 5_000);
     set_brain_window(&f, 3_000).await;
     inbox_report(&f, &workers[0], "ready", "First ready").await;
-    let next = crate::scheduler::pass(&f.state).await;
-    assert!(next <= Duration::from_millis(3_000));
+    // Waiting for other tests' scheduler passes can take the whole window.
+    let first = f.state.store.brain_inbox(brain).unwrap()[0]
+        .report
+        .created_at;
+    let next = pass_with_delivery_clock(&f.state, || first + chrono::Duration::seconds(1)).await;
+    assert_eq!(next, Duration::from_secs(2));
     assert!(inbox_messages(&f, brain).is_empty());
     inbox_report(&f, &workers[1], "ready", "Second ready").await;
 
-    wait_told(&f, brain, "First ready").await;
+    pass_with_delivery_clock(&f.state, || first + chrono::Duration::seconds(3)).await;
     let messages = inbox_messages(&f, brain);
     assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("First ready"), "{messages:?}");
     assert!(messages[0].contains("Second ready"), "{messages:?}");
     f.state.chats.shutdown().await;
 }

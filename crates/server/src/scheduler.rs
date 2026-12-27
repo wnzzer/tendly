@@ -499,6 +499,13 @@ pub fn spawn(state: AppState) {
 
 /// Start what can start, then tell brains what their workers reported.
 pub async fn pass(state: &AppState) -> Duration {
+    pass_with_delivery_clock(state, Utc::now).await
+}
+
+pub(crate) async fn pass_with_delivery_clock(
+    state: &AppState,
+    now: impl Fn() -> DateTime<Utc>,
+) -> Duration {
     let _pass = PASS.lock().await;
     if !dispatch_paused(state) {
         forget_held_starts();
@@ -538,7 +545,7 @@ pub async fn pass(state: &AppState) -> Duration {
     if let Err(error) = start_ready(state).await {
         tracing::warn!("scheduler could not start tickets: {}", error.message);
     }
-    match deliver(state).await {
+    match deliver(state, now).await {
         Ok(next) => next,
         Err(error) => {
             tracing::warn!("scheduler could not deliver reports: {}", error.message);
@@ -1581,7 +1588,7 @@ fn decision(item: &tendly_persistence::PendingReport) -> bool {
 
 /// Keep the delivery cursor behind suppressed progress until there is a decision.
 /// A stopped brain never starts just to receive its inbox.
-async fn deliver(state: &AppState) -> Result<Duration, ApiError> {
+async fn deliver(state: &AppState, now: impl Fn() -> DateTime<Utc>) -> Result<Duration, ApiError> {
     let mut brains: std::collections::HashSet<_> =
         db(state, |store| store.brains_with_pending_decisions())
             .await?
@@ -1632,7 +1639,7 @@ async fn deliver(state: &AppState) -> Result<Duration, ApiError> {
         };
         let approval_waiting = pending.iter().any(approval);
         let turn_ended = chat.last_turn_ended();
-        let elapsed = (Utc::now() - first).to_std().unwrap_or_default();
+        let elapsed = (now() - first).to_std().unwrap_or_default();
         if !approval_waiting && turn_ended.is_none_or(|ended| ended < first) && elapsed < window {
             next = next.min(window - elapsed);
             continue;
