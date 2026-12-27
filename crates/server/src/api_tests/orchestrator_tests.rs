@@ -2157,6 +2157,146 @@ async fn large_dependency_handoffs_fit_launch_and_restart_and_legacy_reports_are
     f.state.chats.shutdown().await;
 }
 
+/// Prints what the acceptance command's `CARGO_TARGET_DIR` is.
+#[cfg(unix)]
+const PRINT_TARGET: &str = "printenv CARGO_TARGET_DIR || echo target-unset";
+
+/// The output of the first ticket's command condition, once it has run. The
+/// cross-review a code ticket also gets is left running.
+#[cfg(unix)]
+async fn command_output(f: &Fixture, requirement: &str) -> String {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let view = view_of(f, requirement).await;
+            let condition = &view["tickets"][0]["acceptance"][0];
+            if condition["status"] == "passed" {
+                return condition["output"].as_str().unwrap_or_default().to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the command check ran")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn check_target_of_acceptance_commands_is_the_isolated_checkouts_own() {
+    use super::conversation_tests::wait_event;
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let planned = tool_text(
+        &agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({
+                "action": "plan",
+                "title": "Build where the worker builds",
+                "tickets": [{
+                    "key": "A",
+                    "title": "Build",
+                    "task": "Build it",
+                    "provider": "codex",
+                    "endpoint_id": f.endpoint("codex"),
+                    "deliverable": "code",
+                    "acceptance": [{ "label": "Target", "kind": "command", "run": PRINT_TARGET }],
+                }],
+            }),
+        )
+        .await,
+    );
+    let requirement = planned["requirement_id"].as_str().unwrap().to_owned();
+    let ticket: Uuid = planned["tickets"][0]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    call(
+        f.app(),
+        "POST",
+        &format!("/api/orchestrator/requirements/{requirement}/approve"),
+        Value::Null,
+    )
+    .await;
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    wait_event(&f, worker, "turn", Some("completed")).await;
+    let session = f.state.store.get_session(worker).unwrap().unwrap();
+    assert!(session.checkout_base.is_some());
+    let target = PathBuf::from(session.checkout_path.unwrap()).join("target");
+    let reported = agent_call(
+        &f,
+        &token_of(&f, worker),
+        "tendly_report",
+        json!({ "state": "ready", "summary": "Built" }),
+    )
+    .await;
+    assert_eq!(reported["isError"], false, "{reported}");
+    assert_eq!(
+        command_output(&f, &requirement).await,
+        target.to_string_lossy()
+    );
+
+    // What the session says about the variable wins, set or unset.
+    // It can only be edited while the session is stopped.
+    let (code, stopped) = call(
+        f.app(),
+        "POST",
+        &format!("/api/sessions/{worker}/stop"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{stopped}");
+    for (value, expected) in [
+        (
+            json!({"kind":"literal","value":"custom-target"}),
+            "custom-target",
+        ),
+        (json!({"kind":"unset"}), "target-unset"),
+    ] {
+        let (code, saved) = call(
+            f.app(),
+            "PATCH",
+            &format!("/api/sessions/{worker}/environment"),
+            json!({"environment":{"CARGO_TARGET_DIR":value}}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{saved}");
+        let (code, checked) = call(
+            f.app(),
+            "POST",
+            &format!("/api/orchestrator/tickets/{ticket}/recheck"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{checked}");
+        let output = command_output(&f, &requirement).await;
+        assert!(output.starts_with(expected), "{output}");
+    }
+
+    // Outside an isolated checkout nothing changes: no session, or one that
+    // works in the workspace directory.
+    let mut record = f.state.store.ticket(ticket).unwrap().unwrap();
+    for session in [None, Some(brain)] {
+        record.session_id = session;
+        let context = crate::orchestrator::ticket_check_context(&f.state, &record)
+            .await
+            .unwrap();
+        assert!(!context.env.contains_key("CARGO_TARGET_DIR"));
+        assert!(
+            !context
+                .env_remove
+                .iter()
+                .any(|key| key == "CARGO_TARGET_DIR")
+        );
+    }
+}
+
 /// A local origin with an existing test branch that is one commit ahead of main.
 fn ticket_origin(f: &Fixture) -> PathBuf {
     let repo = f.path.join("repo");

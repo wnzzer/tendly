@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 use tendly_domain::{SessionId, WorktreeSetup};
+use tendly_runtime::SpawnSpec;
 use tokio::{io::AsyncReadExt, process::Command, sync::watch};
 
 const MAX_COPY_PATHS: usize = 32;
@@ -209,7 +210,12 @@ async fn run(
     if let Some(command) = &setup.command {
         log.line(format!("$ {command}"));
         let shared = Arc::new(Mutex::new(log));
-        let outcome = run_command(command, home, worktree, branch, shared.clone()).await;
+        let outcome = match command_environment(state, session, worktree).await {
+            Ok(environment) => {
+                run_command(command, environment, home, worktree, branch, shared.clone()).await
+            }
+            Err(error) => Err(error.message),
+        };
         log = Arc::try_unwrap(shared)
             .map(|log| log.into_inner().expect("setup log"))
             .unwrap_or_default();
@@ -308,11 +314,54 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// What the setup command inherits from the server, and where Cargo builds
+/// when the worktree is a worker's own: the rule its client and its checks
+/// follow too.
+async fn command_environment(
+    state: &AppState,
+    session: SessionId,
+    worktree: &Path,
+) -> std::result::Result<SpawnSpec, ApiError> {
+    let session = crate::session_record(state, session).await?;
+    let mut spec = SpawnSpec {
+        program: String::new(),
+        args: Vec::new(),
+        cwd: worktree.to_path_buf(),
+        env: Default::default(),
+        env_remove: crate::bridge::tendly_secrets()
+            .chain(crate::bridge::host_client_session())
+            .chain(
+                std::env::vars()
+                    .map(|(key, _)| key)
+                    .filter(|key| key.starts_with("GIT_")),
+            )
+            .collect(),
+    };
+    let overrides = session
+        .environment
+        .iter()
+        .filter(|(key, _)| *key == crate::launch::CARGO_TARGET)
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let launch = crate::environment::Launch {
+            main_model: None,
+            main_context: None,
+        };
+        crate::launch::apply_environment(&state, &session, &overrides, &mut spec, launch)?;
+        Ok(spec)
+    })
+    .await
+    .map_err(ApiError::internal)?
+}
+
 /// Run the setup command in the worktree through the person's shell, as a
 /// terminal there would: a login, interactive shell on Unix, so the `PATH`
 /// their profile sets (nvm, pnpm) is the one it sees. Nothing reads its input.
 async fn run_command(
     command: &str,
+    environment: SpawnSpec,
     home: &Path,
     worktree: &Path,
     branch: &str,
@@ -320,17 +369,11 @@ async fn run_command(
 ) -> std::result::Result<bool, String> {
     let shell = crate::user_shell::shell();
     let mut process = Command::from(crate::user_shell::command(&shell, command));
-    for key in crate::bridge::tendly_secrets()
-        .chain(crate::bridge::host_client_session())
-        .chain(
-            std::env::vars()
-                .map(|(key, _)| key)
-                .filter(|key| key.starts_with("GIT_")),
-        )
-    {
+    for key in &environment.env_remove {
         process.env_remove(key);
     }
     process
+        .envs(&environment.env)
         .current_dir(worktree)
         .env("TENDLY_WORKSPACE_ROOT", home)
         .env("TENDLY_WORKTREE", worktree)
