@@ -33,6 +33,15 @@ impl Asked {
 /// A stand-in endpoint, and equally a stand-in HTTP proxy: it answers every
 /// request with `status` and `body` and keeps what it was asked.
 pub async fn web(status: u16, body: Value) -> (String, Arc<Mutex<Vec<Asked>>>) {
+    web_at(std::net::Ipv4Addr::LOCALHOST.into(), status, body).await
+}
+
+/// The same at another address of this machine.
+pub async fn web_at(
+    at: std::net::IpAddr,
+    status: u16,
+    body: Value,
+) -> (String, Arc<Mutex<Vec<Asked>>>) {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let kept = asked.clone();
     let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
@@ -43,7 +52,7 @@ pub async fn web(status: u16, body: Value) -> (String, Arc<Mutex<Vec<Asked>>>) {
         let status = axum::http::StatusCode::from_u16(status).unwrap();
         std::future::ready((status, axum::Json(body.clone())))
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind((at, 0)).await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (base, asked)

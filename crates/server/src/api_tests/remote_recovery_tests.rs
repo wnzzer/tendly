@@ -1085,7 +1085,15 @@ async fn remote_recovery_lists_the_endpoints_of_a_machine_for_the_person() {
     let named: Vec<_> = found.keys().map(String::as_str).collect();
     assert_eq!(
         named,
-        ["id", "name", "provider", "model", "usable", "reason"]
+        [
+            "id",
+            "name",
+            "provider",
+            "model",
+            "usable",
+            "reason",
+            "catalog_error"
+        ]
     );
 
     // Away it is no error: the ticket's own endpoint can still be kept.
@@ -1096,6 +1104,67 @@ async fn remote_recovery_lists_the_endpoints_of_a_machine_for_the_person() {
     assert_eq!(said["endpoints"], json!([]));
     assert!(said["problem"].is_string(), "{said}");
     rig.back().await;
+    rig.end().await;
+}
+
+/// One whose key and address do not go together there runs all the same, on the
+/// model it has; what it cannot list its models for is said on both ways.
+#[tokio::test]
+async fn remote_recovery_tells_why_an_endpoint_there_lists_no_models() {
+    let mut rig = Rig::new().await;
+    let id = rig.there.endpoint("codex");
+    let mut profile = rig
+        .there
+        .state
+        .store
+        .get_endpoint_profile(id)
+        .unwrap()
+        .unwrap();
+    profile.endpoint_url = Some("http://saved.invalid".into());
+    profile.environment = serde_json::from_value(json!({
+        "OPENAI_BASE_URL": {"kind": "literal", "value": "http://other.invalid"},
+        "OPENAI_API_KEY": {"kind": "secret_ref", "reference": "env:TENDLY_SECRET_THERE"},
+    }))
+    .unwrap();
+    crate::secrets::store(
+        &rig.there.state.state_dir,
+        "TENDLY_SECRET_THERE",
+        "fixture-key",
+    )
+    .unwrap();
+    rig.there
+        .state
+        .store
+        .update_endpoint_profile(&profile)
+        .unwrap();
+
+    let path = format!("/api/peers/{}/endpoints", rig.machine);
+    let (status, said) = call(rig.here.app(), "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    let endpoints = said["endpoints"].as_array().unwrap();
+    let found = endpoints
+        .iter()
+        .find(|found| found["id"] == json!(id))
+        .unwrap();
+    assert_eq!(found["usable"], true, "{found}");
+    assert_eq!(found["reason"], Value::Null, "{found}");
+    let why = found["catalog_error"].as_str().unwrap();
+    assert!(
+        why.contains("OPENAI_BASE_URL") && why.contains("wrong address"),
+        "{why}"
+    );
+
+    let named = rig.remote("A", "conclusion", json!({ "model": "fixture-model" }));
+    let arguments = json!({ "action": "plan", "title": "Work", "tickets": [named] });
+    let said = agent_call(&rig.here, &rig.token, "tendly_ticket", arguments).await;
+    assert_eq!(said["isError"], true, "{said}");
+    let text = said["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("is unavailable on") && text.contains(why),
+        "{text}"
+    );
+    // On its own model it is sent out and runs.
+    rig.sent("B", "conclusion", json!({ "task": STAYS })).await;
     rig.end().await;
 }
 

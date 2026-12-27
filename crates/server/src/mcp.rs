@@ -230,7 +230,7 @@ pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn offline() -> Upstream {
@@ -421,8 +421,24 @@ mod tests {
         assert!(!ask(false), "anything else goes through the proxy");
     }
 
+    pub(crate) const RELAY_CHILD: &str = "TENDLY_TEST_MCP_RELAY_CHILD";
+
+    /// The relay as a session's client starts it: this test binary again, with
+    /// the environment of a launch
+    /// (`api_tests::endpoint_network_tests::a_worker_behind_a_proxy_still_reaches_tendly_here`).
+    #[tokio::test]
+    async fn the_relay_of_a_launch() {
+        if env::var_os(RELAY_CHILD).is_none() {
+            return;
+        }
+        let asked = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"tendly_report","arguments":{"state":"progress"}}});
+        let said = answer(&locate(), asked).await.unwrap();
+        assert_eq!(said["result"]["content"][0]["text"], "heard", "{said}");
+    }
+
     /// The address this machine would reach others from. Nothing is sent.
-    fn own_address() -> Option<std::net::IpAddr> {
+    pub(crate) fn own_address() -> Option<std::net::IpAddr> {
         let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
         socket.connect("192.0.2.1:9").ok()?;
         let address = socket.local_addr().ok()?.ip();

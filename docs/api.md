@@ -569,7 +569,7 @@ POST   /api/peers/invite               { grant } a one-time invite to this machi
 PUT    /api/peers/{id}                 { grant } what that machine may do here
 DELETE /api/peers/{id}                 unpair, on both sides
 GET    /api/peers/{id}/sessions        its workspaces and sessions
-GET    /api/peers/{id}/endpoints       its endpoints, for a ticket sent there: {endpoints:[{id,name,provider,model,usable,reason}],problem}
+GET    /api/peers/{id}/endpoints       its endpoints, for a ticket sent there: {endpoints:[{id,name,provider,model,usable,reason,catalog_error}],problem}
 GET    /api/peers/sessions             every paired machine's sessions at once, each with online and problem (the sidebar)
 ANY    /api/machines/:id/*             a call or socket for a session of a paired machine, passed on with this machine's key; needs full control there
 POST   /api/peers/{id}/open            { session_id? } a link to its window, signed in once
@@ -591,7 +591,7 @@ The other side of [the runs below](#tickets-run-for-another-machine): a ticket w
 
 While it waits, `waiting_for` names the machine in `reason`, and its `kind` is `machine` (another ticket is being sent there), `machine_away` (it does not answer), `machine_endpoint` (the endpoint there cannot run it now, for its quota for example), `machine_slots` (no place is free there) or `quota_reserve` (the endpoint there is down to the quota that machine keeps back by its own settings; `endpoint` is then the name of the machine). A full endpoint or its reserve holds up only the tickets for that endpoint. What needs a person is in `blocked`: no workspace there has this repository, the pairing is gone or refuses, or the ticket is no longer one that may be sent (R2 or above, a push target, code without `isolated`). It never starts here instead.
 
-`GET /api/peers/{id}/endpoints` is what the window offers when a ticket is sent out anew. It needs the `spawn` grant there. A machine that is away answers 200 with no endpoints and the reason in `problem`; one that refuses, or is too old to run tickets, is an error.
+`GET /api/peers/{id}/endpoints` is what the window offers when a ticket is sent out anew. It needs the `spawn` grant there. A machine that is away answers 200 with no endpoints and the reason in `problem`; one that refuses, or is too old to run tickets, is an error. `catalog_error` says why an endpoint could not list its models; that alone does not make it unusable.
 
 Tickets carry `remote` once they were sent, in every answer that shows them to the person:
 

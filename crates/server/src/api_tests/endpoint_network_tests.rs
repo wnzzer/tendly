@@ -765,3 +765,119 @@ async fn saving_other_settings_drops_what_the_earlier_ones_read() {
     secret(&f, "TENDLY_SECRET_NET", "another-key").await;
     assert_ne!(before, crate::endpoint_health::Key::new(&f.state, &profile));
 }
+
+/// A worker's reports go straight to Tendly on this machine, on loopback and
+/// where it is bound to another of the machine's addresses, whatever proxy and
+/// exemptions its endpoint has. The whole way: the endpoint as saved, the
+/// environment its launch gets, and the relay started with that.
+#[tokio::test]
+async fn a_worker_behind_a_proxy_still_reaches_tendly_here() {
+    use crate::mcp::tests::{RELAY_CHILD, own_address};
+    let heard = json!({"content": [{"type": "text", "text": "heard"}]});
+    let addresses = [Some(std::net::Ipv4Addr::LOCALHOST.into()), own_address()];
+    for address in addresses.into_iter().flatten() {
+        let (tendly, reported) = crate::test_clients::web_at(address, 200, heard.clone()).await;
+        let (proxy, through_proxy) = web(502, json!({})).await;
+        let bound = tendly.strip_prefix("http://").unwrap().parse().unwrap();
+        let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+        // The same state where the workers find it: listening at that address.
+        let mut listening = f.state.clone();
+        listening.security = crate::security::Security::for_test(bound, None);
+        let workspace = register(&f).await;
+        for fields in [
+            json!({"proxy_url": proxy}),
+            json!({"proxy_url": proxy, "environment": {"NO_PROXY": literal("internal.test")}}),
+            json!({"environment": {"HTTP_PROXY": literal(&proxy), "HTTPS_PROXY": literal(&proxy),
+                "NO_PROXY": literal("internal.test,.corp.test")}}),
+            json!({"environment": {"http_proxy": literal(&proxy), "all_proxy": literal(&proxy),
+                "no_proxy": literal("internal.test")}}),
+        ] {
+            for provider in ["claude_code", "codex", "gemini", "pi"] {
+                let mut fields = fields.clone();
+                fields["environment"]["FIXTURE_ENDPOINT"] = literal("1");
+                let id = create(&f, provider, fields.clone()).await;
+                let path = format!("/api/workspaces/{workspace}/sessions");
+                let wanted =
+                    json!({"title": "worker", "provider": provider, "endpoint_profile_id": id});
+                let (status, created) = call(f.app(), "POST", &path, wanted).await;
+                assert_eq!(status, StatusCode::CREATED, "{created}");
+                let session = created["id"].as_str().unwrap().parse().unwrap();
+                let session = f.state.store.get_session(session).unwrap().unwrap();
+                let spec = launch::build(&listening, &session, f.path.join("repo")).unwrap();
+                assert_eq!(spec.env["TENDLY_URL"], tendly);
+                assert!(spec.env.values().any(|value| *value == proxy), "{fields}");
+                let mut relay = tokio::process::Command::new(std::env::current_exe().unwrap());
+                relay.args([
+                    "--exact",
+                    "mcp::tests::the_relay_of_a_launch",
+                    "--nocapture",
+                ]);
+                for name in &spec.env_remove {
+                    relay.env_remove(name);
+                }
+                let output = relay
+                    .envs(&spec.env)
+                    .env(RELAY_CHILD, "1")
+                    .output()
+                    .await
+                    .unwrap();
+                let said = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && said.contains("1 passed"),
+                    "{provider} {address} {fields}: {said}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let asked = taken(&reported);
+                assert_eq!(asked.len(), 1);
+                assert_eq!(asked[0].uri, "/api/agent/call");
+                assert_eq!(
+                    asked[0].header("authorization"),
+                    Some(format!("Bearer {}", spec.env["TENDLY_AGENT_TOKEN"]).as_str())
+                );
+                assert!(taken(&through_proxy).is_empty(), "{provider} {fields}");
+            }
+        }
+    }
+}
+
+/// An endpoint whose key and address do not go together cannot list its models,
+/// and still runs: it is not called unusable, and only a ticket that names a
+/// model nobody can confirm is refused, with the reason.
+#[tokio::test]
+async fn an_unpaired_address_is_no_reason_to_call_the_endpoint_unusable() {
+    use super::orchestrator_tests::{brain_with_token, ticket};
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (_, token) = brain_with_token(&f).await;
+    secret(&f, "TENDLY_SECRET_NET", "fixture-key").await;
+    let id = create(
+        &f,
+        "claude_code",
+        json!({"endpoint_url": "http://saved.invalid", "secret_ref": "env:TENDLY_SECRET_NET",
+            "environment": {"ANTHROPIC_BASE_URL": literal("http://other.invalid")}}),
+    )
+    .await;
+    let plan = async |model: Value| {
+        let mut input = ticket(&f, "A", &[], "conclusion");
+        input["provider"] = json!("claude_code");
+        input["endpoint_id"] = json!(id);
+        input["model"] = model;
+        let arguments = json!({"action": "plan", "title": "Work", "tickets": [input]});
+        super::agent_roles_tests::agent_call(&f, &token, "tendly_ticket", arguments).await
+    };
+    let said = plan(json!("fixture-model")).await;
+    assert_eq!(said["isError"], true, "{said}");
+    let text = said["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("ANTHROPIC_BASE_URL") && text.contains("wrong address"),
+        "{text}"
+    );
+    let said = plan(Value::Null).await;
+    assert_ne!(said["isError"], true, "{said}");
+    let (_, listed) = call(f.app(), "GET", "/api/endpoint-profiles", Value::Null).await;
+    let found = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == json!(id));
+    assert_eq!(found.unwrap()["usable"], true, "{listed}");
+}

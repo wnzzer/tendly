@@ -1273,6 +1273,8 @@ async fn ticket_endpoints(
                 "model": endpoint["default_model"],
                 "usable": endpoint["usable"] == true,
                 "reason": endpoint["reason_text"],
+                // It can run all the same, on the model it has.
+                "catalog_error": endpoint["catalog_error"],
             })
         })
         .collect();
@@ -1327,12 +1329,15 @@ impl TicketHost {
         {
             let known: Vec<&str> = models.iter().filter_map(|m| m["id"].as_str()).collect();
             return Err(ApiError::bad(format!(
-                "Model {model:?} is unavailable on {called} on {name}. Available models: {}",
+                "Model {model:?} is unavailable on {called} on {name}. Available models: {}{}",
                 if known.is_empty() {
                     "(none)".into()
                 } else {
                     known.join(", ")
-                }
+                },
+                endpoint["catalog_error"]
+                    .as_str()
+                    .map_or_else(String::new, |error| format!(". {error}")),
             )));
         }
         let model = ticket
