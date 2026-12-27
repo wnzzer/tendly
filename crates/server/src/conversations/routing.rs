@@ -63,6 +63,14 @@ async fn recipient(state: &AppState, route: &MessageRoute) -> Result<Recipient> 
                 "delivered" | "cancelled" | "done" | "superseded"
             );
         let mut replaces = None;
+        // One that ended before it got its task: the ticket's next worker
+        // stands for it.
+        let unbriefed = match target.uuid_id() {
+            Some(id) if target.kind == RefKind::Session => store
+                .get_session(id)?
+                .is_some_and(|session| crate::agent_sessions::never_briefed(&session)),
+            _ => false,
+        };
         let id = match target.kind {
             RefKind::Ticket => {
                 let ticket = store.ticket(target.uuid_id().unwrap())?;
@@ -106,10 +114,16 @@ async fn recipient(state: &AppState, route: &MessageRoute) -> Result<Recipient> 
                         (!person && terminal_ticket(ticket.stage))
                             || (allow_delivered_worker && ticket.session_id != target.uuid_id())
                     });
-                    if ticket.is_some_and(|ticket| ticket.stage == TicketStage::Queued) {
-                        None
-                    } else {
-                        target.uuid_id()
+                    if unbriefed && let Some(ticket) = &ticket {
+                        closed = object.tombstone || terminal_ticket(ticket.stage);
+                    }
+                    match ticket {
+                        Some(ticket) if ticket.stage == TicketStage::Queued => None,
+                        Some(ticket) if unbriefed => {
+                            replaces = target.uuid_id().filter(|id| Some(*id) != ticket.session_id);
+                            ticket.session_id
+                        }
+                        _ => target.uuid_id(),
                     }
                 } else {
                     target.uuid_id()
@@ -435,6 +449,7 @@ async fn route(
     validate_message(&input(&message, false))?;
     if start_recipient != StartRecipient::Never
         && let Some(id) = message.requested_session
+        && !crate::agent_sessions::starting(id)
     {
         crate::worktree_setup::ready_for(state, id).await;
     }
@@ -471,8 +486,18 @@ async fn route(
     let to = recipient(state, &message).await?;
     // A worker on another machine has no client here to start: the message is
     // sent there.
+    // Nor is one started for a message that is on its way to its task, or that
+    // ended without it: the message waits.
     let start_recipient = match to.id {
-        Some(id) if crate::remote_dispatch::stands_in(state, id).await? => StartRecipient::Never,
+        Some(id)
+            if crate::agent_sessions::starting(id)
+                || crate::remote_dispatch::stands_in(state, id).await?
+                || session_record(state, id)
+                    .await
+                    .is_ok_and(|session| crate::agent_sessions::never_briefed(&session)) =>
+        {
+            StartRecipient::Never
+        }
         _ => start_recipient,
     };
     if to.closed && message.refs.source_ref.kind == RefKind::System {
@@ -500,10 +525,9 @@ async fn route(
     }
     let initial = if to.closed {
         receipt(&message, &to, "closed", Some("The target is closed"))
-    } else if to
-        .id
-        .is_some_and(|id| state.chats.get(id).is_some_and(|r| r.running()))
-    {
+    } else if to.id.is_some_and(|id| {
+        crate::agent_sessions::starting(id) || state.chats.get(id).is_some_and(|r| r.running())
+    }) {
         receipt(&message, &to, "queued", None)
     } else {
         receipt(
@@ -600,6 +624,9 @@ async fn dispatch(
     } else if let Some((delivery, why)) = elsewhere {
         reason = why;
         delivery
+    } else if to.id.is_some_and(crate::agent_sessions::starting) {
+        reason = Some("The worker is being started; this follows its task".into());
+        "queued"
     } else if let Some(id) = to.id
         && let Some(runtime) = state.chats.get(id).filter(|runtime| runtime.running())
     {

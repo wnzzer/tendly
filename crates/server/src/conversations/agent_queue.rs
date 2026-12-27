@@ -74,9 +74,19 @@ pub(crate) async fn agent_message(
         live_only: false,
     };
     validate_message(&pending.input())?;
-    crate::worktree_setup::ready_for(state, id).await;
+    if !crate::agent_sessions::starting(id) {
+        crate::worktree_setup::ready_for(state, id).await;
+    }
     let _guard = state.operations.lock().await;
     let session = session_record(state, id).await?;
+    if crate::agent_sessions::starting(id) {
+        merge_pending(state, id, &mut pending).await?;
+        save(state, id, &pending)?;
+        return Ok(json!({
+            "id":id,"sent":false,"delivery":"queued",
+            "reason":"The session is being started; this follows its task",
+        }));
+    }
     let running = state.chats.get(id).filter(|r| r.running());
     let busy = running.as_ref().is_some_and(|r| !r.idle());
     let supports_steer = crate::adapters::capabilities(session.provider).is_some_and(|c| c.steer);
@@ -218,8 +228,14 @@ pub(crate) async fn drain_agent_queue(state: &AppState) {
 }
 
 async fn deliver(state: &AppState, id: SessionId) -> Result<()> {
+    if crate::agent_sessions::starting(id) {
+        return Ok(());
+    }
     crate::worktree_setup::ready_for(state, id).await;
     let _guard = state.operations.lock().await;
+    if crate::agent_sessions::starting(id) {
+        return Ok(());
+    }
     let Some(pending) = load(state, id)? else {
         return Ok(());
     };

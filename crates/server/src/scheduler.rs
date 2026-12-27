@@ -944,6 +944,20 @@ async fn start(
             } else {
                 false
             };
+            // Its session was stopped (`agent_sessions::start_in`). Should it be
+            // shutting down still, another worker would be a second one: the
+            // ticket keeps this one and is held up instead.
+            let current = db(state, move |store| store.ticket(id)).await?;
+            if let Some(session) = current
+                .filter(|current| current.stage == TicketStage::Running)
+                .and_then(|current| current.session_id)
+                .filter(|session| crate::agent::live(state, *session))
+            {
+                let diagnosis = crate::stall::diagnose("failed", &[error.message], None)
+                    .expect("failed launch diagnosis");
+                crate::stall::stalled(state, session, diagnosis).await?;
+                return Ok(true);
+            }
             {
                 let _change = CHANGES.lock().await;
                 if let Some(mut current) = db(state, move |store| store.ticket(id)).await?

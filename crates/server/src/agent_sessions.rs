@@ -21,10 +21,12 @@ use tendly_domain::{ProviderKind, Ref, RefKind, Session, SessionId};
 
 static STARTING: Mutex<Option<HashSet<SessionId>>> = Mutex::new(None);
 
-struct StartingGuard(SessionId);
+/// A session on its way to its task. While this lives nothing else is said to
+/// it (`starting`): a message that arrives meanwhile waits for the task.
+pub(crate) struct StartingGuard(SessionId);
 
 impl StartingGuard {
-    fn acquire(id: SessionId) -> Self {
+    pub(crate) fn acquire(id: SessionId) -> Self {
         STARTING
             .lock()
             .expect("starting sessions")
@@ -38,6 +40,138 @@ impl Drop for StartingGuard {
     fn drop(&mut self) {
         if let Some(all) = STARTING.lock().expect("starting sessions").as_mut() {
             all.remove(&self.0);
+        }
+        // What waited for it can go now.
+        crate::scheduler::wake();
+    }
+}
+
+/// What someone is told whose message cannot wait for the task.
+pub(crate) const BEING_STARTED: &str =
+    "The worker is being started and has not got its task yet. Send this again in a moment.";
+/// Why a ticket's worker that never got its task ended: how its record begins.
+const NEVER_BRIEFED: &str = "The worker was stopped before it got its task";
+
+/// Whether this was made for a ticket and ended without its task. It is not
+/// started any more; what is said to it goes to the ticket's next worker.
+pub(crate) fn never_briefed(session: &Session) -> bool {
+    matches!(session.status, tendly_domain::SessionStatus::Failed)
+        && session
+            .error
+            .as_deref()
+            .is_some_and(|error| error.starts_with(NEVER_BRIEFED))
+}
+
+/// A start under way. One that fails, or whose caller went away in the middle,
+/// leaves no client running that has no task.
+struct Launching {
+    state: AppState,
+    id: SessionId,
+    guard: Option<StartingGuard>,
+}
+
+impl Launching {
+    fn begin(state: &AppState, id: SessionId) -> Self {
+        Self {
+            state: state.clone(),
+            id,
+            guard: Some(StartingGuard::acquire(id)),
+        }
+    }
+    fn done(mut self) {
+        self.guard = None;
+    }
+    async fn failed(self, why: &str) {
+        abandon(&self.state, self.id, why).await;
+        self.done();
+    }
+}
+
+impl Drop for Launching {
+    fn drop(&mut self) {
+        let Some(guard) = self.guard.take() else {
+            return;
+        };
+        let (state, id) = (self.state.clone(), self.id);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                abandon(&state, id, "the start was interrupted").await;
+                drop(guard);
+            });
+        }
+    }
+}
+
+/// End the client of a session whose start failed. Its record and its worktree
+/// stay, for the usual cleaning up.
+async fn abandon(state: &AppState, id: SessionId, why: &str) {
+    let error = format!("{NEVER_BRIEFED}: {why}");
+    for _ in 0..3 {
+        // The lock a start takes: nobody starts it in between.
+        let _guard = state.operations.lock().await;
+        let stopped = state.chats.stop(id).await;
+        let error = error.clone();
+        let marked = db(state, move |store| {
+            if store.historical_ticket_id(id)?.is_some() {
+                return store.set_session_result(
+                    id,
+                    tendly_domain::SessionStatus::Failed,
+                    Some(&error),
+                );
+            }
+            match store.get_session(id)? {
+                Some(session)
+                    if !matches!(session.status, tendly_domain::SessionStatus::Failed) =>
+                {
+                    store.set_session_status(id, tendly_domain::SessionStatus::Stopped)
+                }
+                _ => Ok(false),
+            }
+        })
+        .await;
+        if let Err(error) = marked {
+            tracing::warn!(session = %id, "could not record a failed start: {}", error.message);
+        }
+        crate::activity::session_changed(state, id).await;
+        match stopped {
+            Ok(()) => return,
+            Err(error) => {
+                tracing::warn!(session = %id, "a session that got no task is still shutting down: {}", error.message);
+            }
+        }
+    }
+}
+
+/// Lets a test act between a session being bound to its ticket and its task.
+#[cfg(test)]
+pub(crate) mod before_task {
+    use std::{collections::HashMap, path::PathBuf, sync::Arc, sync::Mutex};
+    use tokio::sync::{Semaphore, oneshot};
+
+    type Held = (oneshot::Sender<uuid::Uuid>, Arc<Semaphore>);
+    static HELD: Mutex<Option<HashMap<PathBuf, Held>>> = Mutex::new(None);
+
+    /// Hold the next start under this state directory: the receiver says which
+    /// session it is, and a permit lets it go on.
+    pub(crate) fn hold(state: &crate::AppState) -> (oneshot::Receiver<uuid::Uuid>, Arc<Semaphore>) {
+        let (reached, there) = oneshot::channel();
+        let go = Arc::new(Semaphore::new(0));
+        HELD.lock()
+            .unwrap()
+            .get_or_insert_default()
+            .insert(state.state_dir.clone(), (reached, go.clone()));
+        (there, go)
+    }
+
+    pub(super) async fn reached(state: &crate::AppState, id: uuid::Uuid) {
+        let held = HELD
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|held| held.remove(&state.state_dir));
+        if let Some((reached, go)) = held {
+            let _ = reached.send(id);
+            let _ = go.acquire().await;
         }
     }
 }
@@ -477,6 +611,7 @@ where
     )
     .await?;
     let id = created.id;
+    let launching = Launching::begin(state, id);
     let mut checkout = (None, None, None);
     if let Some(reused) = reused {
         let label = reused
@@ -499,20 +634,25 @@ where
         })
         .await;
         if !matches!(set, Ok(true)) {
-            let _ = db(state, move |s| s.delete_session(id)).await;
-            return Err(set.err().unwrap_or_else(|| {
+            let error = set.err().unwrap_or_else(|| {
                 ApiError::conflict("The new session could not take over the checkout")
-            }));
+            });
+            launching.failed(&error.message).await;
+            let _ = db(state, move |s| s.delete_session(id)).await;
+            return Err(error);
         }
         checkout = (Some(reused.path), reused.branch, reused.base);
     }
-    let starting_guard = StartingGuard::acquire(id);
-    adopt(id).await?;
+    if let Err(error) = adopt(id).await {
+        launching.failed(&error.message).await;
+        return Err(error);
+    }
     if checkout.0.is_none() && isolated {
         let moved = match crate::checkouts::isolate_child(state, id, branch, base, ticket_git).await
         {
             Ok(moved) => moved,
             Err(error) => {
+                launching.failed(&error.message).await;
                 let _ = db(state, move |s| s.delete_session(id)).await;
                 return Err(error);
             }
@@ -524,7 +664,10 @@ where
         );
     }
     // Pin the commit after checkout creation and before the worker sees its task.
-    crate::verifier::pin_baseline(state, id).await?;
+    if let Err(error) = crate::verifier::pin_baseline(state, id).await {
+        launching.failed(&error.message).await;
+        return Err(error);
+    }
     let preparing = checkout
         .0
         .as_deref()
@@ -534,8 +677,9 @@ where
         // done rather than holding this call open that long.
         let (state, path) = (state.clone(), checkout.0.clone());
         tokio::spawn(async move {
-            let _starting_guard = starting_guard;
             crate::worktree_setup::ready(&state, path.as_deref()).await;
+            #[cfg(test)]
+            before_task::reached(&state, id).await;
             let started = async {
                 let worker = db(&state, move |store| store.session_role(id)).await?
                     == Some(tendly_domain::AgentRole::Worker);
@@ -551,9 +695,14 @@ where
                 } else {
                     None
                 };
-                crate::conversations::say(&state, id, prompt).await
+                crate::conversations::first_message(&state, id, uuid::Uuid::new_v4(), prompt).await
             };
-            if let Err(error) = started.await {
+            let started = started.await;
+            match &started {
+                Ok(()) => launching.done(),
+                Err(error) => launching.failed(&error.message).await,
+            }
+            if let Err(error) = started {
                 let _ = crate::conversations::persist(
                     &state,
                     id,
@@ -563,7 +712,15 @@ where
             }
         });
     } else {
-        crate::conversations::say(state, id, prompt).await?;
+        #[cfg(test)]
+        before_task::reached(state, id).await;
+        let sent =
+            crate::conversations::first_message(state, id, uuid::Uuid::new_v4(), prompt).await;
+        if let Err(error) = sent {
+            launching.failed(&error.message).await;
+            return Err(error);
+        }
+        launching.done();
     }
     if let Some(who) = notice_from {
         state.activity.notify_with(

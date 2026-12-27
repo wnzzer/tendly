@@ -54,6 +54,40 @@ pub(crate) async fn say(state: &AppState, id: SessionId, content: String) -> Res
     };
     send_message(state, id, input, true).await.map(|_| ())
 }
+
+/// The task a new session is started for. Whoever starts it holds everything
+/// else back until this is sent (`agent_sessions::starting`).
+pub(crate) async fn first_message(
+    state: &AppState,
+    id: SessionId,
+    message: uuid::Uuid,
+    content: String,
+) -> Result<()> {
+    let input = MessageInput {
+        id: message.to_string(),
+        content,
+        configuration_revision: None,
+        target_ref: None,
+        mentions: Vec::new(),
+        mentioned: Vec::new(),
+        routed_ref: None,
+        automated: true,
+    };
+    validate_message(&input)?;
+    crate::worktree_setup::ready_for(state, id).await;
+    let _guard = state.operations.lock().await;
+    let session = session_record(state, id).await?;
+    send_locked(state, &session, input, true).await.map(|_| ())
+}
+
+/// A session that is being started takes nothing before its task.
+pub(super) fn refuse_before_task(id: SessionId) -> Result<()> {
+    if crate::agent_sessions::starting(id) {
+        return Err(ApiError::conflict(crate::agent_sessions::BEING_STARTED));
+    }
+    Ok(())
+}
+
 /// Say something under an id of the caller's, starting the client if need be.
 /// However often it is called with that id, the client gets it once.
 pub(crate) async fn say_once(
@@ -125,6 +159,7 @@ pub(crate) async fn nudge_running(
     };
     validate_message(&input)?;
     let _guard = state.operations.lock().await;
+    refuse_before_task(id)?;
     let Some(runtime) = state.chats.get(id).filter(|r| r.running()) else {
         return Ok(false);
     };
@@ -324,8 +359,10 @@ async fn send_message(
     start_if_stopped: bool,
 ) -> Result<CommandAck> {
     validate_message(&input)?;
+    refuse_before_task(id)?;
     crate::worktree_setup::ready_for(state, id).await;
     let _guard = state.operations.lock().await;
+    refuse_before_task(id)?;
     let session = session_record(state, id).await?;
     send_locked(state, &session, input, start_if_stopped).await
 }
@@ -591,6 +628,7 @@ async fn steer(
     {
         let _guard = state.operations.lock().await;
         session_record(&state, id).await?;
+        refuse_before_task(id)?;
         if let Some(runtime) = state
             .chats
             .get(id)

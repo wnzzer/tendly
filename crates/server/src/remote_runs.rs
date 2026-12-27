@@ -993,6 +993,8 @@ async fn launch(
     let (_, Json(created)) =
         crate::create_session(State(state.clone()), Path(run.workspace_id), Json(wanted)).await?;
     let session = created.id;
+    // Nothing the person says here goes ahead of the task.
+    let _starting = agent_sessions::StartingGuard::acquire(session);
     state.peers.adopt(session, peer.id);
     let named = title.clone();
     db(state, move |store| {
@@ -1030,7 +1032,7 @@ async fn launch(
         return Ok(());
     }
     let first = format!("{}\n\n---\n\n{}", worker_policy(run), input.task);
-    crate::conversations::say_once(state, session, id, first).await?;
+    crate::conversations::first_message(state, session, id, first).await?;
     db(state, move |store| {
         store.move_remote_run(id, RemoteRunState::Starting, RemoteRunState::Running, None)
     })

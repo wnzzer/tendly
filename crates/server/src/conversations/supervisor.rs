@@ -6,6 +6,11 @@ use super::*;
 pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<ChatRuntime>> {
     let id = session.id;
     crate::remote_dispatch::refuse_stand_in(state, id).await?;
+    if crate::agent_sessions::never_briefed(session) {
+        return Err(ApiError::conflict(
+            "This worker was stopped before it got its task and is not started again; the ticket gets another one.",
+        ));
+    }
     if session.provider == ProviderKind::Terminal
         || session.interaction_mode != InteractionMode::Structured
     {
