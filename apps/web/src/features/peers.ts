@@ -1,3 +1,4 @@
+import type { ProviderKind } from "@tendly/protocol";
 import { json, request } from "./api";
 
 /** /api/peers (crates/server/src/peers.rs): other machines this one is paired with. */
@@ -148,6 +149,19 @@ export async function openPeerWindow(id: string, sessionId?: string) {
   }
 }
 export const discoverPeers = () => request<Discovered[]>("/peers/discover");
+
+/** An endpoint a ticket can be sent out on there. */
+export interface PeerEndpoint {
+  id: string;
+  name: string;
+  provider: ProviderKind;
+  model?: string | null;
+  usable: boolean;
+  reason?: string | null;
+}
+/** `problem`: it could not be asked just now, and what a ticket has is checked before it is sent. */
+export const peerEndpoints = (id: string) =>
+  request<{ endpoints: PeerEndpoint[]; problem: string | null }>(`/peers/${encodeURIComponent(id)}/endpoints`);
 
 /** GET /api/peers/sessions: every paired machine's sessions, each asked for at once. */
 export interface MachineSessions {

@@ -13,7 +13,18 @@ import { ticketBadge } from "./ticket-badge.ts";
 import { runChipSaysRunning } from "./ticket-run.ts";
 import { ticketExecutor } from "./ticket-executor.ts";
 import { ticketsLine } from "./peers.ts";
-import { keptText, openHint, remoteKind, remoteNote, remoteText, workspaceChoice } from "./ticket-remote.ts";
+import {
+  keptText,
+  leftThere,
+  openHint,
+  remoteChoices,
+  remoteKind,
+  remoteNote,
+  remoteText,
+  workspaceChoice,
+} from "./ticket-remote.ts";
+import { machineProblem } from "./machine-problem.ts";
+import { goingOn, restarting } from "./action-outcomes.ts";
 import { zhCN } from "../i18n/index.ts";
 
 const fill = (text, values = {}) => text.replace(/\{(\w+)\}/g, (_, key) => values[key] ?? `{${key}}`);
@@ -57,7 +68,9 @@ const all = {
   interrupted: { status: "interrupted", reason: "restarted" },
   undelivered: { status: "delivery_failed" },
   uncertain: { messages: { waiting: 0, taken: 0, uncertain: [{ message_id: "x", error: "timed out" }] } },
+  continuing: { status: "interrupted", continuing: true },
   away: { reachable: false, problem: "connection refused" },
+  refused: { reachable: false, problem: "It lets this machine only look.", refused: "not_allowed" },
   lost: { status: "lost", reachable: false, problem: "paired anew" },
   fetch: { fetch_error: "no space" },
   start_failed: { status: "start_failed" },
@@ -95,7 +108,7 @@ test("what is most wrong is said first, as the server does", () => {
 });
 
 test("an interrupted, lost or unconfirmed run waits for the person; one out of reach does not", () => {
-  for (const kind of ["interrupted", "lost", "uncertain"]) {
+  for (const kind of ["interrupted", "lost", "refused", "uncertain"]) {
     const item = ticket(all[kind], { activity: "stopped" });
     const need = ticketAttention(item);
     assert.equal(need?.kind, "stuck", kind);
@@ -103,6 +116,9 @@ test("an interrupted, lost or unconfirmed run waits for the person; one out of r
     assert.equal(ticketStatus(item).waiting, true);
   }
   assert.equal(ticketAttention(ticket(all.away)), undefined);
+  // Told to go on it is not theirs any more, though what held it up is still written down.
+  const stall = { kind: "exited", reason: "Interrupted", session_id: "s", since: "" };
+  assert.equal(ticketAttention(ticket(all.continuing, { stall })), undefined);
   assert.equal(ticketStatus(ticket(all.away)).label, "Out of reach");
 });
 
@@ -124,6 +140,82 @@ test("nothing is shown as moving on a machine that cannot be asked", () => {
     assert.equal(runChipSaysRunning(ticket(all[kind])), false);
     assert.equal(ticketBadge(ticket(all[kind])).live, false);
   }
+});
+
+test("what can be decided follows how it stands, and an interruption comes before a lost message", () => {
+  const lost = [{ message_id: "x", text: "Use tabs" }];
+  const choices = (run, changes) => remoteChoices(ticket(run, changes));
+  const none = { goOn: false, resend: [], restart: true, cancel: false };
+  assert.deepEqual(choices({ ...all.interrupted, can_continue: true }), { ...none, goOn: true });
+  // Its session was deleted there.
+  assert.deepEqual(choices(all.interrupted), none);
+  const both = { ...all.interrupted, can_continue: true, messages: { waiting: 0, taken: 0, uncertain: lost } };
+  assert.equal(remoteKind(remote(both)), "interrupted");
+  assert.deepEqual(choices(both), { ...none, goOn: true, resend: lost });
+  assert.deepEqual(choices({ ...both, status: "running" }), { ...none, resend: lost });
+  assert.deepEqual(choices(all.lost), { ...none, cancel: true });
+  assert.deepEqual(choices(all.refused), { ...none, cancel: true });
+  assert.equal(choices(all.away), undefined);
+  assert.deepEqual(choices({ ...all.away, long_away: true }), { ...none, cancel: true });
+  assert.equal(choices(all.running), undefined);
+  assert.equal(choices({ ...all.interrupted, continuing: true }), undefined);
+  // Held up for another reason, such as its endpoint's quota.
+  const stall = { kind: "quota", reason: "Used up", session_id: "s", since: "" };
+  assert.deepEqual(choices({ status: "finished" }, { stall }), none);
+  // Sent out anew and waiting for its machine: it may still go elsewhere. A plan is changed as a plan.
+  const queued = { stage: "queued", waiting_for: { kind: "machine_away", reason: "" } };
+  assert.deepEqual(choices(null, queued), { ...none, cancel: true });
+  assert.equal(choices(null, { ...queued, session_id: null }), undefined);
+  assert.equal(choices(all.interrupted, { machine: undefined }), undefined);
+  assert.equal(ticketRowActions(ticket(all.interrupted), { session: false }).primary.id, "decide");
+});
+
+test("sending it out anew says first what stays there", () => {
+  const said = run => leftThere(ticket({ run_id: "r1", base: "b".repeat(40), ...run }), zh).join("\n");
+  assert.match(said({}), /没有取回过提交/);
+  assert.doesNotMatch(said({ head_there: "b".repeat(40) }), /还没取回的提交/);
+  const more = said({ head: "c".repeat(40), head_there: "d".repeat(40), uncommitted: 2 });
+  for (const part of [/提交 cccccccccc 继续/, /没取回的提交（到 dddddddddd）/, /2 个文件没有提交/, /tendly\/late-r1/])
+    assert.match(more, part);
+  assert.match(said(all.away), /现在联系不上 Studio，可能还有别的内容/);
+  assert.match(said(all.lost), /留在那边/);
+  assert.match(said(all.uncertain), /不会转给新的 worker/);
+});
+
+test("why a machine did not do it is said in the page's language, and unknown words are only folded away", () => {
+  for (const known of [
+    "connection refused",
+    "studio cannot be reached",
+    "studio cannot be reached: nothing answered at its address. Check that Tendly is running there and can be reached",
+    "it did not answer in time",
+    "its name could not be found; check the address",
+    "it has no address this machine can reach",
+    "studio no longer recognises this machine. Remove it here and pair again.",
+    "this machine was paired anew",
+    "it does not know this run; it may have been paired anew",
+    "it could not be reached for the code",
+    "no space left on device",
+    "It runs a different version of Tendly. Update both.",
+  ]) {
+    const { text, original } = machineProblem(known, zh);
+    assert.match(text, /[一-龥]/, known);
+    assert.equal(original, "", known);
+  }
+  assert.deepEqual(machineProblem("it answered 502 Bad Gateway", zh), {
+    text: "原因不在常见情况里，详见原文。",
+    original: "it answered 502 Bad Gateway",
+  });
+  assert.deepEqual(machineProblem(null, zh), { text: "", original: "" });
+});
+
+test("an answer that never came is told by the ticket: queued anew, moved, or going on", () => {
+  const before = ticket(all.interrupted, { requirement_id: "q" });
+  const shows = (target, now) => target.done({ tickets: [now] });
+  assert.equal(shows(restarting(before), before), false);
+  assert.equal(shows(restarting(before), { ...before, stage: "queued" }), true);
+  assert.equal(shows(restarting(before), { ...before, machine: undefined }), true);
+  assert.equal(shows(goingOn(before), before), false);
+  assert.equal(shows(goingOn(before), ticket(all.continuing)), true);
 });
 
 test("a row offers nothing this machine cannot do for a worker elsewhere", () => {

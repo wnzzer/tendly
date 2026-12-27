@@ -81,8 +81,8 @@ const showTokens = computed(() => !!spent.value && !props.compact);
 const hint = computed(() => (run.value?.kind === "working" && run.value.tool ? toolHint(run.value.tool, t) : ""));
 const label = computed(() =>
   [
-    machine.value && t("On {machine}", { machine: machine.value }),
     run.value && [what.value, hint.value, elapsed.value].filter(Boolean).join(" · "),
+    machine.value && t("On {machine}", { machine: machine.value }),
     tokenTitle.value,
   ]
     .filter(Boolean)
@@ -98,14 +98,14 @@ const label = computed(() =>
     :aria-label="label"
     :title="label"
   >
-    <span v-if="machine" class="run-machine" aria-hidden="true"
-      ><Icon name="monitor" :size="11" /><span>{{ machine }}</span></span
-    >
     <template v-if="showRun">
       <i v-if="dot" class="run-dot" aria-hidden="true" />
       <span v-if="!compact || !elapsed" class="run-what" aria-hidden="true">{{ what }}</span>
       <span v-if="elapsed" class="run-time" aria-hidden="true">{{ elapsed }}</span>
     </template>
+    <span v-if="machine" class="run-machine" aria-hidden="true"
+      ><Icon name="monitor" :size="11" /><span>{{ machine }}</span></span
+    >
     <span v-if="showTokens && spent" class="run-tokens" aria-hidden="true"
       >{{ spent.text }}{{ spent.partial ? "+" : "" }}<small>{{ t("tok") }}</small></span
     >

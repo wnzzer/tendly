@@ -126,17 +126,32 @@ impl Store {
     }
 
     pub fn latest_worker_report(&self, session: SessionId) -> Result<Option<AgentReport>> {
+        self.latest_report_besides(session, None)
+    }
+
+    /// The same, passing over what Tendly noted of a worker that was held up.
+    pub fn latest_report_said(&self, session: SessionId) -> Result<Option<AgentReport>> {
+        self.latest_report_besides(session, Some(crate::STALL_DETAIL_PREFIX))
+    }
+
+    fn latest_report_besides(
+        &self,
+        session: SessionId,
+        noted: Option<&str>,
+    ) -> Result<Option<AgentReport>> {
         self.connection
             .lock()
             .expect("sqlite lock")
             .query_row(
                 "SELECT id,state,summary,detail,question,created_at FROM agent_reports
                  WHERE session_id=?1 AND instr(summary, ?2)!=1
-                   AND coalesce(instr(detail, ?3), 0)!=1 ORDER BY id DESC LIMIT 1",
+                   AND coalesce(instr(detail, ?3), 0)!=1
+                   AND (?4 IS NULL OR coalesce(instr(detail, ?4), 0)!=1) ORDER BY id DESC LIMIT 1",
                 params![
                     session.to_string(),
                     crate::WATCHDOG_NOTICE_PREFIX,
                     crate::APPROVAL_DETAIL_PREFIX,
+                    noted,
                 ],
                 |row| report_row(session, row),
             )

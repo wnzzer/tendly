@@ -62,6 +62,7 @@ const main = computed(() => (props.quiet ? undefined : props.actions.primary));
 const ICON: Record<RowActionId, string> = {
   retry: "play",
   restart: "refresh",
+  decide: "info",
   swap: "sync",
   executor: "account",
   open: "layout",
@@ -80,7 +81,7 @@ const ICON: Record<RowActionId, string> = {
   cancel: "close",
 };
 /** These only show something, so they work while an action on the ticket is under way. */
-const SHOWS: readonly RowActionId[] = ["open", "conditions", "mention"];
+const SHOWS: readonly RowActionId[] = ["open", "decide", "conditions", "mention"];
 const item = (action: RowAction): MenuItem => ({
   id: action.id,
   label: t(action.label),

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 import Icon from "./Icon.vue";
+import MachineProblem from "./MachineProblem.vue";
 import Skeleton from "./Skeleton.vue";
 import { vLeaving } from "./leaving-rows";
 import { showToast } from "./toasts";
@@ -595,7 +596,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
               </div>
             </div>
             <p v-for="note in routeNotes(peer)" :key="note" class="machine-hint machine-route">{{ t(note) }}</p>
-            <p v-if="peer.problem" class="machine-problem">{{ peer.problem }}</p>
+            <MachineProblem v-if="peer.problem" class="machine-problem" :problem="peer.problem" />
             <p v-if="ticketsLine(peer, t) || peer.tickets_running" class="machine-hint machine-route machine-tickets">
               <span v-if="peer.tickets_running" data-tickets-running>{{
                 t(peer.tickets_running === 1 ? "1 ticket running there" : "{n} tickets running there", {

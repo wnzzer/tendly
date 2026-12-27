@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, provide, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import type { EndpointProfile, PaneNode, Session } from "@tendly/protocol";
 import ActionButton from "./ActionButton.vue";
 import Icon from "./Icon.vue";
+import { machineTurned } from "./machine-reach";
+import MachineProblem from "./MachineProblem.vue";
 import Skeleton from "./Skeleton.vue";
 import SessionPane from "./SessionPane.vue";
 import { errorMessage, rememberRemote, request, sessionPath } from "./api";
@@ -36,6 +38,8 @@ const session = ref<Session>(),
   profiles = ref<EndpointProfile[]>([]),
   problem = ref(""),
   checking = ref(false);
+// The sidebar's mark of the machine is not to say another thing than this tab.
+watch(() => !!problem.value, machineTurned);
 /** A terminal has no conversation to read again: it is opened anew. */
 const paneKey = computed(() =>
   session.value?.provider === "terminal" || session.value?.interaction_mode === "pty"
@@ -110,11 +114,11 @@ function openWindow() {
     </div>
     <!-- What is on screen stays: it is what was said until the machine went away. -->
     <div v-if="session && problem" class="inline-notice remote-pane-down" role="status">
-      <span
-        ><strong>{{ t("{machine} is out of reach", { machine: machine.name }) }}</strong>
+      <div>
+        <strong>{{ t("{machine} is out of reach", { machine: machine.name }) }}</strong>
         {{ t("What you see may be out of date. It connects again by itself once the machine is back.") }}
-        <small>{{ problem }}</small></span
-      >
+        <MachineProblem :problem="problem" />
+      </div>
       <ActionButton class="small-button" :busy="checking" @click="load">{{ t("Check again") }}</ActionButton>
     </div>
     <SessionPane
@@ -130,7 +134,7 @@ function openWindow() {
     <div v-else-if="problem" class="pane-empty">
       <Icon name="info" :size="26" />
       <h3>{{ t("This session cannot be reached") }}</h3>
-      <p>{{ problem }}</p>
+      <MachineProblem :problem="problem" />
       <div class="remote-pane-actions">
         <button type="button" class="small-button" @click="load">{{ t("Check again") }}</button><button
           type="button"
@@ -182,14 +186,9 @@ function openWindow() {
   align-items: center;
   gap: 8px 12px;
 }
-.remote-pane-down > span {
+.remote-pane-down > div {
   flex: 1 1 220px;
   min-width: 0;
-}
-.remote-pane-down small {
-  display: block;
-  font-size: var(--text-xs);
-  opacity: 0.85;
 }
 .remote-pane-actions {
   display: flex;

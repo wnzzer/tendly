@@ -795,6 +795,7 @@ pub(crate) async fn view(state: &AppState, ticket: &Ticket) -> Result<Option<Val
         "branch": row.view["branch"],
         "base": row.base_commit,
         "head": row.head,
+        "head_there": row.view["head"],
         "fetch_error": row.fetch_error,
         "reason": row.view["reason"],
         "last_turn": row.view["last_turn"],
@@ -811,6 +812,34 @@ pub(crate) async fn view(state: &AppState, ticket: &Ticket) -> Result<Option<Val
         "acknowledged": row.acknowledged_at.is_some(),
         "kept": row.kept,
     })))
+}
+
+/// Whether a running ticket waits for the person because of how its run stands
+/// there, going by its [`view`]: the interface's own order of what matters most
+/// (`remoteKind` in apps/web/src/features/ticket-remote.ts). `None` where the
+/// rules for any ticket tell.
+pub(crate) fn needs_person(view: &Value) -> Option<bool> {
+    let status = view["status"].as_str().unwrap_or_default();
+    if status == "lost" {
+        return Some(true);
+    }
+    if view["state"] == "closed" {
+        return None;
+    }
+    if view["reachable"] == false {
+        return view["refused"].is_string().then_some(true);
+    }
+    if view["fetch_error"].is_string() {
+        return None;
+    }
+    // They have decided, and the message that says so is on its way.
+    if view["continuing"] == true {
+        return Some(false);
+    }
+    let uncertain = view["messages"]["uncertain"]
+        .as_array()
+        .is_some_and(|messages| !messages.is_empty());
+    (uncertain || matches!(status, "interrupted" | "delivery_uncertain")).then_some(true)
 }
 
 /// How many messages that may be lost the super agent's lists name.

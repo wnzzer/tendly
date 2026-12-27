@@ -1253,6 +1253,32 @@ pub(crate) async fn ticket_host(state: &AppState, id: Uuid) -> Result<TicketHost
     Ok(TicketHost { name, endpoints })
 }
 
+/// The endpoints a ticket can be sent out on there, for the person who sends one
+/// out anew. The grant that takes tickets is enough: names and models, no key.
+async fn ticket_endpoints(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>> {
+    let (endpoints, problem) = match ticket_host(&state, id).await?.endpoints {
+        Ok(endpoints) => (endpoints, None),
+        Err(why) => (Vec::new(), Some(why)),
+    };
+    let endpoints: Vec<Value> = endpoints
+        .iter()
+        .map(|endpoint| {
+            json!({
+                "id": endpoint["id"],
+                "name": endpoint["name"],
+                "provider": endpoint["provider"],
+                "model": endpoint["default_model"],
+                "usable": endpoint["usable"] == true,
+                "reason": endpoint["reason_text"],
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "endpoints": endpoints, "problem": problem })))
+}
+
 impl TicketHost {
     /// Whether a ticket's executor is one this machine has. `Some` says what
     /// could not be checked.
@@ -1834,6 +1860,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/peers/sessions", get(all_sessions))
         .route("/api/peers/{id}", put(regrant).delete(remove))
         .route("/api/peers/{id}/sessions", get(remote_sessions))
+        .route("/api/peers/{id}/endpoints", get(ticket_endpoints))
         .route("/api/peers/{id}/open", post(open))
         // What other machines call, with the key this machine issued them.
         .route("/api/peer/pair", post(pair))

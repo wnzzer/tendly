@@ -33,6 +33,19 @@ impl Rig {
         .await
     }
 
+    /// How many things the sidebar says wait for the person.
+    async fn waiting(&self) -> i64 {
+        let (status, all) = call(
+            self.here.app(),
+            "GET",
+            "/api/orchestrator/brains",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{all}");
+        all["brains"][0]["waiting"].as_i64().unwrap()
+    }
+
     async fn post(&self, key: &str, what: &str, body: Value) -> (StatusCode, Value) {
         let path = format!("/api/orchestrator/tickets/{}/{what}", self.ids[key]);
         call(self.here.app(), "POST", &path, body).await
@@ -272,9 +285,12 @@ async fn remote_recovery_goes_on_with_an_interrupted_run_when_told_to() {
     let mut rig = Rig::new().await;
     let run = rig.sent("A", "code", json!({ "task": STAYS })).await;
     let half = commit(&rig.worktree(run), "half.txt", "half\n");
+    assert_eq!(rig.waiting().await, 0);
     rig.interrupt(run).await;
     let view = rig.interrupted("A").await;
     assert_eq!(view["stage"], "running");
+    assert_eq!(view["remote"]["head_there"], json!(half), "{view}");
+    assert_eq!(rig.waiting().await, 1);
     let name = view["machine_name"].as_str().unwrap();
     for part in [name, "重启", "继续", "重派"] {
         assert!(stall(&view).contains(part), "{part}: {view}");
@@ -293,6 +309,7 @@ async fn remote_recovery_goes_on_with_an_interrupted_run_when_told_to() {
 
     let said = rig.go_on("A", Value::Null).await;
     assert_eq!(said["run_id"], json!(run));
+    assert_eq!(rig.waiting().await, 0, "the person has decided");
     // Asked for twice it is one message.
     let again = rig.go_on("A", json!({})).await;
     rig.until_heard(run, "Your work on this ticket was interrupted")
@@ -302,6 +319,12 @@ async fn remote_recovery_goes_on_with_an_interrupted_run_when_told_to() {
         rig.heard(run, "Your work on this ticket was interrupted"),
         1
     );
+    // What was noted of the interruption is no longer where it stands.
+    let view = rig
+        .until("A", "goes on", |view| view["stall"].is_null())
+        .await;
+    assert_eq!(view["last_report"], Value::Null, "{view}");
+    assert_eq!(rig.waiting().await, 0);
     let head = commit(&rig.worktree(run), "feature.txt", "good\n");
     rig.ready(run, "Done").await;
     let view = rig.stage("A", "review").await;
@@ -445,6 +468,7 @@ async fn remote_recovery_sends_a_lost_message_again_only_when_told_to() {
     assert_eq!(lost["message_id"], sent["message_id"]);
     assert_eq!(lost["text"], "Use the other library");
     assert_eq!(view["remote"]["can_continue"], true);
+    assert_eq!(rig.waiting().await, 1);
     rig.heal();
     let asked = rig.asked("/messages");
     rig.steps().await;
@@ -897,6 +921,7 @@ async fn remote_recovery_holds_a_ticket_up_when_less_is_allowed() {
     assert!(stall(&view).contains("授权"), "{view}");
     assert_eq!(view["stage"], "running");
     assert_eq!(view["remote"]["can_continue"], false);
+    assert_eq!(rig.waiting().await, 1);
     rig.brain_told("does not take this ticket any more").await;
     let pause = crate::remote_dispatch::pause(&rig.row("A"), 0);
     assert!(
@@ -909,7 +934,39 @@ async fn remote_recovery_holds_a_ticket_up_when_less_is_allowed() {
         .until("A", "goes on", |view| view["stall"].is_null())
         .await;
     assert_eq!(view["remote"]["refused"], Value::Null, "{view}");
+    assert_eq!(rig.waiting().await, 0);
     assert_eq!(rig.runs(), 1);
+    rig.end().await;
+}
+
+/// The page lists them to send a ticket out anew: the lesser grant is enough.
+#[tokio::test]
+async fn remote_recovery_lists_the_endpoints_of_a_machine_for_the_person() {
+    let mut rig = Rig::new().await;
+    let path = format!("/api/peers/{}/endpoints", rig.machine);
+    let ask = async |rig: &Rig| call(rig.here.app(), "GET", &path, Value::Null).await;
+    let (status, said) = ask(&rig).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert_eq!(said["problem"], Value::Null);
+    let endpoints = said["endpoints"].as_array().unwrap();
+    let id = json!(rig.there.endpoint("codex"));
+    let found = endpoints.iter().find(|endpoint| endpoint["id"] == id);
+    let found = found.unwrap().as_object().unwrap();
+    assert_eq!(found["provider"], "codex");
+    let named: Vec<_> = found.keys().map(String::as_str).collect();
+    assert_eq!(
+        named,
+        ["id", "name", "provider", "model", "usable", "reason"]
+    );
+
+    // Away it is no error: the ticket's own endpoint can still be kept.
+    let server = std::mem::replace(&mut rig.server, tokio::spawn(async {}));
+    stop(server).await;
+    let (status, said) = ask(&rig).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert_eq!(said["endpoints"], json!([]));
+    assert!(said["problem"].is_string(), "{said}");
+    rig.back().await;
     rig.end().await;
 }
 
@@ -946,6 +1003,7 @@ async fn remote_recovery_stops_when_the_machine_is_unpaired() {
     assert_eq!(view["remote"]["status"], "lost", "{view}");
     assert!(stall(&view).contains("失联"), "{view}");
     assert_eq!(view["stage"], "running", "neither over nor given away");
+    assert_eq!(rig.waiting().await, 1);
     assert_eq!(rig.row("A").run_id, run);
     let (status, said) = rig.post("A", "continue", json!({})).await;
     assert_eq!(status, StatusCode::CONFLICT, "{said}");

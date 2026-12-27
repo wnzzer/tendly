@@ -8,6 +8,8 @@ import {
   machineHeld,
   machineName,
   machineWaiting,
+  remoteChoices,
+  remoteKind,
   remoteText,
   remoteTrouble,
   type TicketRemote,
@@ -1070,9 +1072,10 @@ export const setExecutor = (id: string, to: TicketConfiguration) =>
 /**
  * Continue in the same worktree and branch on the ticket's or chosen
  * configuration. `stopped` is the worker the person saw stopped: once another
- * has taken over, asking again starts nothing.
+ * has taken over, asking again starts nothing. `machine` is where it goes on,
+ * empty for this one: one that has a machine is only restarted with it named.
  */
-export const restartTicket = (id: string, to?: TicketConfiguration, stopped?: string) =>
+export const restartTicket = (id: string, to?: TicketConfiguration, stopped?: string, machine?: string) =>
   post(
     `/tickets/${encodeURIComponent(id)}/restart`,
     to
@@ -1082,11 +1085,15 @@ export const restartTicket = (id: string, to?: TicketConfiguration, stopped?: st
           model: to.model,
           effort: to.effort,
           codex_fast: to.codex_fast,
+          machine,
         }
       : stopped
         ? { session_id: stopped }
         : {},
   );
+/** Let a worker on another machine go on that was cut off; `resend` is a message it may not have got. */
+export const continueTicket = (id: string, resend?: string) =>
+  post(`/tickets/${encodeURIComponent(id)}/continue`, resend ? { resend } : {});
 /** Endpoints that get no new tickets now, and until when. */
 export const listEndpointHolds = () =>
   request<{ holds: EndpointHold[] }>(`${base}/endpoint-holds`).then(body => body.holds);
@@ -1169,6 +1176,8 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
   if (ticket.stage === "review")
     return { kind: "ready", text: ticket.delivery_report?.summary ?? report?.summary ?? "" };
   if (ticket.stage !== "running") return undefined;
+  // The person has decided, and what held it up goes once its machine took that.
+  if (ticket.machine && ticket.remote && remoteKind(ticket.remote) === "continuing") return undefined;
   if (ticket.stall) return ticket.stall.pending_failover ? undefined : { kind: "stuck", text: ticket.stall.reason };
   if (ticket.quota_exhausted) return { kind: "stuck", text: report?.summary ?? "" };
   if (report?.state === "waiting" && !questionAnswered(report))
@@ -1304,6 +1313,7 @@ export function ticketAcceptanceActions(ticket: Ticket): { row: "accept" | "deta
 
 export type RowActionId =
   | "retry"
+  | "decide"
   | "restart"
   | "swap"
   | "executor"
@@ -1335,6 +1345,8 @@ export interface RowActions {
 const ROW = {
   retry: { id: "retry", label: "Retry start" },
   restart: { id: "restart", label: "Restart" },
+  /** Only opens the details, where going on and sending out anew are. */
+  decide: { id: "decide", label: "Choose what next…" },
   swapQueued: { id: "swap", label: "Change endpoint" },
   swapRunning: { id: "swap", label: "Continue on another endpoint" },
   executor: { id: "executor", label: "Change executor" },
@@ -1357,7 +1369,14 @@ const ROW = {
 } as const satisfies Record<string, RowAction>;
 
 /** The main actions a list row keeps out as a pill: those that are the person's to do. */
-const PILL_ACTIONS: readonly RowAction[] = [ROW.answer, ROW.accept, ROW.failure, ROW.restart, ROW.endReview];
+const PILL_ACTIONS: readonly RowAction[] = [
+  ROW.answer,
+  ROW.accept,
+  ROW.failure,
+  ROW.restart,
+  ROW.decide,
+  ROW.endReview,
+];
 export const isPillAction = (action: RowAction): boolean =>
   PILL_ACTIONS.some(pill => pill.id === action.id && pill.label === action.label);
 
@@ -1373,12 +1392,16 @@ export function ticketRowActions(ticket: Ticket, context: { session: boolean }):
   // stopped from here. One that was cut off takes no message either.
   const cut = remoteTrouble(ticket)?.kind;
   const offered = (action: RowAction) =>
-    !ONLY_HERE.includes(action.id) && !(action.id === "message" && (cut === "interrupted" || cut === "lost"));
+    !ONLY_HERE.includes(action.id) &&
+    !(action.id === "message" && ["interrupted", "lost", "refused"].includes(cut ?? ""));
   const named = (action: RowAction) => (action.id === "open" ? ROW.openThere : action);
-  return {
-    primary: actions.primary && offered(actions.primary) ? named(actions.primary) : undefined,
-    menu: actions.menu.filter(offered).map(named),
-  };
+  const primary = actions.primary && offered(actions.primary) ? named(actions.primary) : undefined;
+  const menu = actions.menu.filter(offered).map(named);
+  if (!remoteChoices(ticket)) return { primary, menu };
+  // A message or its session may still be the way out; what else there is stands in its details.
+  return primary && isPillAction(primary)
+    ? { primary, menu: [ROW.decide, ...menu] }
+    : { primary: ROW.decide, menu: [...(primary ? [primary] : []), ...menu] };
 }
 const ONLY_HERE: readonly RowActionId[] = ["swap", "executor", "restart", "interrupt"];
 function localRowActions(ticket: Ticket, context: { session: boolean }): RowActions {

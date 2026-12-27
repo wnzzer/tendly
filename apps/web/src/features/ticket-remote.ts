@@ -11,6 +11,12 @@ import type { Ticket, TicketTone, Waiting } from "./orchestrator";
 
 type Translate = (source: string, values?: Record<string, string>) => string;
 
+/** A message nobody knows the fate of; `text` is how it begins. */
+export interface UncertainMessage {
+  message_id: string;
+  text?: string;
+  error?: string | null;
+}
 export interface TicketRemote {
   run_id: string;
   machine_id: string;
@@ -24,6 +30,14 @@ export interface TicketRemote {
   reachable: boolean;
   /** Why it did not answer, or what it refused with. */
   problem?: string | null;
+  /** Why a machine that answers does nothing for this ticket any more. */
+  refused?: string | null;
+  /** Nothing was heard of it for so long that sending it elsewhere is worth a thought. */
+  long_away?: boolean;
+  /** Whether it can be told to go on now, and whether that is on its way. */
+  can_continue?: boolean;
+  continuing?: boolean;
+  endpoint?: { id?: string; name?: string; provider?: string } | null;
   /** When it last answered. */
   updated_at?: string | null;
   workspace?: { id: string; name: string; path?: string } | null;
@@ -34,14 +48,17 @@ export interface TicketRemote {
   can_open?: boolean;
   branch?: string | null;
   base?: string | null;
+  /** The last commit fetched to here, and the last one there. */
   head?: string | null;
+  head_there?: string | null;
+  uncommitted?: number | null;
   fetch_error?: string | null;
   reason?: string | null;
   last_activity_at?: string | null;
   last_reply?: string | null;
   approval?: { kind?: string; count?: number } | null;
   failure?: { kind?: string; message?: string } | null;
-  messages?: { waiting: number; taken: number; uncertain: { message_id: string; error?: string | null }[] } | null;
+  messages?: { waiting: number; taken: number; uncertain: UncertainMessage[] } | null;
   acknowledged?: boolean;
   kept?: { reason?: string; message?: string; files?: string[] } | null;
 }
@@ -61,8 +78,10 @@ export const standInMachine = (mark: { machine_name?: string | null }, t: Transl
 export type RemoteKind =
   | "lost"
   | "closed"
+  | "refused"
   | "away"
   | "fetch"
+  | "continuing"
   | "uncertain"
   | "placing"
   | "starting"
@@ -82,9 +101,11 @@ export type RemoteKind =
 export function remoteKind(remote: TicketRemote): RemoteKind {
   if (remote.status === "lost") return "lost";
   if (remote.state === "closed") return "closed";
-  if (!remote.reachable) return "away";
+  if (!remote.reachable) return remote.refused ? "refused" : "away";
   if (remote.fetch_error) return "fetch";
-  if (remote.messages?.uncertain.length || remote.status === "delivery_uncertain") return "uncertain";
+  if (remote.continuing) return "continuing";
+  if (remote.status === "delivery_uncertain" || (remote.messages?.uncertain.length && remote.status !== "interrupted"))
+    return "uncertain";
   if (remote.state === "placing" || remote.state === "starting" || remote.state === "closing") return remote.state;
   switch (remote.status) {
     case "received":
@@ -112,6 +133,7 @@ export function remoteKind(remote: TicketRemote): RemoteKind {
 /** The word for a row and the details' head, a text key. Those left out read as any ticket does. */
 const WORD: Partial<Record<RemoteKind, { label: string; tone: TicketTone }>> = {
   lost: { label: "Contact lost", tone: "danger" },
+  refused: { label: "Does not take it any more", tone: "danger" },
   away: { label: "Out of reach", tone: "wait" },
   fetch: { label: "Result not here yet", tone: "wait" },
   uncertain: { label: "Message not confirmed", tone: "wait" },
@@ -123,7 +145,7 @@ const WORD: Partial<Record<RemoteKind, { label: string; tone: TicketTone }>> = {
   unknown: { label: "Unrecognised state", tone: "wait" },
 };
 /** The person decides what comes next: nothing goes on by itself. */
-const YOURS: readonly RemoteKind[] = ["lost", "uncertain", "interrupted"];
+const YOURS: readonly RemoteKind[] = ["lost", "refused", "uncertain", "interrupted"];
 
 /** How it stands there, when that is not what an ordinary running ticket says. Over tickets say nothing of it. */
 export function remoteTrouble(ticket: Pick<Ticket, "machine" | "remote" | "stage">) {
@@ -131,7 +153,10 @@ export function remoteTrouble(ticket: Pick<Ticket, "machine" | "remote" | "stage
   if (!remote || (ticket.stage !== "running" && ticket.stage !== "review")) return undefined;
   const kind = remoteKind(remote);
   // Handed over: that its worker rests or cannot be asked just now holds up nothing here.
-  if (ticket.stage === "review" && !["lost", "away", "fetch", "uncertain", "approval", "interrupted"].includes(kind))
+  if (
+    ticket.stage === "review" &&
+    !["lost", "refused", "away", "fetch", "uncertain", "approval", "interrupted"].includes(kind)
+  )
     return undefined;
   const word = WORD[kind];
   return word && { kind, ...word, yours: ticket.stage === "running" && YOURS.includes(kind) };
@@ -139,7 +164,7 @@ export function remoteTrouble(ticket: Pick<Ticket, "machine" | "remote" | "stage
 
 /** Nothing said about its turn holds while the machine cannot be asked. */
 export const remoteSilent = (ticket: Pick<Ticket, "machine" | "remote">) =>
-  !!ticket.machine && !!ticket.remote && ["lost", "away"].includes(remoteKind(ticket.remote));
+  !!ticket.machine && !!ticket.remote && ["lost", "refused", "away"].includes(remoteKind(ticket.remote));
 
 const INTERRUPTED: Record<string, string> = {
   restarted: "Tendly there was restarted",
@@ -168,6 +193,10 @@ export function remoteText(ticket: Remote, t: Translate, now = Date.now()): stri
       return t("Lost touch with {machine}. What the worker did stays there; nothing was started here.", { machine });
     case "closed":
       return t("Finished on {machine}", { machine });
+    case "refused":
+      return t("{machine} no longer works on this ticket", { machine });
+    case "continuing":
+      return t("Told to go on; waiting for {machine} to take it up", { machine });
     case "away":
       return `${t("{machine} is out of reach", { machine })} · ${lastHeard(remote.updated_at, t, now)}`;
     case "fetch":
@@ -207,13 +236,12 @@ export function remoteText(ticket: Remote, t: Translate, now = Date.now()): stri
   }
 }
 
-/** What the machine, or fetching from it, says is wrong: its own words, shown as they are. */
+/** What the machine, or fetching from it, says is wrong: its own words. A message that may be lost says its own. */
 export function remoteDetail(remote: TicketRemote): string {
   const kind = remoteKind(remote);
-  if (kind === "lost" || kind === "away") return remote.problem ?? "";
+  if (kind === "lost" || kind === "refused" || kind === "away") return remote.problem ?? "";
   if (kind === "fetch") return remote.fetch_error ?? "";
   if (kind === "failed") return remote.failure?.message ?? "";
-  if (kind === "uncertain") return remote.messages?.uncertain.at(-1)?.error ?? "";
   return "";
 }
 
@@ -314,4 +342,76 @@ export function machineHeld(text: string, t: Translate): string | undefined {
     if (found) return t(key, { machine: found[1]!, why: found[2] ?? "" });
   }
   return undefined;
+}
+
+/** What the person can decide about a run that does not simply go on; undefined while nothing is theirs to decide. */
+export interface RemoteChoices {
+  goOn: boolean;
+  resend: UncertainMessage[];
+  restart: boolean;
+  cancel: boolean;
+}
+export function remoteChoices(
+  ticket: Pick<Ticket, "machine" | "remote" | "stage" | "stall" | "session_id" | "restarts" | "waiting_for"> &
+    Partial<Pick<Ticket, "blocked" | "start_error">>,
+): RemoteChoices | undefined {
+  if (!ticket.machine) return undefined;
+  if (ticket.stage === "queued") {
+    // Sent out anew, and held up: it may go elsewhere still. One that was never sent out is changed by its plan.
+    const held = ticket.blocked || ticket.start_error || ticket.waiting_for?.kind.startsWith("machine");
+    const again = !!ticket.session_id || !!ticket.restarts?.length;
+    return held && again ? { goOn: false, resend: [], restart: true, cancel: true } : undefined;
+  }
+  const remote = ticket.remote;
+  if (ticket.stage !== "running" || !remote) return undefined;
+  const kind = remoteKind(remote);
+  // That was decided: nothing more until it is known what came of it.
+  if (kind === "continuing") return undefined;
+  const gone = kind === "lost" || kind === "refused" || (kind === "away" && !!remote.long_away);
+  const cut = kind === "interrupted" || kind === "uncertain";
+  // Out of reach it takes no message, whatever it did before.
+  const told = cut && !!remote.can_continue;
+  const choices = {
+    goOn: kind === "interrupted" && told,
+    resend: cut ? (remote.messages?.uncertain ?? []) : [],
+    restart: gone || cut || (!!ticket.stall && !ticket.stall.pending_failover && kind !== "away"),
+    cancel: gone,
+  };
+  return choices.restart ? choices : undefined;
+}
+
+const short = (commit: string) => commit.slice(0, 10);
+/** What a ticket sent out anew goes on from, and what of its last run is not here: read before that is confirmed. */
+export function leftThere(ticket: Remote, t: Translate): string[] {
+  const machine = machineName(ticket, t);
+  const remote = ticket.remote;
+  if (!remote) return [t("Nothing is known to be left there.")];
+  const kind = remoteKind(remote);
+  const lines = [
+    remote.head
+      ? t("The new worker starts from the last commit fetched to here, {commit}.", { commit: short(remote.head) })
+      : t("No commit of it was fetched to here. The new worker starts where this one did."),
+  ];
+  const there = remote.head_there;
+  if (there && there !== remote.base && there !== remote.head)
+    lines.push(t("{machine} has commits up to {commit} that are not here.", { machine, commit: short(there) }));
+  if ((remote.uncommitted ?? 0) > 0)
+    lines.push(t("{n} files there are not committed, and are not carried over.", { n: String(remote.uncommitted) }));
+  if (kind === "lost") lines.push(t("Contact is lost, so whatever else it did stays there."));
+  else if (!remote.reachable)
+    lines.push(
+      t(
+        "{machine} cannot be asked now, so there may be more. Once it can, it is told to stop, and commits not here yet go to the branch {branch}.",
+        { machine, branch: `tendly/late-${remote.run_id}` },
+      ),
+    );
+  else
+    lines.push(
+      t("It is told to stop. Commits not here yet go to the branch {branch}, not into the ticket.", {
+        branch: `tendly/late-${remote.run_id}`,
+      }),
+    );
+  if (remote.messages?.uncertain.length)
+    lines.push(t("A message it may have got is not given to the new worker. Say it again if that one is to know."));
+  return lines;
 }

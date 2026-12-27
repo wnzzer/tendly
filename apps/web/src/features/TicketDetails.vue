@@ -51,6 +51,7 @@ import {
   remoteText,
   workspaceChoice,
 } from "./ticket-remote";
+import MachineProblem from "./MachineProblem.vue";
 import type { TicketTokens } from "./ticket-run";
 import TicketRunChip from "./TicketRunChip.vue";
 
@@ -268,7 +269,8 @@ const there = computed(() => {
     opens: !!run?.can_open && !!run.session_id,
     hint: openHint(ticket, t),
     kept: keptText(ticket, t),
-    interrupted: kind === "interrupted" && ticket.stage === "running",
+    /** What a client said when it stopped is shown whole; of the machine, what is known has words here. */
+    itsWords: kind === "failed",
     code: ticket.deliverable !== "conclusion",
   };
 });
@@ -536,7 +538,8 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
           <dt>{{ t("State there") }}</dt>
           <dd>
             {{ there.status }}
-            <p v-if="there.detail" class="td-there-note td-there-detail">{{ there.detail }}</p>
+            <p v-if="there.detail && there.itsWords" class="td-there-note td-there-detail">{{ there.detail }}</p>
+            <MachineProblem v-else-if="there.detail" class="td-there-note td-there-detail" :problem="there.detail" />
           </dd>
           <template v-if="there.workspace">
             <dt>{{ t("Workspace there") }}</dt>
@@ -560,9 +563,8 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
             <dd class="td-there-note">{{ there.kept }}</dd>
           </template>
         </dl>
-        <!-- Whether an interrupted run goes on or is sent out anew is the person's to say. The server has no
-             call for either yet: the two buttons go in here. -->
-        <div v-if="there.interrupted && $slots.interrupted" class="td-there-actions"><slot name="interrupted" /></div>
+        <!-- Whether it goes on or is sent out anew when it does not simply go on is the person's to say. -->
+        <slot name="there" />
       </section>
 
       <section v-if="ticket.acceptance.length || asking" class="td-sec">
@@ -1054,11 +1056,6 @@ h3 span {
 /* A quiet button has no edge to line up by: its words do, with the values above it. */
 .td-there-open {
   margin: -6px 0 -6px -9px;
-}
-.td-there-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
 }
 .td-soft {
   color: var(--ink-soft);

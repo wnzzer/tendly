@@ -25,6 +25,7 @@ export type PendingKind =
   | "approve"
   | "retry"
   | "restart"
+  | "continue"
   | "adopt"
   | "recheck"
   | "switch_review"
@@ -41,6 +42,7 @@ export const PENDING_LABEL: Record<PendingKind, string> = {
   approve: "Starting…",
   retry: "Starting…",
   restart: "Restarting…",
+  continue: "Continuing…",
   adopt: "Saving…",
   recheck: "Checking…",
   switch_review: "Switching…",
@@ -60,6 +62,7 @@ export const PENDING_NAME: Record<PendingKind, string> = {
   approve: "Approve start",
   retry: "Retry",
   restart: "Restart",
+  continue: "Continue",
   adopt: "Adopt as delivery report",
   recheck: "Recheck",
   switch_review: "Retry on another endpoint",

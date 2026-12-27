@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
+import { machineProblem } from "./machine-problem";
+import { machineTurns } from "./machine-reach";
 import ProviderIcon from "./ProviderIcon.vue";
 import { errorMessage } from "./api";
 import { backendCapabilities } from "./backend-capabilities";
@@ -44,10 +46,17 @@ function toggle(id: string) {
 }
 
 let timer: ReturnType<typeof setTimeout> | undefined,
-  disposed = false;
+  disposed = false,
+  /** Something changed while it was being read: that answer may be older. */
+  again = false;
 async function load() {
   clearTimeout(timer);
   if (!backendCapabilities.peers || disposed) return;
+  if (loading.value) {
+    again = true;
+    return;
+  }
+  again = false;
   loading.value = true;
   try {
     machines.value = (await allPeerSessions()).machines;
@@ -57,6 +66,7 @@ async function load() {
   } finally {
     loading.value = false;
   }
+  if (again) return load();
   if (!disposed)
     timer = setTimeout(() => {
       if (document.visibilityState === "visible") void load();
@@ -70,6 +80,8 @@ onMounted(() => {
   void load();
   document.addEventListener("visibilitychange", onVisible);
 });
+// A tab that found its machine gone, or back, is not to wait here for the next round.
+watch(machineTurns, () => void load());
 // The page learns what the server can do after it mounts.
 watch(
   () => backendCapabilities.peers,
@@ -120,7 +132,7 @@ function open(machine: MachineSessions, row: MachineRow) {
         <strong>{{ machine.name }}</strong>
         <i
           :class="['other-machine-dot', machine.online ? 'online' : machine.online === false ? 'offline' : '']"
-          :title="machine.online ? t('Reachable') : machine.problem"
+          :title="machine.online ? t('Reachable') : machineProblem(machine.problem, t).text"
         />
         <span
           v-if="view.waiting"
@@ -136,7 +148,7 @@ function open(machine: MachineSessions, row: MachineRow) {
         >
       </button>
       <ul v-show="!collapsed[machine.id]" class="other-machine-sessions">
-        <li v-if="machine.online !== true" class="other-machine-note" :title="machine.problem">
+        <li v-if="machine.online !== true" class="other-machine-note" :title="machineProblem(machine.problem, t).text">
           {{ machine.online === null ? t("No address this machine can reach") : t("Unreachable") }}
         </li>
         <li v-else-if="!view.rows.length" class="other-machine-note">{{ t("No sessions there.") }}</li>

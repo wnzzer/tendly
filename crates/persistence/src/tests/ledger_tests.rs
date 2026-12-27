@@ -1621,3 +1621,91 @@ fn ticket_machine_round_trips_and_is_empty_after_an_upgrade_from_50() {
         assert_eq!(version, crate::migrations::SCHEMA_VERSION);
     }
 }
+
+/// 0051 to 0054, for tickets on other machines, only add: what was there keeps
+/// its rows and its values, and opening the database once more changes nothing.
+#[test]
+fn upgrading_from_50_keeps_everything_and_can_be_opened_again() {
+    type Rows = Vec<Vec<rusqlite::types::Value>>;
+    const NEW: [&str; 6] = [
+        "remote_dispatch_messages",
+        "remote_dispatch_reports",
+        "remote_run_messages",
+        "remote_run_reports",
+        "remote_dispatches",
+        "remote_runs",
+    ];
+    let store = Store::open(":memory:").unwrap();
+    let (_, _, ticket, _) = brain_fixture(&store, "A");
+    store
+        .record_ticket_worktree(&worktree(&ticket, "/repo.worktrees/tendly-a"))
+        .unwrap();
+    let ticket = store.ticket(ticket.id).unwrap().unwrap();
+    let mut connection = store.connection.into_inner().unwrap();
+    let tables = |connection: &rusqlite::Connection| -> Vec<String> {
+        connection
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let columns = |connection: &rusqlite::Connection, table: &str| -> Vec<String> {
+        connection
+            .prepare(&format!("SELECT * FROM {table} LIMIT 0"))
+            .unwrap()
+            .column_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    };
+    let rows = |connection: &rusqlite::Connection, table: &str, columns: &[String]| -> Rows {
+        connection
+            .prepare(&format!("SELECT {} FROM {table}", columns.join(",")))
+            .unwrap()
+            .query_map([], |row| {
+                (0..columns.len()).map(|index| row.get(index)).collect()
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    // As 0050 left it.
+    let current = tables(&connection);
+    for table in NEW {
+        connection
+            .execute_batch(&format!("DROP TABLE {table};"))
+            .unwrap();
+    }
+    connection
+        .execute_batch("ALTER TABLE tickets DROP COLUMN machine; PRAGMA user_version=50;")
+        .unwrap();
+    let before: Vec<(String, Vec<String>, Rows)> = tables(&connection)
+        .into_iter()
+        .map(|table| {
+            let columns = columns(&connection, &table);
+            let rows = rows(&connection, &table, &columns);
+            (table, columns, rows)
+        })
+        .collect();
+    for _ in 0..2 {
+        let store = Store::open_connection(connection).unwrap();
+        assert_eq!(store.ticket(ticket.id).unwrap().unwrap(), ticket);
+        connection = store.connection.into_inner().unwrap();
+        assert_eq!(tables(&connection), current);
+        for (table, columns, was) in &before {
+            assert_eq!(&rows(&connection, table, columns), was, "{table}");
+        }
+        for table in NEW {
+            let all = columns(&connection, table);
+            assert!(rows(&connection, table, &all).is_empty(), "{table}");
+        }
+        let broken: i64 = connection
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(broken, 0);
+    }
+}

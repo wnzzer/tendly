@@ -89,8 +89,20 @@ export const restarting = (before: Ticket): LedgerActionTarget => ({
   kind: "restart",
   done: onTicket(
     before.id,
-    now => now.session_id !== before.session_id || (now.restarts?.length ?? 0) > (before.restarts?.length ?? 0),
+    now =>
+      now.session_id !== before.session_id ||
+      (now.restarts?.length ?? 0) > (before.restarts?.length ?? 0) ||
+      // Sent out anew to a machine it waits in the queue first.
+      (before.stage !== "queued" && now.stage === "queued") ||
+      now.machine !== before.machine,
   ),
+});
+/** Asked twice it finds the same message on its way, so it may be sent again. */
+export const goingOn = (before: Ticket): LedgerActionTarget => ({
+  ...about(before),
+  kind: "continue",
+  repeatable: true,
+  done: onTicket(before.id, now => !!now.remote?.continuing),
 });
 export const configuring = (before: Ticket, to: TicketConfiguration): LedgerActionTarget => ({
   ...about(before),

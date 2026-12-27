@@ -50,6 +50,7 @@ import type { MaybeEntry } from "./row-menu";
 import { appSessionActions, sessionMenu } from "./session-menu";
 import TicketAsk from "./TicketAsk.vue";
 import TicketInline from "./TicketInline.vue";
+import TicketRemoteActions from "./TicketRemoteActions.vue";
 import ModalDialog from "./ModalDialog.vue";
 import PermissionRequest from "./PermissionRequest.vue";
 import { approvalTitle, permissionKey, permissionTarget } from "./chat-approvals";
@@ -100,6 +101,7 @@ import {
   listRequirements,
   getRequirement,
   listEndpointHolds,
+  continueTicket,
   restartTicket,
   type EndpointHold,
   requirementSummary,
@@ -174,6 +176,7 @@ import {
   rechecking,
   recheckingRequirement,
   releasing,
+  goingOn,
   restarting,
   retrying,
   sending,
@@ -640,6 +643,19 @@ function restartTicketNow(ticket: Ticket) {
   ticketDetailError.value = "";
   return actOn(restarting(ticket), () => restartTicket(ticket.id), onTicketPage(ticket.id));
 }
+/** Send the ticket of another machine out anew: there, on another one, or here (an empty `machine`). */
+function sendOutAnew(ticket: Ticket, configuration: TicketConfiguration, machine: string) {
+  ticketDetailError.value = "";
+  return actOn(
+    restarting(ticket),
+    () => restartTicket(ticket.id, configuration, undefined, machine),
+    onTicketPage(ticket.id),
+  );
+}
+function continueThere(ticket: Ticket, resend?: string) {
+  ticketDetailError.value = "";
+  return actOn(goingOn(ticket), () => continueTicket(ticket.id, resend), onTicketPage(ticket.id));
+}
 /** Sessions by id: every row looks its worker up, and a brain can have thousands. */
 const sessionById = computed(() => new Map(props.sessions.map(session => [session.id, session])));
 const sessionOf = (ticket: Ticket) => (ticket.session_id ? sessionById.value.get(ticket.session_id) : undefined);
@@ -935,6 +951,7 @@ function pillHint(ticket: Ticket) {
   if (pill?.id === "restart") return t("Restart a worker in the same worktree");
   if (pill?.id === "end_review")
     return t("Stop the review still going on after delivery: no more retries or failure notices");
+  if (pill?.id === "decide") return t("Open the details to choose how it goes on");
   if (pill?.id === "answer")
     return ticket.activity === "stopped"
       ? t("Its worker session is no longer running; answering will prompt to restart and deliver")
@@ -1019,6 +1036,11 @@ function ask(choice: NonNullable<typeof confirming.value>) {
   confirming.value = choice;
 }
 
+/** The same from the ticket's own page, a modal as well. */
+function cancelFromPage(ticket: Ticket) {
+  ticketDetailId.value = "";
+  ask({ kind: "ticket", ticket });
+}
 function perform(ticket: Ticket, id: RowActionId, place: Place) {
   if (locked(ticket.id)) return;
   switch (id) {
@@ -1059,6 +1081,7 @@ function perform(ticket: Ticket, id: RowActionId, place: Place) {
       openTicket(ticket);
       break;
     // A list never accepts: the details show what was delivered, and the button that accepts it.
+    case "decide":
     case "accept":
     case "conditions":
       showTicket(ticket.id);
@@ -2837,6 +2860,18 @@ async function setUp() {
         ticketDetailId = '';
       "
     >
+      <template #there>
+        <TicketRemoteActions
+          :key="`${ticketDetail.remote?.run_id}:${ticketDetail.stage}`"
+          :ticket="ticketDetail"
+          :destinations="destinations"
+          :busy="locked(ticketDetail.id)"
+          :doing="turning(ticketDetail.id) ? pending.get(ticketDetail.id) : undefined"
+          @continue="resend => continueThere(ticketDetail!, resend)"
+          @restart="(configuration, machine) => sendOutAnew(ticketDetail!, configuration, machine)"
+          @cancel="cancelFromPage(ticketDetail)"
+        />
+      </template>
       <template #permissions>
         <ActionWait
           v-if="waits.get(ticketDetail.id)"

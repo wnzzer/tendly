@@ -1509,7 +1509,7 @@ async fn person_view_with(
         let Some(session) = ticket.session_id else {
             continue;
         };
-        let report = crate::worker_watchdog::latest_worker_report(state, session).await?;
+        let report = standing_report(state, ticket, session).await?;
         let delivery = ticket_handoff_report(state, ticket).await?;
         let turn = db(state, move |store| store.last_worker_turn(session)).await?;
         let worker = db(state, move |store| store.get_session(session)).await?;
@@ -6275,6 +6275,24 @@ async fn put_settings(
     Ok(Json(json!(settings)))
 }
 
+/// The report a ticket stands at. Once a worker on another machine goes on in
+/// the same session, Tendly's note that it was held up is no longer it.
+async fn standing_report(
+    state: &AppState,
+    ticket: &Ticket,
+    session: SessionId,
+) -> Result<Option<tendly_domain::AgentReport>, ApiError> {
+    let goes_on = ticket.machine.is_some() && ticket.stall.is_none();
+    db(state, move |store| {
+        if goes_on {
+            store.latest_report_said(session)
+        } else {
+            store.latest_worker_report(session)
+        }
+    })
+    .await
+}
+
 /// Whether a ticket waits for the person, by the same rules as the screen's
 /// "waiting for you" bar (apps/web/src/features/orchestrator.ts): a failed
 /// start, work to accept, or a worker that asks, is stuck or waits for an
@@ -6407,12 +6425,21 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                 RequirementStatus::Draft => here += 1,
                 RequirementStatus::Active => {
                     for ticket in &tickets {
-                        let activity = ticket
-                            .session_id
-                            .map(|id| crate::agent_sessions::activity(&state, id));
+                        // The one of this machine only stands in for a worker elsewhere.
+                        let remote = crate::remote_dispatch::view(&state, ticket).await?;
+                        let activity = match &remote {
+                            Some(remote) => remote["activity"].as_str(),
+                            None => ticket
+                                .session_id
+                                .map(|id| crate::agent_sessions::activity(&state, id)),
+                        };
+                        let there = remote
+                            .as_ref()
+                            .filter(|_| ticket.stage == TicketStage::Running)
+                            .and_then(crate::remote_dispatch::needs_person);
                         let report = match (ticket.stage, ticket.session_id) {
                             (TicketStage::Running, Some(id)) => {
-                                crate::worker_watchdog::latest_worker_report(&state, id).await?
+                                standing_report(&state, ticket, id).await?
                             }
                             _ => None,
                         };
@@ -6492,7 +6519,9 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                             || watchdog_waiting
                             || quota_reserve
                             || worker_quota
-                            || needs_person(ticket, activity, report_state, start_error.is_some())
+                            || there.unwrap_or_else(|| {
+                                needs_person(ticket, activity, report_state, start_error.is_some())
+                            })
                         {
                             here += 1;
                         } else if reads_running(&state, ticket).await? {
