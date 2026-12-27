@@ -7,7 +7,10 @@ use super::orchestrator_tests::token_of;
 use super::orchestrator_tests::{approved, git, stall_fixture, ticket as planned};
 use super::*;
 use chrono::Utc;
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use tendly_domain::{Deliverable, Requirement, RequirementStatus, Ticket, TicketStage};
 use tendly_persistence::TicketWorktree;
 
@@ -758,6 +761,52 @@ fn at(path: &Path, step: &'static str, act: impl FnOnce() + Send + 'static) {
         .lock()
         .unwrap()
         .insert((path.to_str().unwrap().to_owned(), step), Box::new(act));
+}
+
+/// A step is found however the test and the server write the place: this is
+/// what `git rev-parse` and the server's own paths differ in on Windows.
+#[test]
+fn a_step_is_found_by_any_name_of_its_place() {
+    let base = std::env::temp_dir().join(format!("tendly-steps-{}", Uuid::new_v4()));
+    let tree = base.join("Real").join("tree");
+    fs::create_dir_all(&tree).unwrap();
+    // The temporary directory may be written short (RUNNER~1), or be a link.
+    let server = dunce::canonicalize(&tree).unwrap();
+    let mut names = vec![tree.clone(), server.clone()];
+    if cfg!(windows) {
+        let plain = server.to_str().unwrap();
+        let (drive, rest) = plain.split_at(1);
+        names.extend(
+            [
+                plain.replace('\\', "/"),
+                format!("{}{rest}", drive.to_lowercase()),
+                plain.to_uppercase(),
+                format!(r"\\?\{plain}"),
+            ]
+            .map(PathBuf::from),
+        );
+    }
+    let ran = Arc::new(AtomicUsize::new(0));
+    for (count, name) in names.iter().enumerate() {
+        let ran_here = ran.clone();
+        at(name, "named", move || {
+            ran_here.fetch_add(1, Ordering::SeqCst);
+        });
+        crate::worktree_cleanup::reached("named", server.to_str().unwrap());
+        assert_eq!(ran.load(Ordering::SeqCst), count + 1, "{}", name.display());
+    }
+    // Also once the place is gone, and never for another one.
+    let ran_here = ran.clone();
+    at(&tree, "named", move || {
+        ran_here.fetch_add(1, Ordering::SeqCst);
+    });
+    fs::remove_dir(&tree).unwrap();
+    let other = server.with_file_name("other");
+    crate::worktree_cleanup::reached("named", other.to_str().unwrap());
+    assert_eq!(ran.load(Ordering::SeqCst), names.len());
+    crate::worktree_cleanup::reached("named", server.to_str().unwrap());
+    assert_eq!(ran.load(Ordering::SeqCst), names.len() + 1);
+    fs::remove_dir_all(&base).unwrap();
 }
 
 #[tokio::test]

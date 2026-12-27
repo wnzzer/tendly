@@ -412,6 +412,11 @@ export async function instrument(page) {
   page.on('request', request => { if (/\/api\//.test(request.url()) && !['eventsource', 'websocket'].includes(request.resourceType()) && !page.polled?.has(request.url())) open.add(request); });
   for (const event of ['requestfinished', 'requestfailed']) page.on(event, request => open.delete(request));
   page.requestsOpen = open;
+  // What a document still had out when another took its place is never said to have ended. Chrome says
+  // this once the new one is there and before it asks for anything, and not for a mere change of address.
+  const session = await page.context().newCDPSession(page);
+  session.on('Page.frameNavigated', ({ frame }) => { if (!frame.parentId) open.clear(); });
+  await session.send('Page.enable');
   await page.addInitScript(install);
 }
 

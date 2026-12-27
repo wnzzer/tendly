@@ -596,6 +596,29 @@ describe('interaction', { concurrency: true }, () => {
         assert.equal((await shifted(page, () => page.reload(), { ms: 300 })).length, count);
       }
     });
+    test('rule: what the page before had out is not waited for, what this one has out is', async () => {
+      await show(`<script>fetch('/api/new').catch(() => {})</script>`);
+      await quiet(page);
+      const held = [], out = () => [...page.requestsOpen].map(request => new URL(request.url()).pathname);
+      await page.route(/\/api\//, route => { held.push(route); });
+      await page.evaluate(() => { fetch('/api/old').catch(() => {}); });
+      await until(() => held.length === 1, 5000, 'the request of the page before');
+      assert.deepEqual(out(), ['/api/old']);
+      await page.reload();
+      await until(() => held.length === 2, 5000, 'the request of this page');
+      assert.deepEqual(out(), ['/api/new']);
+      // Another address is not another page.
+      await page.evaluate(() => history.pushState(null, '', '/elsewhere'));
+      await page.waitForURL('**/elsewhere');
+      assert.deepEqual(out(), ['/api/new']);
+      let rested = false;
+      const rest = quiet(page).then(() => { rested = true; });
+      // Longer than a page with nothing out needs to be at rest.
+      await page.waitForTimeout(1000);
+      assert.equal(rested, false);
+      await held[1].fulfill({ json: {} });
+      await rest;
+    });
     test('rule: a focus that is not put back is found', async () => {
       for (const [back, lost] of [['input.focus()', false], ['', true]]) {
         await show(`<input id="input"><button id="gone" onclick="this.remove();${back}">Close</button>`);

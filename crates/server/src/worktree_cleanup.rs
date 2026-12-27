@@ -129,16 +129,63 @@ fn being_cleaned() -> ApiError {
 #[cfg(test)]
 pub(crate) type Step = Box<dyn FnOnce() + Send>;
 #[cfg(test)]
-pub(crate) static STEPS: LazyLock<Mutex<HashMap<(String, &'static str), Step>>> =
-    LazyLock::new(Mutex::default);
+pub(crate) static STEPS: LazyLock<Mutex<Steps>> = LazyLock::new(Mutex::default);
+
+/// What tests do at which place. Its two ways in both go through `one_name`,
+/// so that a test may name a place as git does and the server in its own way.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Steps(HashMap<(PathBuf, &'static str), Step>);
+
+#[cfg(test)]
+impl Steps {
+    pub(crate) fn insert(&mut self, (path, step): (String, &'static str), act: Step) {
+        self.0.insert((one_name(&path), step), act);
+    }
+
+    fn take(&mut self, path: &str, step: &'static str) -> Option<Step> {
+        self.0.remove(&(one_name(path), step))
+    }
+}
+
+/// One name for a place, however it is written. On Windows git writes
+/// `C:/Users/runneradmin/x`, the server `C:\Users\runneradmin\x`, and the
+/// temporary directory may be `C:\Users\RUNNER~1`:
+/// - slashes: all are made `\` first, as `/` is no separator behind `\\?\`;
+/// - short names, and the case of what is there: `canonicalize` opens the
+///   directory and asks Windows for its name, which is the long one as it is on
+///   disk;
+/// - `\\?\`: `dunce` drops it, or keeps it on both sides where the path needs it;
+/// - the case of the drive and of the last part: all is made lower case, as
+///   Windows takes them for the same.
+///
+/// The last part is not looked up: a step may come once the worktree is gone,
+/// or something else is in its place, and has to be found all the same. So a
+/// short name in the last part alone is not made long; no test has one.
+#[cfg(test)]
+fn one_name(path: &str) -> PathBuf {
+    let written = if cfg!(windows) {
+        PathBuf::from(path.replace('/', "\\"))
+    } else {
+        PathBuf::from(path)
+    };
+    let named = match (written.parent(), written.file_name()) {
+        (Some(parent), Some(last)) => dunce::canonicalize(parent)
+            .map(|parent| parent.join(last))
+            .unwrap_or(written),
+        _ => written,
+    };
+    if cfg!(windows) {
+        PathBuf::from(named.to_string_lossy().to_lowercase())
+    } else {
+        named
+    }
+}
 
 pub(crate) fn reached(_step: &'static str, _path: &str) {
     #[cfg(test)]
     {
-        let step = STEPS
-            .lock()
-            .expect("steps")
-            .remove(&(_path.to_owned(), _step));
+        let step = STEPS.lock().expect("steps").take(_path, _step);
         if let Some(step) = step {
             step();
         }
