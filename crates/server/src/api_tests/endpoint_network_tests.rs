@@ -252,12 +252,15 @@ async fn queries_send_what_a_claude_session_with_one_key_would() {
     for fields in [
         // An address with no key.
         json!({"environment": {"ANTHROPIC_BASE_URL": literal(&env)}}),
-        // A saved key, with the saved address or the environment's.
+        // A saved key, with the saved address or the environment's alone.
         json!({"endpoint_url": saved, "secret_ref": "env:TENDLY_SECRET_SAVED"}),
+        json!({"secret_ref": "env:TENDLY_SECRET_SAVED",
+            "environment": {"ANTHROPIC_BASE_URL": literal(&env)}}),
+        json!({"secret_ref": "env:TENDLY_SECRET_SAVED", "key_header": bearer,
+            "environment": {"ANTHROPIC_BASE_URL": literal(&env)}}),
+        // Saved together, and the same address named again.
         json!({"endpoint_url": saved, "secret_ref": "env:TENDLY_SECRET_SAVED",
-            "environment": {"ANTHROPIC_BASE_URL": literal(&env)}}),
-        json!({"endpoint_url": saved, "secret_ref": "env:TENDLY_SECRET_SAVED", "key_header": bearer,
-            "environment": {"ANTHROPIC_BASE_URL": literal(&env)}}),
+            "environment": {"ANTHROPIC_BASE_URL": literal(&format!("{saved}/"))}}),
         // A key in the environment, with either.
         json!({"endpoint_url": saved, "environment": {"ANTHROPIC_API_KEY": api}}),
         json!({"environment": {"ANTHROPIC_AUTH_TOKEN": token, "ANTHROPIC_BASE_URL": literal(&env)}}),
@@ -287,7 +290,7 @@ async fn queries_send_what_a_claude_session_with_one_key_would() {
             check(&f, "claude_code", fields.clone()).await.1[0]["status"],
             "ok"
         );
-        let (used, other) = if spec.env["ANTHROPIC_BASE_URL"] == env {
+        let (used, other) = if spec.env["ANTHROPIC_BASE_URL"].starts_with(&env) {
             (taken(&at_env), taken(&at_saved))
         } else {
             (taken(&at_saved), taken(&at_env))
@@ -410,6 +413,11 @@ async fn a_key_is_never_sent_to_an_address_that_came_with_another() {
     let gemini =
         no_proxy_at_all(json!({"GOOGLE_GEMINI_BASE_URL": literal(&env), "GEMINI_API_KEY": key}));
     let codex = no_proxy_at_all(json!({"OPENAI_BASE_URL": literal(&env), "OPENAI_API_KEY": key}));
+    let unset = json!({"kind": "unset"});
+    let pair = |environment: Value| {
+        json!({"endpoint_url": saved, "secret_ref": "env:TENDLY_SECRET_SAVED",
+            "environment": no_proxy_at_all(environment)})
+    };
     for (provider, fields) in [
         (
             "claude_code",
@@ -422,6 +430,26 @@ async fn a_key_is_never_sent_to_an_address_that_came_with_another() {
         (
             "gemini",
             json!({"endpoint_url": saved, "secret_ref": "env:TENDLY_SECRET_SAVED", "environment": gemini}),
+        ),
+        // No other key is needed for that: the saved one belongs to the saved
+        // address, whether the environment names another or takes it away.
+        (
+            "claude_code",
+            pair(json!({"ANTHROPIC_BASE_URL": literal(&env), "ANTHROPIC_API_KEY": unset})),
+        ),
+        (
+            "claude_code",
+            pair(json!({"ANTHROPIC_BASE_URL": literal(&env)})),
+        ),
+        ("claude_code", pair(json!({"ANTHROPIC_BASE_URL": unset}))),
+        (
+            "claude_code",
+            json!({"endpoint_url": saved, "environment": no_proxy_at_all(json!({
+            "ANTHROPIC_BASE_URL": unset, "ANTHROPIC_API_KEY": literal("env-key")}))}),
+        ),
+        (
+            "gemini",
+            pair(json!({"GOOGLE_GEMINI_BASE_URL": literal(&env)})),
         ),
         // Codex goes to the saved address, which this key did not come with.
         (
@@ -566,6 +594,62 @@ async fn a_key_written_out_works_and_is_kept_only_as_a_reference() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// An endpoint that names a key not set yet must not come to use another's.
+#[tokio::test]
+async fn a_key_written_out_never_answers_for_a_name_already_referred_to() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (other, at_other) = web(200, models()).await;
+    let id = create(&f, "codex", json!({"endpoint_url": other, "environment": no_proxy_at_all(json!({
+        "OPENAI_API_KEY": {"kind": "secret_ref", "reference": "env:TENDLY_SECRET_RELAY_OPENAI_API_KEY"}}))})).await;
+    let relay = |key: String| {
+        let app = f.app();
+        async move {
+            let body = json!({"name": "Relay", "provider": "codex", "endpoint_url": "http://relay.invalid",
+                "environment": {"OPENAI_API_KEY": literal(&key)}});
+            let (status, saved) = call(app, "POST", "/api/endpoint-profiles", body).await;
+            assert_eq!(status, StatusCode::CREATED, "{saved}");
+            let reference = saved["environment"]["OPENAI_API_KEY"]["reference"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            (reference, key)
+        }
+    };
+    // Saved at once under one name: each keeps its own key.
+    let saved =
+        futures_util::future::join_all((0..8).map(|n| relay(format!("relay-key-{n}")))).await;
+    for (reference, key) in &saved {
+        assert_eq!(
+            &crate::secrets::resolve_reference(&f.state.state_dir, reference).unwrap(),
+            key
+        );
+    }
+    assert_eq!(list(&f, &id).await.0, StatusCode::BAD_REQUEST);
+    assert!(taken(&at_other).is_empty());
+}
+
+#[tokio::test]
+async fn a_change_to_an_endpoint_deleted_meanwhile_fails_and_keeps_no_key() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    secret(&f, "TENDLY_SECRET_KEPT", "kept").await;
+    let id = create(&f, "codex", json!({"endpoint_url": "http://relay.invalid"}))
+        .await
+        .parse()
+        .unwrap();
+    let mut profile = f.state.store.get_endpoint_profile(id).unwrap().unwrap();
+    profile.environment =
+        serde_json::from_value(json!({"OPENAI_API_KEY": literal("new-key")})).unwrap();
+    assert!(f.state.store.delete_endpoint_profile(id).unwrap());
+    let before = crate::secrets::list(&f.state.state_dir);
+    assert!(
+        crate::profile_routes::save_changed(&f.state, &mut profile)
+            .await
+            .is_err()
+    );
+    assert_eq!(crate::secrets::list(&f.state.state_dir), before);
+    assert!(f.state.store.get_endpoint_profile(id).unwrap().is_none());
 }
 
 /// Name by name, what a session is started with is what the queries go by.

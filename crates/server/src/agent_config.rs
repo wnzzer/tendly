@@ -141,7 +141,7 @@ fn describe(profile: &EndpointProfile) -> Vec<(&'static str, String)> {
 
 /// A fresh key name for a profile, taken by no stored key, no environment
 /// variable and no other profile's reference.
-pub(crate) async fn fresh_secret_name(state: &AppState, label: &str) -> Result<String, ApiError> {
+async fn fresh_secret_name(state: &AppState, label: &str) -> Result<String, ApiError> {
     let profiles = db(state, |s| s.list_endpoint_profiles()).await?;
     let mut taken: std::collections::HashSet<String> = crate::secrets::list(&state.state_dir)
         .into_iter()

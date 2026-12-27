@@ -473,9 +473,10 @@ pub fn connection(state_dir: &Path, profile: &EndpointProfile) -> Result<Connect
     })
 }
 
-/// Refuse to send a key to an address it was not entered for: an address and a
-/// key both in the environment are a pair, which neither a saved key nor a
-/// saved address may split.
+/// Refuse to send a key to an address it was not entered for. A key and an
+/// address saved together are a pair, as are the two in the environment: where
+/// a request would really go has to be the address its key came with. A saved
+/// key without a saved address takes the environment's, unless that has a key.
 fn keep_paired(
     profile: &EndpointProfile,
     effective: &EndpointProfile,
@@ -485,27 +486,34 @@ fn keep_paired(
     let Some((name, value)) = client
         .address_variable()
         .and_then(|name| Some((name, profile.environment.get(name)?)))
-        .filter(|_| crate::adapters::environment_has_key(client, profile))
     else {
         return Ok(());
     };
-    let Resolved::Set(named) = resolve(name, value)? else {
-        return Ok(());
-    };
-    // The address the key about to be sent belongs to.
+    let environment_key = crate::adapters::environment_has_key(client, profile);
     let own = if profile.secret_ref.is_some() {
-        profile.endpoint_url.as_deref()
+        if profile.endpoint_url.is_none() && !environment_key {
+            return Ok(());
+        }
+        profile.endpoint_url.clone()
     } else {
-        Some(named.as_str())
+        match resolve(name, value)? {
+            Resolved::Set(named) if environment_key => Some(named),
+            // Entered for the saved address, which the environment takes away.
+            _ if environment_key && profile.endpoint_url.is_some() => profile.endpoint_url.clone(),
+            _ => return Ok(()),
+        }
     };
-    let same = |a: Option<&str>, b: Option<&str>| {
-        a.map(|url| url.trim_end_matches('/')) == b.map(|url| url.trim_end_matches('/'))
+    let address = |url: Option<&str>| {
+        url.map(|url| {
+            let url = Url::parse(url).map_or_else(|_| url.to_owned(), |url| url.to_string());
+            url.trim_end_matches('/').to_owned()
+        })
     };
-    if same(own, effective.endpoint_url.as_deref()) {
+    if address(own.as_deref()) == address(effective.endpoint_url.as_deref()) {
         return Ok(());
     }
     Err(ApiError::bad(format!(
-        "{name} in this endpoint's environment comes with a key of its own, but the endpoint also has a saved key or address. Remove one of them, so that no key goes to the wrong address."
+        "{name} in this endpoint's environment does not go with its saved endpoint or key. Keep the address and its key together in one place, so that no key goes to the wrong address."
     )))
 }
 
@@ -617,21 +625,16 @@ pub fn validate_draft(profile: &EndpointProfile) -> Result<(), ApiError> {
 
 /// Move the keys written out in a profile to Tendly's key store, leaving
 /// references: what is saved, returned and shown never holds one. Each goes
-/// under a new name, as an earlier one may still serve an undo or a session.
-/// Gives the names stored, for `discard_keys` if the profile is not saved.
-pub async fn store_written_keys(
+/// under a name of its own, as an earlier one may still serve an undo or a
+/// session. Gives those names, for `discard_keys` if the profile is not saved.
+pub fn store_written_keys(
     state: &AppState,
     profile: &mut EndpointProfile,
 ) -> Result<Vec<String>, ApiError> {
     validate_draft(profile)?;
     let mut stored = Vec::new();
     for (variable, key) in written_keys(profile) {
-        let label = format!("{} {variable}", profile.name);
-        let kept = match crate::agent_config::fresh_secret_name(state, &label).await {
-            Ok(name) => crate::secrets::store(&state.state_dir, &name, &key).map(|()| name),
-            Err(error) => Err(error),
-        };
-        match kept {
+        match crate::secrets::create(&state.state_dir, variable, &key) {
             Ok(name) => {
                 let reference = format!("env:{name}");
                 stored.push(name);
