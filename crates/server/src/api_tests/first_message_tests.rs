@@ -217,6 +217,73 @@ async fn a_restart_asked_for_while_a_worker_starts_waits_for_the_turn_of_its_tas
     t.close().await;
 }
 
+/// While its worktree is made it has events and no native session: that is no
+/// conversation that cannot be continued.
+#[tokio::test]
+async fn a_restart_asked_for_while_a_worktree_is_prepared_waits_for_the_task() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let ready = f.path.join("setup-may-end");
+    let workspace = f.state.store.list_workspaces().unwrap()[0].id;
+    let command = format!(
+        "until [ -e '{}' ]; do sleep 0.05; done",
+        ready.to_string_lossy()
+    );
+    let (status, saved) = call(
+        f.app(),
+        "PATCH",
+        &format!("/api/workspaces/{workspace}"),
+        json!({ "worktree_setup": { "command": command } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    // From a commit that is here: there is no remote to fetch from.
+    let mut work = ticket(&f, "A", &[], "conclusion");
+    work["isolated"] = json!(true);
+    let head = crate::workspace_io::valid_rev(&f.path.join("repo"), "HEAD").await;
+    work["base"] = json!(head.map_err(|error| error.message).unwrap());
+    let (_, ids) = approved(&f, &token, json!([work])).await;
+    let id = ids["A"].parse().unwrap();
+    let t = Started { f, token, id };
+    crate::scheduler::pass(&t.f.state).await;
+    let worker = t.ticket().session_id.unwrap();
+    let record = || t.f.state.store.get_session(worker).unwrap().unwrap();
+    let events = || t.f.state.store.conversation(worker).unwrap().events;
+    let place = record().checkout_path.unwrap();
+    assert!(crate::worktree_setup::preparing(&t.f.state, &place));
+    assert!(record().provider_session_id.is_none() && !events().is_empty());
+
+    let ask = json!({ "action": "restart", "id": t.id.to_string(), "immediate": true });
+    let said = tool_text(&agent_call(&t.f, &t.token, "tendly_session", ask).await);
+    assert_eq!(said["restart"], "queued", "{said}");
+    let uri = format!("/api/sessions/{worker}/restart");
+    let (status, said) = call(t.f.app(), "POST", &uri, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert_eq!(said["restart"], "queued", "{said}");
+    crate::conversations::run_due_restarts(&t.f.state).await;
+    assert!(t.texts(worker).is_empty());
+
+    fs::write(&ready, "").unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !events().iter().any(|event| event["type"] == "restarted") {
+            crate::conversations::run_due_restarts(&t.f.state).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("restarted after the turn");
+    let events = events();
+    let at = |wanted: &dyn Fn(&Value) -> bool| events.iter().position(wanted).unwrap();
+    let said = at(&|event| event["role"] == "user");
+    let text = events[said]["text"].as_str().unwrap();
+    assert!(text.starts_with("Ticket A:"), "{text}");
+    let ended = at(&|event| event["type"] == "turn" && event["status"] == "completed");
+    let restarted = at(&|event| event["type"] == "restarted");
+    assert!(said < ended && ended < restarted, "{events:?}");
+    assert!(record().provider_session_id.is_some());
+    assert_eq!(t.ticket().session_id, Some(worker));
+    t.close().await;
+}
+
 /// Nothing recorded of it later makes a worker that never got its task one that
 /// can be started, or keeps what was said to it from the next.
 #[tokio::test]

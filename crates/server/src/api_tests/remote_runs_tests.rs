@@ -698,6 +698,34 @@ async fn a_message_sent_while_it_works_is_delivered_when_the_turn_ends() {
     rig.end().await;
 }
 
+/// The conversation has the message before the client works on it, as when a
+/// worker is reminded to report right after its turn: nothing was interrupted.
+#[tokio::test]
+async fn a_message_on_its_way_to_the_client_is_no_interruption() {
+    let rig = Rig::new(peers::Grant::Spawn).await;
+    let (run, session, _) = rig.finished("result.txt").await;
+    let state = &rig.there.state;
+    let handing_over = state.operations.lock().await;
+    let message = json!({
+        "type": "message", "role": "user", "id": Uuid::new_v4(), "text": "Report now",
+    });
+    crate::conversations::persist(state, session, message)
+        .await
+        .map_err(|error| error.message)
+        .unwrap();
+    let mut asked = Box::pin(rig.view(run));
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut asked).await;
+    assert!(early.is_err(), "said before it is known: {early:?}");
+    state.chats.get(session).unwrap().busy_for_test(true);
+    drop(handing_over);
+    let view = asked.await;
+    assert_eq!(view["status"], "running", "{view}");
+    // The same without anyone at it is one.
+    state.chats.get(session).unwrap().busy_for_test(false);
+    assert_eq!(rig.view(run).await["status"], "interrupted");
+    rig.end().await;
+}
+
 #[tokio::test]
 async fn cancelling_stops_it_withdraws_what_it_asks_and_may_be_repeated() {
     let rig = Rig::new(peers::Grant::Spawn).await;

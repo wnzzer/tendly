@@ -501,7 +501,7 @@ fn let_go(row: &RemoteDispatch, ticket: Option<&Ticket>) -> bool {
 }
 
 /// The runs that are not over; `by_hand` without those that do not keep the
-/// person from cleaning up.
+/// person from taking away one thing they chose.
 fn holding(
     store: &tendly_persistence::Store,
     by_hand: bool,
@@ -553,10 +553,14 @@ async fn keeps_worktree(state: &AppState, path: &str, by_hand: bool) -> Result<b
     .await
 }
 
-/// Whether the result of a run goes to this branch of the repository at `repo`
-/// and keeps the person from taking it away. Nothing deletes one by itself.
-async fn branch_kept(state: &AppState, repo: &std::path::Path, branch: &str) -> Result<bool> {
-    let rows = db(state, |store| holding(store, true)).await?;
+/// Whether the result of a run goes to this branch of the repository at `repo`.
+async fn branch_kept(
+    state: &AppState,
+    repo: &std::path::Path,
+    branch: &str,
+    by_hand: bool,
+) -> Result<bool> {
+    let rows = db(state, move |store| holding(store, by_hand)).await?;
     for row in rows.iter().filter(|row| row.branch == branch) {
         if same_repository(state, row.workspace_id, repo).await? {
             return Ok(true);
@@ -580,22 +584,29 @@ pub(crate) async fn same_repository(
 }
 
 /// Refuse to take away the worktree a run's result goes to. Nothing here shows
-/// that its worker is at work: the stand-in never runs. Call it with
+/// that its worker is at work: the stand-in never runs. `by_hand` is for one the
+/// person chose; without it any run that is not over keeps it. Call it with
 /// `operations` held.
-pub(crate) async fn refuse_kept_worktree(state: &AppState, path: &str) -> Result<()> {
-    if keeps_worktree(state, path, true).await? {
+pub(crate) async fn refuse_kept_worktree(
+    state: &AppState,
+    path: &str,
+    by_hand: bool,
+) -> Result<()> {
+    if keeps_worktree(state, path, by_hand).await? {
         return Err(ApiError::conflict(WORKTREE_KEPT));
     }
     Ok(())
 }
 
-/// Refuse to rename or delete the branch a run's result goes to.
+/// Refuse to rename or delete the branch a run's result goes to; `by_hand` as
+/// for a worktree.
 pub(crate) async fn refuse_kept_branch(
     state: &AppState,
     repo: &std::path::Path,
     branch: &str,
+    by_hand: bool,
 ) -> Result<()> {
-    if branch_kept(state, repo, branch).await? {
+    if branch_kept(state, repo, branch, by_hand).await? {
         return Err(ApiError::conflict(BRANCH_KEPT));
     }
     Ok(())

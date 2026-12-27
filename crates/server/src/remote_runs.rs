@@ -1235,6 +1235,24 @@ fn last_of(
     }
 }
 
+/// How a run stands, for the other machine. What the client does and what its
+/// conversation ended on are read one after the other, and a message may go out
+/// in between (the reminder to report does, right after a turn): then the client
+/// was idle and the conversation is open, as after an interruption. A message is
+/// handed over under `operations`, so with that held the two agree. Never call
+/// it with `operations` held.
+async fn settled_standing(
+    state: &AppState,
+    run: &RemoteRun,
+) -> std::result::Result<Standing, ApiError> {
+    let seen = standing(state, run).await?;
+    if seen.status != "interrupted" {
+        return Ok(seen);
+    }
+    let _guard = state.operations.lock().await;
+    standing(state, run).await
+}
+
 async fn standing(state: &AppState, run: &RemoteRun) -> std::result::Result<Standing, ApiError> {
     match run.state {
         RemoteRunState::Running => {}
@@ -1433,7 +1451,7 @@ fn clipped(text: &str) -> String {
 
 /// Everything the other machine is told about a run.
 async fn view(state: &AppState, run: &RemoteRun) -> Result<Value> {
-    let standing = standing(state, run).await?;
+    let standing = settled_standing(state, run).await?;
     let id = run.id;
     let session = run.session_id;
     let planned = run.endpoint_id;
@@ -1761,7 +1779,7 @@ async fn message(
         let _turn = turn(id).await;
         let run = own_run(&state, &peer, id).await?;
         let sent = send(&state, &run, input).await?;
-        let standing = standing(&state, &run).await?;
+        let standing = settled_standing(&state, &run).await?;
         Ok(Json(json!({
             "run_id": id,
             "message_id": sent.message_id,
@@ -1804,7 +1822,7 @@ async fn send(state: &AppState, run: &RemoteRun, input: MessageBody) -> Result<R
             "The result of this run was confirmed; it takes no more messages",
         ));
     }
-    let now = standing(state, run).await?;
+    let now = settled_standing(state, run).await?;
     if now.status == "interrupted" {
         if now.reason == Some("session_deleted") {
             return Err(Refusal::conflict(

@@ -566,39 +566,44 @@ struct RemoveWorktreeInput {
 }
 
 /// Refuse to take away by hand a branch that another machine's work goes to, or
-/// comes from, until that is over. One branch or many: they ask the same. Call
-/// it with `operations` held.
+/// comes from, until that is over. For one branch the person chose; many at once
+/// ask [`kept_for_another`]. Call it with `operations` held.
 pub(crate) async fn refuse_kept_branch(
     state: &AppState,
     repo: &std::path::Path,
     branch: &str,
 ) -> Result<()> {
-    crate::remote_dispatch::refuse_kept_branch(state, repo, branch).await?;
+    crate::remote_dispatch::refuse_kept_branch(state, repo, branch, true).await?;
     crate::remote_runs::refuse_kept_branch(state, repo, branch).await
 }
 
 /// The same for a worktree.
 pub(crate) async fn refuse_kept_worktree(state: &AppState, path: &str) -> Result<()> {
-    crate::remote_dispatch::refuse_kept_worktree(state, path).await?;
+    crate::remote_dispatch::refuse_kept_worktree(state, path, true).await?;
     crate::remote_runs::refuse_kept_worktree(state, path).await
 }
 
 /// Why neither a branch nor the worktree that goes with it may be cleaned up
-/// for now, if so.
+/// along with others for now, if so. Any run elsewhere that is not over keeps
+/// them, also of a ticket that was cancelled or went to another worker: work of
+/// it may be only here, and nobody looked at this one branch. Call it with
+/// `operations` held.
 async fn kept_for_another(
     state: &AppState,
     repo: &std::path::Path,
     branch: &str,
     worktree: Option<&str>,
 ) -> Result<Option<String>> {
-    let _guard = state.operations.lock().await;
-    let mut asked = refuse_kept_branch(state, repo, branch).await;
-    if asked.is_ok()
-        && let Some(path) = worktree
-    {
-        asked = refuse_kept_worktree(state, path).await;
-    }
-    match asked {
+    let asked = async {
+        crate::remote_dispatch::refuse_kept_branch(state, repo, branch, false).await?;
+        crate::remote_runs::refuse_kept_branch(state, repo, branch).await?;
+        if let Some(path) = worktree {
+            crate::remote_dispatch::refuse_kept_worktree(state, path, false).await?;
+            crate::remote_runs::refuse_kept_worktree(state, path).await?;
+        }
+        Ok::<(), ApiError>(())
+    };
+    match asked.await {
         Ok(()) => Ok(None),
         Err(error) if error.status == StatusCode::CONFLICT => Ok(Some(error.message)),
         Err(error) => Err(error),
@@ -735,11 +740,11 @@ async fn cleanup_candidates(
     let mut kept = Vec::with_capacity(found.branches.len());
     for candidate in found.branches {
         let tree = candidate.worktree.as_deref();
-        if kept_for_another(&state, &repo, &candidate.name, tree)
-            .await?
-            .is_none()
-            && !just_moved_to(&state, id, &repo, &candidate.name, tree).await?
-        {
+        let held = {
+            let _guard = state.operations.lock().await;
+            kept_for_another(&state, &repo, &candidate.name, tree).await?
+        };
+        if held.is_none() && !just_moved_to(&state, id, &repo, &candidate.name, tree).await? {
             kept.push(candidate);
         }
     }
@@ -909,7 +914,11 @@ async fn cleanup_branches(
             continue;
         }
         let tree = agreed.filter(|_| !trees.is_empty());
-        if let Some(why) = kept_for_another(&state, &repo, &name, tree).await? {
+        let held = {
+            let _guard = state.operations.lock().await;
+            kept_for_another(&state, &repo, &name, tree).await?
+        };
+        if let Some(why) = held {
             results.push(skip(&why));
             continue;
         }
@@ -940,10 +949,11 @@ async fn cleanup_branches(
         // the branch between the look at the worktrees and the deletion.
         let deleted = {
             let _guard = state.operations.lock().await;
-            match refuse_kept_branch(&state, &repo, &name).await {
-                Ok(()) => workspace_io::git_branch_delete_at(&repo, &name, tip)
+            match kept_for_another(&state, &repo, &name, None).await {
+                Ok(None) => workspace_io::git_branch_delete_at(&repo, &name, tip)
                     .await
                     .map_err(ApiError::from),
+                Ok(Some(why)) => Err(ApiError::conflict(why)),
                 Err(error) => Err(error),
             }
         };

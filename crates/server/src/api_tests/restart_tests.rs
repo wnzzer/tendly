@@ -340,6 +340,51 @@ async fn a_conversation_that_cannot_be_continued_is_refused_not_restarted_fresh(
     ));
 }
 
+/// By the time a queued restart is due the conversation may not be one that can
+/// be continued. It is given up with a word on why, and not begun anew.
+#[tokio::test]
+async fn a_queued_restart_that_cannot_continue_the_conversation_is_given_up() {
+    let fixture = chat_fixture();
+    // Found due by the scheduler, or right before the next message.
+    for by_message in [false, true] {
+        let id = new_chat(&fixture).await;
+        start(&fixture, id).await;
+        say(&fixture, id, "HELLO").await;
+        wait_event(&fixture, id, "turn", Some("completed")).await;
+        let client = fixture.state.chats.get(id).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !client.idle() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        client.busy_for_test(true);
+        let uri = format!("/api/sessions/{id}/restart");
+        let (status, said) = call(fixture.app(), "POST", &uri, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        assert_eq!(said["restart"], "queued", "{said}");
+        let store = &fixture.state.store;
+        assert!(store.set_native_conversation_id(id, "").unwrap());
+        client.busy_for_test(false);
+        if by_message {
+            say(&fixture, id, "HELLO again").await;
+        }
+        for _ in 0..3 {
+            crate::conversations::run_due_restarts(&fixture.state).await;
+        }
+        assert!(client.running(), "the client keeps the conversation");
+        assert!(restarted(&fixture, id).is_empty());
+        let events = store.conversation(id).unwrap().events;
+        let told: Vec<_> = events.iter().filter(|e| e["type"] == "error").collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        let why = told[0]["message"].as_str().unwrap();
+        assert!(why.starts_with("Restart failed: "), "{why}");
+        assert!(why.contains("has not named its native session"), "{why}");
+    }
+    fixture.state.chats.shutdown().await;
+}
+
 #[tokio::test]
 async fn tendly_session_restart_checks_its_arguments_and_restarts_the_caller_after_its_turn() {
     let fixture = chat_fixture();

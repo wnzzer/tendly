@@ -180,7 +180,7 @@ pub(crate) async fn flush_locked(
             });
     }
     let outcome = match session_record(state, id).await {
-        Ok(session) => perform_locked(state, &session, by, Tell::WithMessage).await,
+        Ok(session) => perform_queued(state, &session, by, Tell::WithMessage).await,
         Err(error) => Err(error),
     };
     match outcome {
@@ -448,14 +448,20 @@ pub(crate) async fn request(
     let _guard = state.operations.lock().await;
     let session = session_record(state, id).await?;
     brain_switch::ensure_available(state, id)?;
-    resumable(state, &session)
-        .await
-        .map_err(ApiError::conflict)?;
+    // One that is being started has no native session yet, and may have events
+    // from its worktree being made. Whether it can be continued is asked when
+    // the restart is due (`perform_queued`).
+    let starting = crate::agent_sessions::starting(id);
+    if !starting {
+        resumable(state, &session)
+            .await
+            .map_err(ApiError::conflict)?;
+    }
     // Refused now rather than after the turn: an endpoint the conversation
     // cannot continue on is worth knowing while the person is still there.
     let current = endpoint(state, &session).await?;
     refresh(&session, current.as_ref()).map_err(ApiError::conflict)?;
-    if crate::agent_sessions::starting(id) {
+    if starting {
         enqueue(&mut state.chats.restarts.lock().expect("restarts"), id, by);
         return Ok(json!({
             "restart": "queued",
@@ -528,7 +534,7 @@ pub(crate) async fn run_due(state: &AppState) {
             continue;
         }
         let outcome = match session_record(state, id).await {
-            Ok(session) => perform_locked(state, &session, pending.by, Tell::Alone)
+            Ok(session) => perform_queued(state, &session, pending.by, Tell::Alone)
                 .await
                 .map(|_| ()),
             Err(error) => Err(error),
@@ -537,6 +543,29 @@ pub(crate) async fn run_due(state: &AppState) {
             tracing::warn!(session = %id, error = %error.message, "queued restart failed");
         }
     }
+}
+
+/// A restart that waited. A conversation that cannot be continued now would
+/// begin anew without a word: its client is left as it is, the conversation
+/// says why, and the restart is given up rather than tried again.
+async fn perform_queued(
+    state: &AppState,
+    session: &Session,
+    by: Requester,
+    tell: Tell,
+) -> Result<Vec<&'static str>> {
+    let id = session.id;
+    if let Err(why) = resumable(state, session).await {
+        state.chats.restarts.lock().expect("restarts").remove(&id);
+        persist(
+            state,
+            id,
+            json!({"type":"error","message":format!("Restart failed: {why}")}),
+        )
+        .await?;
+        return Err(ApiError::conflict(why));
+    }
+    perform_locked(state, session, by, tell).await
 }
 
 /// End the client, pin the endpoint's current configuration and start the

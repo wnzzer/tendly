@@ -1816,6 +1816,48 @@ async fn remote_dispatch_keeps_its_branch_out_of_the_clean_up() {
     rig.end().await;
 }
 
+/// Many at once are not each looked at: a run that is not over keeps what is
+/// only here, also when its ticket was cancelled. One that the person chose may
+/// still go.
+#[tokio::test]
+async fn remote_dispatch_keeps_a_cancelled_ticket_out_of_the_clean_up_of_many() {
+    let mut rig = Rig::new().await;
+    rig.sent("A", "code", json!({})).await;
+    rig.stop_there().await;
+    rig.cancel("A").await;
+    let (branch, place) = (rig.row("A").branch, rig.here_worktree("A"));
+    // The same change but for its white space, which Git takes for the same.
+    let only_here = commit(place.as_ref(), "label.txt", "label = \"A B\"\n");
+    let repo = rig.here.path.join("repo");
+    commit(&repo, "label.txt", "label = \"AB\"\n");
+    let found = crate::workspace_io::git_cleanup(&repo).await;
+    let found = found.map_err(|error| error.message).unwrap();
+    assert!(
+        found.branches.iter().any(|one| one.name == branch),
+        "Git alone would have it cleaned up"
+    );
+
+    let cleanup = "branches/cleanup";
+    let (status, listed) = rig.git_call("A", "GET", cleanup, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(!listed.to_string().contains(&branch), "{listed}");
+    let body = json!({ "branches": [branch], "confirmed": {
+        "base": listed["base"], "worktrees": { (branch.clone()): place } } });
+    let (status, said) = rig.git_call("A", "POST", cleanup, body).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert_eq!(said["results"][0]["removed"], false, "{said}");
+    let why = said["results"][0]["reason"].as_str().unwrap();
+    assert!(why.contains("a ticket on another machine"), "{why}");
+    assert!(PathBuf::from(&place).is_dir());
+    assert_eq!(rig.branch("A"), only_here);
+
+    git(place.as_ref(), &["checkout", "-q", "--detach"]);
+    let one = json!({ "branch": branch, "force": true });
+    let (status, said) = rig.git_call("A", "POST", "branches/delete", one).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    rig.end().await;
+}
+
 #[tokio::test]
 async fn remote_dispatch_judges_nothing_in_the_main_directory() {
     for deliverable in ["code", "conclusion", "file"] {
