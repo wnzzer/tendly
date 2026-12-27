@@ -244,7 +244,7 @@ pub(super) async fn create_profile(
     State(state): State<AppState>,
     Json(input): Json<CreateProfile>,
 ) -> Result<(StatusCode, Json<EndpointProfile>)> {
-    let p = EndpointProfile {
+    let mut p = EndpointProfile {
         id: Uuid::new_v4(),
         name: bounded_name(&input.name)?,
         provider: input.provider,
@@ -264,9 +264,12 @@ pub(super) async fn create_profile(
         environment: input.environment,
         created_at: chrono::Utc::now(),
     };
-    providers::validate_profile(&p)?;
+    let keys = crate::endpoint_network::store_written_keys(&state, &mut p).await?;
     let save = p.clone();
-    db(&state, move |s| s.create_endpoint_profile(&save)).await?;
+    if let Err(error) = db(&state, move |s| s.create_endpoint_profile(&save)).await {
+        crate::endpoint_network::discard_keys(&state, &keys);
+        return Err(error);
+    }
     Ok((StatusCode::CREATED, Json(p)))
 }
 pub(super) async fn update_profile(
@@ -336,9 +339,12 @@ pub(super) async fn update_profile(
             _ => return Err(ApiError::bad("Unknown profile field")),
         }
     }
-    providers::validate_profile(&p)?;
+    let keys = crate::endpoint_network::store_written_keys(&state, &mut p).await?;
     let save = p.clone();
-    db(&state, move |s| s.update_endpoint_profile(&save)).await?;
+    if let Err(error) = db(&state, move |s| s.update_endpoint_profile(&save)).await {
+        crate::endpoint_network::discard_keys(&state, &keys);
+        return Err(error);
+    }
     crate::endpoint_network::saved(&state, &before, &p).await?;
     Ok(Json(p))
 }

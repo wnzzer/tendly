@@ -311,14 +311,13 @@ pub(super) fn annotate(state: &AppState, id: Uuid, view: &mut AccountView) {
     };
     let automatic = automatic(&crate::preferences::load_blocking(state), id);
     let figures = figures_at(view);
-    let unconfirmed = has_windows(view.limits.as_ref())
-        && (!recent_figures(figures, now, plan) || unverified_usage(view) || refresh.failures > 0);
-    // Another route is still the same account, so what an earlier one showed
-    // used up stays so below, until a check says otherwise.
-    let stale = unconfirmed
-        || refresh
-            .network_changed
-            .is_some_and(|at| figures.is_some_and(|read| read < at));
+    let stale = has_windows(view.limits.as_ref())
+        && (!recent_figures(figures, now, plan)
+            || unverified_usage(view)
+            || refresh.failures > 0
+            || refresh
+                .network_changed
+                .is_some_and(|at| figures.is_some_and(|read| read < at)));
     let next_check_at = automatic.then(|| {
         if refresh.forced {
             return now;
@@ -359,7 +358,7 @@ pub(super) fn annotate(state: &AppState, id: Uuid, view: &mut AccountView) {
             noted_at: noted.noted_at,
         })
         .or_else(|| {
-            if unconfirmed {
+            if stale {
                 return None;
             }
             let (resets_at, slot) = used_up(view.limits.as_ref(), now)?;

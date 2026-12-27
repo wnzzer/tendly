@@ -81,6 +81,18 @@ export function parseEnvironmentRows(rows: EnvironmentRow[]): { environment: Env
   if (bytes(JSON.stringify(environment)) > 64 * 1024) errors.add("Environment overrides exceed the 64 KiB limit.");
   return { environment, errors: [...errors] };
 }
+/** The variables that decide where an endpoint's own queries go, how, and with which key (server endpoint_network.rs). */
+const CONNECTION =
+  /^((https?|all|no)_proxy|NODE_EXTRA_CA_CERTS|CODEX_CA_CERTIFICATE|SSL_CERT_FILE|\w+_(BASE_URL|API_KEY|AUTH_TOKEN))$/i;
+/** Those variables of a draft, as one text: it changes when an answer from the endpoint no longer holds. */
+export function connectionEnvironment(rows: EnvironmentRow[]): string {
+  return JSON.stringify(
+    rows
+      .filter(row => CONNECTION.test(row.name.trim()))
+      .map(row => [row.name.trim(), row.kind, row.value])
+      .sort(([a], [b]) => (a < b ? -1 : 1)),
+  );
+}
 export function mergeEnvironment(
   base: EnvironmentOverrides = {},
   overrides: EnvironmentOverrides = {},

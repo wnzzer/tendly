@@ -378,7 +378,12 @@ async fn discover_inner(
     saved: bool,
 ) -> Result<ModelCatalog, ApiError> {
     let state_dir = state.state_dir.as_path();
-    providers::validate_profile(profile)?;
+    // Only a stored profile is sure to hold no key written out.
+    if saved {
+        providers::validate_profile(profile)?;
+    } else {
+        crate::endpoint_network::validate_draft(profile)?;
+    }
     // An official account is asked directly: its client is the authority on
     // which models that account can run, third-party mappings included.
     if let Some(reference) = &profile.native_config {
@@ -600,7 +605,12 @@ async fn fetch(
     let value = serde_json::from_slice(&bytes).map_err(|_| {
         ApiError::bad("Model endpoint returned non-JSON content; enter a model ID manually")
     })?;
-    let catalog = parse_models(value, url.to_string())?;
+    // An address that is itself a secret is used, never told or kept.
+    let source = connection
+        .shown_as
+        .clone()
+        .unwrap_or_else(|| url.to_string());
+    let catalog = parse_models(value, source)?;
     if let Some((health, key, started)) = evidence {
         health.catalog(key, started, false);
     }
@@ -626,6 +636,20 @@ async fn catalog_auth_error(response: &mut reqwest::Response) -> bool {
     std::str::from_utf8(&body).is_ok_and(crate::failure::is_auth)
 }
 
+/// The client an official account's list is asked of. Of the endpoint's
+/// variables it gets only those that decide the route, and of the server's own
+/// proxies none, as for its quota: it keeps its own address and sign-in.
+pub(crate) fn native_spec(
+    state: &crate::AppState,
+    profile: &EndpointProfile,
+    reference: &tendly_domain::NativeConfigReference,
+    directory: std::path::PathBuf,
+) -> Result<tendly_runtime::SpawnSpec, ApiError> {
+    let mut spec = crate::native_config::build(state, &profile.provider, reference, directory)?;
+    Network::of(&state.state_dir, profile)?.apply_isolated(&mut spec);
+    Ok(spec)
+}
+
 /// Models an official account can actually run, asked of that client itself.
 ///
 /// Both clients already own this answer, including any third-party mapping the
@@ -640,11 +664,7 @@ async fn native_models(
     let directory = providers::private_dir(
         &std::env::temp_dir().join(format!("tendly-models-{}", uuid::Uuid::new_v4())),
     )?;
-    let mut spec =
-        crate::native_config::build(state, &profile.provider, reference, directory.clone())?;
-    // Of the endpoint's variables only those that decide the route: the
-    // account's client keeps its own address and sign-in.
-    Network::of(&state.state_dir, profile)?.apply(&mut spec);
+    let spec = native_spec(state, profile, reference, directory.clone())?;
     let client = crate::adapters::agent(profile.provider)?;
     let catalog_args = client
         .catalog_args()

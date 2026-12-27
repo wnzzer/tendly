@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import vue from "@vitejs/plugin-vue";
-import { createSSRApp } from "vue";
+import { createSSRApp, nextTick } from "vue";
 import { renderToString } from "vue/server-renderer";
 
 let server, Dialog, capabilities, rows;
@@ -85,7 +85,7 @@ test("actual native profile save initializes its environment and sends an explic
   });
 });
 
-test("custom profile save includes overrides while model discovery never receives environment drafts", async () => {
+test("custom profile save and model discovery both use the environment as drafted", async () => {
   capabilities.environment = true;
   capabilities.models = true;
   const original = profile();
@@ -107,9 +107,48 @@ test("custom profile save includes overrides while model discovery never receive
   });
   await state.discover();
   assert.equal(calls[0].url, "/api/endpoint-profiles/discover-models");
-  assert.equal(Object.hasOwn(calls[0].body, "environment"), false);
+  assert.deepEqual(calls[0].body.environment, { MODE: { kind: "literal", value: "new" } });
   await state.flush();
   assert.deepEqual(calls[1].body.environment, { MODE: { kind: "literal", value: "new" } });
+});
+
+test("a check sends the address and key kept in the environment, and a change to them starts over", async () => {
+  Object.assign(capabilities, { environment: true, models: true, modelProbe: true, modelProbePlan: true });
+  const environment = {
+    OPENAI_BASE_URL: { kind: "literal", value: "https://relay.example" },
+    OPENAI_API_KEY: { kind: "secret_ref", reference: "env:TENDLY_SECRET_FIXTURE" },
+  };
+  const original = { ...profile(), environment };
+  const { state } = await setup([original]);
+  state.edit(original);
+  const calls = [];
+  mock.method(globalThis, "fetch", async (url, init = {}) => {
+    calls.push({ url, body: init.body && JSON.parse(init.body) });
+    return new Response(JSON.stringify(url.endsWith("probe-models") ? [] : {}), { status: 200 });
+  });
+  const sent = path => calls.find(call => call.url.endsWith(path))?.body;
+  await state.probeModels(["m"]);
+  assert.deepEqual(sent("probe-models").profile.environment, environment);
+  await state.askPlan();
+  assert.deepEqual(sent("probe-plan").environment, environment, "asked although the address field is empty");
+
+  const listed = { models: [{ id: "m", name: "m" }], source_url: "fixture", has_more: false };
+  const before = state.checkKey.value;
+  state.models.value = listed;
+  state.environmentDraft.value = rows({ ...environment, MODE: { kind: "literal", value: "x" } });
+  await nextTick();
+  assert.equal(state.models.value?.models.length, 1);
+  assert.equal(state.checkKey.value, before);
+  state.environmentDraft.value = rows({ ...environment, HTTPS_PROXY: { kind: "unset" } });
+  await nextTick();
+  assert.notEqual(state.checkKey.value, before);
+
+  state.environmentDraft.value = [{ id: "bad", name: "OPENAI_API_KEY", kind: "literal", value: "plain" }];
+  calls.length = 0;
+  await assert.rejects(state.probeModels(["m"]));
+  await state.discover();
+  assert.ok(state.modelError.value);
+  assert.equal(calls.filter(call => /discover|probe-models/.test(call.url)).length, 0);
 });
 
 test("an open profile saves only a change, and never one that is not valid", async () => {

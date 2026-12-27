@@ -56,12 +56,13 @@ async function saveSecret(row: EnvironmentRow) {
     await request("/secrets/" + encodeURIComponent(name), json("PUT", { value }));
     delete secretDrafts[row.id];
     if (!referencedSecret(row.value)) update(row.id, { value: `env:${name}` });
+    emit("secret-saved");
     await loadSecrets();
   } catch (cause) {
     secretError.value = errorMessage(cause);
   }
 }
-const emit = defineEmits<{ "update:modelValue": [rows: EnvironmentRow[]] }>();
+const emit = defineEmits<{ "update:modelValue": [rows: EnvironmentRow[]]; "secret-saved": [] }>();
 const validation = computed(() => parseEnvironmentRows(props.modelValue));
 const inheritedCount = computed(() => Object.keys(props.inherited ?? {}).length);
 function update(id: string, changes: Partial<EnvironmentRow>) {

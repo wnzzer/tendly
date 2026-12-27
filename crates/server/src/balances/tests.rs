@@ -75,29 +75,3 @@ fn errors_preserve_reading_and_age_marks_it_stale() {
     .into();
     assert!(view.stale);
 }
-
-#[tokio::test]
-async fn endpoint_network_gives_a_balance_the_key_written_in_the_environment() {
-    let (url, asked) = crate::test_clients::web(200, json!({"left": 40})).await;
-    let profile: EndpointProfile = serde_json::from_value(json!({
-        "id": Uuid::new_v4(), "name": "fixture", "provider": "claude_code", "endpoint_url": null,
-        "model": null, "permission_mode": "native", "secret_ref": null, "created_at": "2026-11-11T00:00:00Z",
-        "environment": {"ANTHROPIC_AUTH_TOKEN": {"kind": "literal", "value": "written-key"}},
-    }))
-    .unwrap();
-    let config: Config = serde_json::from_value(json!({
-        "unit": {"kind": "percentage"}, "query_url": url,
-        "auth": {"kind": "header", "name": "X-Key", "value": "{key}"},
-        "script": "return {value: (await ctx.request()).left};",
-    }))
-    .unwrap();
-    let key = session_key(&std::env::temp_dir(), &profile).unwrap();
-    let value = tokio::task::spawn_blocking(move || runner::run(config, key, None))
-        .await
-        .unwrap();
-    assert_eq!(value.unwrap(), "40");
-    assert_eq!(
-        asked.lock().unwrap()[0].header("x-key"),
-        Some("written-key")
-    );
-}

@@ -60,36 +60,38 @@ fn an_endpoint_that_names_nothing_keeps_each_querys_own_default() {
 }
 
 #[test]
-fn a_named_proxy_wins_in_either_case_and_a_removed_one_is_gone() {
+fn a_named_proxy_replaces_the_saved_one_under_its_own_name_alone() {
     let url = "https://example.test/";
-    for provider in ["claude_code", "codex", "gemini", "pi"] {
-        for name in ["HTTPS_PROXY", "https_proxy"] {
-            let network = network(&profile(
-                provider,
-                json!({"proxy_url": SAVED, "environment": {name: literal(NAMED)}}),
-            ));
-            let way = way(&network, url, Otherwise::Inherit);
-            assert!(way.contains("1001") && !way.contains("1002"), "{way}");
-        }
-        // Removed alone: ALL_PROXY of the saved proxy still covers it.
-        let gone = |names: &[&str]| {
-            let environment: serde_json::Map<_, _> = names
-                .iter()
-                .map(|name| ((*name).to_owned(), json!({"kind": "unset"})))
-                .collect();
-            network(&profile(
-                provider,
-                json!({"proxy_url": SAVED, "environment": environment}),
-            ))
-        };
-        let all = gone(&["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]);
-        assert_eq!(way(&all, url, Otherwise::Inherit), "direct");
-        assert_eq!(way(&all, url, Otherwise::Direct), "direct");
+    let way_of = |provider: &str, environment: Value| {
+        let profile = profile(
+            provider,
+            json!({"proxy_url": SAVED, "environment": environment}),
+        );
+        way(&network(&profile), url, Otherwise::Inherit)
+    };
+    // The spelling each client reads first is the one that has to be named.
+    for (provider, first, second) in [
+        ("claude_code", "https_proxy", "HTTPS_PROXY"),
+        ("pi", "https_proxy", "HTTPS_PROXY"),
+        ("codex", "HTTPS_PROXY", "https_proxy"),
+        ("gemini", "HTTPS_PROXY", "https_proxy"),
+    ] {
+        assert!(way_of(provider, json!({first: literal(NAMED)})).contains("1001"));
+        assert!(way_of(provider, json!({second: literal(NAMED)})).contains("1002"));
+        assert!(way_of(provider, json!({second: {"kind": "unset"}})).contains("1002"));
+        // Removed there, the other spelling still holds the saved one.
+        assert!(way_of(provider, json!({first: {"kind": "unset"}})).contains("1002"));
+        let all: serde_json::Map<_, _> = PROXIES[..3]
+            .iter()
+            .flatten()
+            .map(|name| ((*name).to_owned(), json!({"kind": "unset"})))
+            .collect();
+        assert_eq!(way_of(provider, all.into()), "direct");
     }
     // Without a saved proxy, removing also takes the server's own away.
     let network = network(&profile(
         "claude_code",
-        json!({"environment": {"HTTPS_PROXY": {"kind": "unset"}, "http_proxy": {"kind": "unset"}}}),
+        json!({"environment": {"HTTPS_PROXY": {"kind": "unset"}, "HTTP_PROXY": {"kind": "unset"}}}),
     ));
     assert_eq!(way(&network, url, Otherwise::Inherit), "direct");
 }
@@ -215,113 +217,6 @@ fn claude_settings_take_their_place_as_claude_code_gives_it_to_them() {
         "the same name: the file replaces it"
     );
     std::fs::remove_dir_all(&directory).unwrap();
-}
-
-#[test]
-fn keys_follow_the_variables_a_launch_would_leave() {
-    let directory = std::env::temp_dir().join(format!("tendly-keys-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&directory).unwrap();
-    crate::secrets::store(&directory, "TENDLY_SECRET_SAVED", "saved").unwrap();
-    let keys = |provider: &str, fields: Value| -> Vec<(String, Option<String>)> {
-        session_keys(&directory, &profile(provider, fields))
-            .unwrap()
-            .into_iter()
-            .map(|(key, header)| (key, header.map(|header| header.name)))
-            .collect()
-    };
-    let own = |key: &str| (key.to_owned(), None);
-    let named = |key: &str, header: &str| (key.to_owned(), Some(header.to_owned()));
-    let saved = "env:TENDLY_SECRET_SAVED";
-    let both = json!({"ANTHROPIC_API_KEY": literal("a"), "ANTHROPIC_AUTH_TOKEN": literal("t")});
-
-    assert!(keys("claude_code", json!({})).is_empty());
-    assert_eq!(
-        keys("claude_code", json!({"environment": both})),
-        [named("t", "Authorization"), named("a", "x-api-key")]
-    );
-    assert_eq!(
-        keys("claude_code", json!({"secret_ref": saved})),
-        [own("saved")]
-    );
-    // Of the same name: the environment replaces the saved key, or removes it.
-    assert_eq!(
-        keys(
-            "claude_code",
-            json!({"secret_ref": saved, "environment": {"ANTHROPIC_API_KEY": literal("a")}})
-        ),
-        [named("a", "x-api-key")]
-    );
-    assert!(
-        keys(
-            "claude_code",
-            json!({"secret_ref": saved, "environment": {"ANTHROPIC_API_KEY": {"kind": "unset"}}})
-        )
-        .is_empty()
-    );
-    // Of another: Claude Code sends both, and the saved one still counts first.
-    assert_eq!(
-        keys(
-            "claude_code",
-            json!({"secret_ref": saved, "environment": {"ANTHROPIC_AUTH_TOKEN": literal("t")}})
-        ),
-        [own("saved"), named("t", "Authorization")]
-    );
-    let token = json!({"name": "X-Token", "value": "{key}"});
-    assert_eq!(
-        keys(
-            "claude_code",
-            json!({"secret_ref": saved, "key_header": token, "environment": {"ANTHROPIC_AUTH_TOKEN": literal("t")}})
-        ),
-        [named("saved", "X-Token"), named("t", "Authorization")]
-    );
-    // Codex sends one key: the variable its configuration names.
-    let codex = json!({"OPENAI_API_KEY": literal("o"), "CODEX_API_KEY": literal("c")});
-    assert_eq!(
-        keys("codex", json!({"secret_ref": saved, "environment": codex})),
-        [own("o")]
-    );
-    assert_eq!(
-        keys(
-            "codex",
-            json!({"secret_ref": saved, "environment": {"CODEX_API_KEY": literal("c")}})
-        ),
-        [own("saved")]
-    );
-    assert_eq!(
-        keys(
-            "codex",
-            json!({"secret_ref": saved, "key_header": token, "environment": codex})
-        ),
-        [named("saved", "X-Token")]
-    );
-    assert_eq!(keys("codex", json!({"environment": codex}))[0], own("o"));
-    assert_eq!(
-        keys(
-            "gemini",
-            json!({"secret_ref": saved, "environment": {"GEMINI_API_KEY": literal("g")}})
-        ),
-        [own("g")]
-    );
-    std::fs::remove_dir_all(&directory).unwrap();
-}
-
-/// The form refuses a key written out, so this is the way of one only here.
-#[tokio::test]
-async fn a_key_written_out_is_sent_like_a_referenced_one() {
-    let (gateway, asked) = crate::test_clients::web(200, json!({})).await;
-    let profile = profile(
-        "claude_code",
-        json!({"endpoint_url": gateway, "environment": {
-            "ANTHROPIC_AUTH_TOKEN": literal("written-key"), "NO_PROXY": literal("*")}}),
-    );
-    let url = Url::parse(&gateway).unwrap();
-    let route = network(&profile).route(&url, Otherwise::Inherit).unwrap();
-    let client = route.client(reqwest::Client::builder()).build().unwrap();
-    let connection = connection(&nowhere(), &profile).unwrap();
-    connection.authorize(client.get(url)).send().await.unwrap();
-    let asked = asked.lock().unwrap();
-    assert_eq!(asked[0].header("authorization"), Some("Bearer written-key"));
-    assert!(asked[0].header("x-api-key").is_none());
 }
 
 #[test]

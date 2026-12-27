@@ -714,5 +714,59 @@ async fn endpoint_network_changes_make_earlier_quota_failures_and_figures_old() 
     network_changed(state, official.account.profile_id);
     let after = view(state, id).unwrap();
     assert!(after.quota_refresh.unwrap().stale);
-    assert!(after.exhausted.is_some(), "still the same used-up account");
+    assert!(
+        after.exhausted.is_none(),
+        "not judged by figures out of date"
+    );
+    assert!(exhausted(state, official.account.profile_id).is_none());
+
+    // What a session was told is not a figure of a query: it stands.
+    state.accounts.inner.lock().unwrap().exhausted.insert(
+        id,
+        refresh::Noted {
+            resets_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            reason: "refused".into(),
+            noted_at: chrono::Utc::now(),
+        },
+    );
+    assert!(view(state, id).unwrap().exhausted.is_some());
+}
+
+#[tokio::test]
+async fn endpoint_network_keeps_the_servers_proxies_from_an_official_model_list() {
+    let f = Fixture::new();
+    let account = f.create(ProviderKind::Codex).await;
+    let store = &f.state.store;
+    let mut profile = store
+        .get_endpoint_profile(account.profile_id)
+        .unwrap()
+        .unwrap();
+    let names = [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ];
+    for environment in [
+        json!({}),
+        json!({"HTTP_PROXY": literal("http://127.0.0.1:1001"), "OPENAI_API_KEY": third_party_key(&f)}),
+    ] {
+        profile.environment = serde_json::from_value(environment).unwrap();
+        let reference = profile.native_config.clone().unwrap();
+        let spec =
+            crate::model_catalog::native_spec(&f.state, &profile, &reference, f.root.clone())
+                .unwrap();
+        for name in names {
+            let named = profile.environment.contains_key(name);
+            assert_eq!(spec.env.contains_key(name), named, "{name}");
+            assert_eq!(
+                !spec.env_remove.iter().any(|removed| removed == name),
+                named,
+                "{name}"
+            );
+        }
+        assert!(!spec.env.contains_key("OPENAI_API_KEY"));
+    }
 }

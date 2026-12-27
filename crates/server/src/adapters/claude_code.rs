@@ -78,15 +78,11 @@ impl ClientAdapter for ClaudeCode {
             },
         ]
     }
-    fn secret_variable(&self, profile: &EndpointProfile) -> Option<&'static str> {
-        match key_placement(profile) {
-            KeyPlacement::Protocol | KeyPlacement::XApiKey => Some("ANTHROPIC_API_KEY"),
-            KeyPlacement::Bearer => Some("ANTHROPIC_AUTH_TOKEN"),
-            KeyPlacement::Custom(_) => None,
-        }
-    }
-    fn endpoint_variable(&self, _profile: &EndpointProfile) -> Option<&'static str> {
+    fn address_variable(&self) -> Option<&'static str> {
         Some("ANTHROPIC_BASE_URL")
+    }
+    fn reads_address_variable(&self, _profile: &EndpointProfile) -> bool {
+        true
     }
     fn account_prefixes(&self) -> &'static [&'static str] {
         &["ANTHROPIC_", "CLAUDE_"]

@@ -11,7 +11,14 @@ fn literal(value: &str) -> Value {
 }
 /// Nothing of the shell the tests run in decides where a request goes.
 fn no_proxy_at_all(mut environment: Value) -> Value {
-    for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+    for name in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
         environment[name] = json!({"kind": "unset"});
     }
     environment
@@ -60,24 +67,39 @@ fn taken(asked: &std::sync::Mutex<Vec<Asked>>) -> Vec<Asked> {
 }
 
 #[tokio::test]
-async fn a_proxy_in_the_environment_carries_every_query_before_the_saved_one() {
+async fn a_proxy_in_the_environment_carries_every_query_where_a_session_reads_it() {
     let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
     let mut answer = models();
     answer["left"] = json!(40);
     let (named, through_named) = web(200, answer.clone()).await;
     let (saved, through_saved) = web(200, answer).await;
     let key = secret(&f, "TENDLY_SECRET_NET", "fixture-key").await;
-    for name in ["HTTPS_PROXY", "https_proxy"] {
-        let fields = json!({
-            "endpoint_url": "http://gateway.invalid", "proxy_url": saved,
-            "environment": {name: literal(&named), "ANTHROPIC_API_KEY": key},
+    // Claude Code reads the lowercase name first, and a launch puts the saved
+    // proxy there too: only the same name replaces it.
+    for (name, proxy_url, named_counts) in [
+        ("https_proxy", Some(&saved), true),
+        ("HTTPS_PROXY", Some(&saved), false),
+        ("HTTPS_PROXY", None, true),
+    ] {
+        let mut fields = json!({
+            "endpoint_url": "http://gateway.invalid", "proxy_url": proxy_url,
+            "environment": {"ANTHROPIC_API_KEY": key},
         });
+        if proxy_url.is_none() {
+            fields["environment"] = no_proxy_at_all(fields["environment"].take());
+        }
+        fields["environment"][name] = literal(&named);
         let id = create(&f, "claude_code", fields.clone()).await;
         assert_eq!(list(&f, &id).await.0, StatusCode::OK);
         assert_eq!(check(&f, "claude_code", fields).await.1[0]["status"], "ok");
         let view = balance(&f, &id, "http://billing.invalid/left").await;
         assert_eq!(view["reading"]["value"], "40", "{view}");
-        let asked = taken(&through_named);
+        let (used, other) = if named_counts {
+            (&through_named, &through_saved)
+        } else {
+            (&through_saved, &through_named)
+        };
+        let asked = taken(used);
         let uris: Vec<_> = asked.iter().map(|asked| asked.uri.as_str()).collect();
         assert_eq!(
             uris,
@@ -87,7 +109,7 @@ async fn a_proxy_in_the_environment_carries_every_query_before_the_saved_one() {
                 "http://billing.invalid/left"
             ]
         );
-        assert!(taken(&through_saved).is_empty());
+        assert!(taken(other).is_empty());
     }
 
     // The saved proxy alone still carries them all.
@@ -108,7 +130,6 @@ async fn an_exempt_or_removed_proxy_leaves_the_query_direct() {
     let (gateway, direct) = web(200, answer.clone()).await;
     let (proxy, proxied) = web(200, answer).await;
     secret(&f, "TENDLY_SECRET_NET", "fixture-key").await;
-    let unset = json!({"kind": "unset"});
     for (environment, goes_direct) in [
         (
             json!({"HTTPS_PROXY": literal(&proxy), "NO_PROXY": literal("127.0.0.1")}),
@@ -123,9 +144,11 @@ async fn an_exempt_or_removed_proxy_leaves_the_query_direct() {
             false,
         ),
         (json!({"NO_PROXY": literal("127.0.0.1")}), true),
+        (no_proxy_at_all(json!({})), true),
+        // The saved proxy is still under the lowercase names.
         (
-            json!({"HTTP_PROXY": unset, "HTTPS_PROXY": unset, "ALL_PROXY": unset}),
-            true,
+            json!({"HTTP_PROXY": {"kind": "unset"}, "HTTPS_PROXY": {"kind": "unset"}, "ALL_PROXY": {"kind": "unset"}}),
+            false,
         ),
     ] {
         let fields = json!({"endpoint_url": gateway, "proxy_url": proxy,
@@ -209,11 +232,11 @@ async fn a_missing_key_reference_names_only_the_variable_and_sends_nothing() {
     assert!(taken(&asked).is_empty());
 }
 
-/// Claude Code sends each key variable it has in its own header, to
-/// `ANTHROPIC_BASE_URL` (checked against 2.1.358): so what a launch leaves in
-/// those variables is what the queries must send.
+/// Claude Code sends a key variable in its own header, to `ANTHROPIC_BASE_URL`
+/// (checked against 2.1.358): where an endpoint has one key, what a launch
+/// leaves in those variables is what the queries must send.
 #[tokio::test]
-async fn queries_send_what_a_claude_session_would_whatever_is_set_together() {
+async fn queries_send_what_a_claude_session_with_one_key_would() {
     let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
     let (saved, at_saved) = web(200, models()).await;
     let (env, at_env) = web(200, models()).await;
@@ -229,19 +252,15 @@ async fn queries_send_what_a_claude_session_would_whatever_is_set_together() {
     for fields in [
         // An address with no key.
         json!({"environment": {"ANTHROPIC_BASE_URL": literal(&env)}}),
-        // A saved key with an address, a key of its own name, and another.
+        // A saved key, with the saved address or the environment's.
         json!({"endpoint_url": saved, "secret_ref": "env:TENDLY_SECRET_SAVED"}),
         json!({"endpoint_url": saved, "secret_ref": "env:TENDLY_SECRET_SAVED",
             "environment": {"ANTHROPIC_BASE_URL": literal(&env)}}),
-        json!({"endpoint_url": saved, "secret_ref": "env:TENDLY_SECRET_SAVED",
-            "environment": {"ANTHROPIC_API_KEY": api}}),
-        json!({"endpoint_url": saved, "secret_ref": "env:TENDLY_SECRET_SAVED",
-            "environment": {"ANTHROPIC_AUTH_TOKEN": token}}),
         json!({"endpoint_url": saved, "secret_ref": "env:TENDLY_SECRET_SAVED", "key_header": bearer,
-            "environment": {"ANTHROPIC_AUTH_TOKEN": token, "ANTHROPIC_BASE_URL": literal(&env)}}),
-        json!({"endpoint_url": saved, "secret_ref": "env:TENDLY_SECRET_SAVED",
-            "environment": {"ANTHROPIC_API_KEY": {"kind": "unset"}}}),
-        json!({"endpoint_url": saved, "environment": {"ANTHROPIC_API_KEY": api, "ANTHROPIC_AUTH_TOKEN": token}}),
+            "environment": {"ANTHROPIC_BASE_URL": literal(&env)}}),
+        // A key in the environment, with either.
+        json!({"endpoint_url": saved, "environment": {"ANTHROPIC_API_KEY": api}}),
+        json!({"environment": {"ANTHROPIC_AUTH_TOKEN": token, "ANTHROPIC_BASE_URL": literal(&env)}}),
     ] {
         let mut fields = fields;
         fields["environment"] =
@@ -310,16 +329,307 @@ async fn a_codex_address_without_a_key_changes_nothing_and_with_one_keeps_it() {
         taken(&at_env)[0].header("authorization"),
         Some("Bearer env-key")
     );
-    // Beside a saved endpoint its own configuration names the address, and the
-    // key variable it reads is the one the environment replaced.
+    // A saved endpoint and key are a pair of their own beside those two.
     let fields = json!({"endpoint_url": saved, "secret_ref": "env:TENDLY_SECRET_SAVED", "environment": both});
     let id = create(&f, "codex", fields).await;
     assert_eq!(list(&f, &id).await.0, StatusCode::OK);
     assert_eq!(
         taken(&at_saved)[0].header("authorization"),
-        Some("Bearer env-key")
+        Some("Bearer saved-key")
     );
     assert!(taken(&at_env).is_empty());
+}
+
+#[tokio::test]
+async fn a_saved_key_comes_first_and_no_other_goes_with_it() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let mut answer = models();
+    answer["left"] = json!(40);
+    let (gateway, asked) = web(200, answer).await;
+    secret(&f, "TENDLY_SECRET_SAVED", "saved-key").await;
+    let other = secret(&f, "TENDLY_SECRET_OTHER", "other-key").await;
+    let unset = json!({"kind": "unset"});
+    for (provider, environment) in [
+        ("claude_code", json!({"ANTHROPIC_API_KEY": other})),
+        ("claude_code", json!({"ANTHROPIC_AUTH_TOKEN": other})),
+        ("claude_code", json!({"ANTHROPIC_API_KEY": unset})),
+        ("codex", json!({"OPENAI_API_KEY": other})),
+        ("codex", json!({"OPENAI_API_KEY": unset})),
+        ("gemini", json!({"GEMINI_API_KEY": other})),
+    ] {
+        let fields = json!({"endpoint_url": gateway, "secret_ref": "env:TENDLY_SECRET_SAVED",
+            "environment": no_proxy_at_all(environment)});
+        let id = create(&f, provider, fields.clone()).await;
+        assert_eq!(list(&f, &id).await.0, StatusCode::OK, "{fields}");
+        assert_eq!(
+            check(&f, provider, fields.clone()).await.1[0]["status"],
+            "ok"
+        );
+        balance(&f, &id, &format!("{gateway}/left")).await;
+        let asked = taken(&asked);
+        assert_eq!(asked.len(), 3);
+        for asked in &asked {
+            let sent = format!(
+                "{:?}",
+                asked
+                    .headers
+                    .values()
+                    .map(|v| v.to_str().unwrap())
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                sent.contains("saved-key") && !sent.contains("other-key"),
+                "{fields} {sent}"
+            );
+        }
+    }
+    // Two keys in the environment: the one the client prefers, alone.
+    let both = no_proxy_at_all(json!({"ANTHROPIC_AUTH_TOKEN": other,
+        "ANTHROPIC_API_KEY": secret(&f, "TENDLY_SECRET_THIRD", "third-key").await}));
+    let id = create(
+        &f,
+        "claude_code",
+        json!({"endpoint_url": gateway, "environment": both}),
+    )
+    .await;
+    assert_eq!(list(&f, &id).await.0, StatusCode::OK);
+    let asked = taken(&asked);
+    assert_eq!(asked[0].header("authorization"), Some("Bearer other-key"));
+    assert!(asked[0].header("x-api-key").is_none());
+}
+
+#[tokio::test]
+async fn a_key_is_never_sent_to_an_address_that_came_with_another() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (saved, at_saved) = web(200, models()).await;
+    let (env, at_env) = web(200, models()).await;
+    secret(&f, "TENDLY_SECRET_SAVED", "saved-key").await;
+    let key = secret(&f, "TENDLY_SECRET_ENV", "env-key").await;
+    let claude =
+        no_proxy_at_all(json!({"ANTHROPIC_BASE_URL": literal(&env), "ANTHROPIC_AUTH_TOKEN": key}));
+    let gemini =
+        no_proxy_at_all(json!({"GOOGLE_GEMINI_BASE_URL": literal(&env), "GEMINI_API_KEY": key}));
+    let codex = no_proxy_at_all(json!({"OPENAI_BASE_URL": literal(&env), "OPENAI_API_KEY": key}));
+    for (provider, fields) in [
+        (
+            "claude_code",
+            json!({"endpoint_url": saved, "secret_ref": "env:TENDLY_SECRET_SAVED", "environment": claude}),
+        ),
+        (
+            "claude_code",
+            json!({"secret_ref": "env:TENDLY_SECRET_SAVED", "environment": claude}),
+        ),
+        (
+            "gemini",
+            json!({"endpoint_url": saved, "secret_ref": "env:TENDLY_SECRET_SAVED", "environment": gemini}),
+        ),
+        // Codex goes to the saved address, which this key did not come with.
+        (
+            "codex",
+            json!({"endpoint_url": saved, "environment": codex}),
+        ),
+    ] {
+        let id = create(&f, provider, fields.clone()).await;
+        let (status, body) = list(&f, &id).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{fields}");
+        assert!(body.to_string().contains("wrong address"), "{body}");
+        assert_eq!(check(&f, provider, fields).await.0, StatusCode::BAD_REQUEST);
+    }
+    assert!(taken(&at_saved).is_empty() && taken(&at_env).is_empty());
+}
+
+#[tokio::test]
+async fn an_address_kept_as_a_secret_is_used_and_never_told() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (gateway, asked) = web(200, models()).await;
+    let address = secret(
+        &f,
+        "TENDLY_SECRET_ADDRESS",
+        &format!("{gateway}/private-tenant"),
+    )
+    .await;
+    let key = secret(&f, "TENDLY_SECRET_NET", "fixture-key").await;
+    let fields = json!({"environment": no_proxy_at_all(
+        json!({"ANTHROPIC_BASE_URL": address, "ANTHROPIC_API_KEY": key}))});
+    let id = create(&f, "claude_code", fields.clone()).await;
+    let saved = list(&f, &id).await;
+    let cached = list(&f, &id).await;
+    let mut draft = fields.clone();
+    draft["name"] = json!("draft");
+    draft["provider"] = json!("claude_code");
+    let drafted = call(
+        f.app(),
+        "POST",
+        "/api/endpoint-profiles/discover-models",
+        draft.clone(),
+    )
+    .await;
+    let checked = check(&f, "claude_code", fields).await;
+    let plan = call(f.app(), "POST", "/api/endpoint-profiles/probe-plan", draft).await;
+    for (status, body) in [&saved, &cached, &drafted, &checked, &plan] {
+        assert_eq!(*status, StatusCode::OK, "{body}");
+        let text = body.to_string();
+        assert!(
+            !text.contains("private-tenant") && !text.contains(&gateway),
+            "{text}"
+        );
+    }
+    assert_eq!(saved.1["source_url"], "environment:ANTHROPIC_BASE_URL");
+    let uris: Vec<_> = taken(&asked).into_iter().map(|asked| asked.uri).collect();
+    assert_eq!(
+        uris,
+        [
+            "/private-tenant/v1/models",
+            "/private-tenant/v1/models",
+            "/private-tenant/v1/messages"
+        ]
+    );
+}
+
+/// A key typed as a plain value, through the routes a person's client uses.
+#[tokio::test]
+async fn a_key_written_out_works_and_is_kept_only_as_a_reference() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let mut answer = models();
+    answer["left"] = json!(40);
+    let (gateway, asked) = web(200, answer).await;
+    for (provider, name, header, prefix) in [
+        (
+            "claude_code",
+            "ANTHROPIC_AUTH_TOKEN",
+            "authorization",
+            "Bearer ",
+        ),
+        ("codex", "OPENAI_API_KEY", "authorization", "Bearer "),
+        ("gemini", "GEMINI_API_KEY", "x-goog-api-key", ""),
+    ] {
+        let written = |key: &str| {
+            json!({"name": "written", "provider": provider, "endpoint_url": gateway,
+            "environment": no_proxy_at_all(json!({name: literal(key)}))})
+        };
+        // A draft is asked about without storing anything.
+        let before = crate::secrets::list(&f.state.state_dir).len();
+        let draft = written("draft-key");
+        let (status, body) = call(
+            f.app(),
+            "POST",
+            "/api/endpoint-profiles/discover-models",
+            draft.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.to_string().contains("draft-key"));
+        let (_, body) = check(&f, provider, draft).await;
+        assert_eq!(body[0]["status"], "ok", "{body}");
+        assert!(!body.to_string().contains("draft-key"));
+        assert_eq!(crate::secrets::list(&f.state.state_dir).len(), before);
+        let drafts = taken(&asked);
+        assert_eq!(drafts.len(), 2);
+        for asked in drafts {
+            assert_eq!(
+                asked.header(header),
+                Some(format!("{prefix}draft-key").as_str())
+            );
+        }
+
+        // Saved, then replaced: a reference each time, and the newer key counts.
+        let id = create(&f, provider, written("first-key")).await;
+        let path = format!("/api/endpoint-profiles/{id}");
+        for key in ["first-key", "second-key"] {
+            if key == "second-key" {
+                let change = json!({"environment": written(key)["environment"]});
+                let (status, body) = call(f.app(), "PATCH", &path, change).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert!(!body.to_string().contains(key));
+            }
+            let (_, shown) = call(f.app(), "GET", &path, Value::Null).await;
+            assert_eq!(shown["environment"][name]["kind"], "secret_ref");
+            assert!(!shown.to_string().contains(key));
+            assert_eq!(list(&f, &id).await.0, StatusCode::OK);
+            let view = balance(&f, &id, &format!("{gateway}/left")).await;
+            assert_eq!(view["reading"]["value"], "40", "{view}");
+            let asked = taken(&asked);
+            assert_eq!(
+                asked[0].header(header),
+                Some(format!("{prefix}{key}").as_str())
+            );
+            assert_eq!(asked[1].header("x-key"), Some(key));
+        }
+    }
+    // Any other name that looks like a secret still needs a reference.
+    let (status, _) = call(
+        f.app(),
+        "POST",
+        "/api/endpoint-profiles",
+        json!({"name": "other", "provider": "codex",
+        "environment": {"OTHER_API_KEY": literal("x")}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// Name by name, what a session is started with is what the queries go by.
+#[tokio::test]
+async fn proxy_variables_are_those_a_launch_leaves() {
+    let f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let workspace = f
+        .state
+        .store
+        .create_workspace("fixture", f.path.join("repo").to_str().unwrap())
+        .unwrap();
+    let (saved, named) = ("http://127.0.0.1:1002", literal("http://127.0.0.1:1001"));
+    let unset = json!({"kind": "unset"});
+    const NAMES: [&str; 8] = [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ];
+    for provider in ["claude_code", "codex"] {
+        for proxy_url in [None, Some(saved)] {
+            for environment in [
+                json!({}),
+                json!({"HTTPS_PROXY": named}),
+                json!({"https_proxy": named}),
+                json!({"HTTPS_PROXY": unset}),
+                json!({"https_proxy": unset, "HTTP_PROXY": named}),
+                json!({"NO_PROXY": literal("a.test"), "all_proxy": unset}),
+            ] {
+                let fields = json!({"endpoint_url": "http://gateway.invalid", "proxy_url": proxy_url, "environment": environment});
+                let id = create(&f, provider, fields.clone()).await.parse().unwrap();
+                let profile = f.state.store.get_endpoint_profile(id).unwrap().unwrap();
+                let session = f
+                    .state
+                    .store
+                    .create_session_with_profile(
+                        workspace.id,
+                        profile.provider,
+                        "session",
+                        Some(id),
+                    )
+                    .unwrap();
+                let spec = launch::build(&f.state, &session, f.path.join("repo")).unwrap();
+                let network =
+                    crate::endpoint_network::Network::of(&f.state.state_dir, &profile).unwrap();
+                let mut queried: std::collections::BTreeMap<_, _> = network.variables().collect();
+                for name in NAMES {
+                    let launched = match spec.env.get(name) {
+                        Some(value) => Some(Some(value.as_str())),
+                        None => spec
+                            .env_remove
+                            .iter()
+                            .any(|removed| removed == name)
+                            .then_some(None),
+                    };
+                    assert_eq!(queried.remove(name), launched, "{provider} {name} {fields}");
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -329,18 +639,18 @@ async fn saving_other_settings_drops_what_the_earlier_ones_read() {
     let (proxy, _) = web(200, json!({"data": [{"id": "from-proxy"}], "left": 70})).await;
     let key = secret(&f, "TENDLY_SECRET_NET", "fixture-key").await;
     let id = create(&f, "claude_code", json!({"endpoint_url": gateway,
-        "environment": {"ANTHROPIC_API_KEY": key, "HTTP_PROXY": {"kind": "unset"}, "ALL_PROXY": {"kind": "unset"}, "HTTPS_PROXY": {"kind": "unset"}}})).await;
+        "environment": {"ANTHROPIC_API_KEY": key, "http_proxy": {"kind": "unset"}, "https_proxy": {"kind": "unset"}, "all_proxy": {"kind": "unset"}, "HTTP_PROXY": {"kind": "unset"}, "ALL_PROXY": {"kind": "unset"}, "HTTPS_PROXY": {"kind": "unset"}}})).await;
     let path = format!("/api/endpoint-profiles/{id}");
     assert_eq!(list(&f, &id).await.1["models"][0]["id"], "from-direct");
     balance(&f, &id, &format!("{gateway}/left")).await;
 
     // Something the queries do not use: the reading stands.
-    let same = json!({"environment": {"ANTHROPIC_API_KEY": key, "HTTP_PROXY": {"kind": "unset"}, "ALL_PROXY": {"kind": "unset"}, "HTTPS_PROXY": {"kind": "unset"}, "OTHER": literal("1")}});
+    let same = json!({"environment": {"ANTHROPIC_API_KEY": key, "http_proxy": {"kind": "unset"}, "https_proxy": {"kind": "unset"}, "all_proxy": {"kind": "unset"}, "HTTP_PROXY": {"kind": "unset"}, "ALL_PROXY": {"kind": "unset"}, "HTTPS_PROXY": {"kind": "unset"}, "OTHER": literal("1")}});
     assert_eq!(call(f.app(), "PATCH", &path, same).await.0, StatusCode::OK);
     let (_, view) = call(f.app(), "GET", &format!("{path}/balance"), Value::Null).await;
     assert_eq!(view["reading"]["value"], "40");
 
-    let changed = json!({"environment": {"ANTHROPIC_API_KEY": key, "HTTPS_PROXY": literal(&proxy), "NO_PROXY": literal("other.test")}});
+    let changed = json!({"environment": {"ANTHROPIC_API_KEY": key, "https_proxy": literal(&proxy), "no_proxy": literal("other.test")}});
     assert_eq!(
         call(f.app(), "PATCH", &path, changed).await.0,
         StatusCode::OK

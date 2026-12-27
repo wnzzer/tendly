@@ -235,14 +235,13 @@ impl ClientAdapter for Gemini {
             },
         ]
     }
-    fn secret_variable(&self, _profile: &EndpointProfile) -> Option<&'static str> {
-        Some("GEMINI_API_KEY")
+    fn address_variable(&self) -> Option<&'static str> {
+        Some("GOOGLE_GEMINI_BASE_URL")
     }
     // Without an endpoint or key agy stays on its Google account, which has no
     // use for an address.
-    fn endpoint_variable(&self, profile: &EndpointProfile) -> Option<&'static str> {
-        (configures_endpoint(profile) || super::environment_has_key(self, profile))
-            .then_some("GOOGLE_GEMINI_BASE_URL")
+    fn reads_address_variable(&self, profile: &EndpointProfile) -> bool {
+        configures_endpoint(profile) || super::environment_has_key(self, profile)
     }
     fn account_prefixes(&self) -> &'static [&'static str] {
         &["GEMINI_", "GOOGLE_GEMINI_", "AGY_", "ANTIGRAVITY_"]

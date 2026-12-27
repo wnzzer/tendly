@@ -47,7 +47,7 @@ fn certificate_variables(provider: ProviderKind) -> &'static [&'static str] {
 pub struct Network {
     provider: ProviderKind,
     set: BTreeMap<String, String>,
-    /// Named by the endpoint and holding nothing, in either case.
+    /// Removed by the endpoint, by exact name.
     cleared: BTreeSet<String>,
     /// From Claude Code's own `settings.json`: see `with_claude_settings`.
     settings: BTreeMap<String, String>,
@@ -111,9 +111,9 @@ impl Network {
         )
     }
 
-    /// `proxy_url` first, then the endpoint's variables over it. A variable
-    /// named in one case also replaces what `proxy_url` put in the other, so
-    /// the one the endpoint spells out is the one that counts.
+    /// What a launch leaves in these variables: `proxy_url` under every name,
+    /// then the endpoint's own over it, each only under the exact name it has.
+    /// Which spelling counts is then the client's to say (`either`).
     pub fn new(
         state_dir: &Path,
         provider: ProviderKind,
@@ -125,19 +125,14 @@ impl Network {
             set: BTreeMap::new(),
             cleared: BTreeSet::new(),
             settings: BTreeMap::new(),
-            configured: proxy_url.is_some(),
+            configured: proxy_url.is_some()
+                || PROXIES
+                    .iter()
+                    .flatten()
+                    .any(|name| environment.contains_key(*name)),
         };
         if let Some(proxy) = proxy_url {
             crate::launch::route_through(&mut network.set, proxy);
-        }
-        for names in PROXIES {
-            if names.iter().any(|name| environment.contains_key(*name)) {
-                network.configured = true;
-                for name in names {
-                    network.set.remove(name);
-                    network.cleared.insert(name.into());
-                }
-            }
         }
         for name in PROXIES
             .iter()
@@ -149,10 +144,10 @@ impl Network {
             };
             match crate::environment::resolve(name, value, state_dir)? {
                 Resolved::Set(value) => {
-                    network.cleared.remove(*name);
                     network.set.insert((*name).into(), value);
                 }
                 Resolved::Unset => {
+                    network.set.remove(*name);
                     network.cleared.insert((*name).into());
                 }
                 Resolved::Keep => {}
@@ -419,14 +414,15 @@ fn claude_settings(config_dir: &Path, own_directory: bool) -> BTreeMap<String, S
         .collect()
 }
 
-/// Where an endpoint's own requests go and what they authenticate with: the
-/// address and key a session would use, always taken together.
+/// Where an endpoint's own requests go and what they authenticate with: an
+/// address and the one key that belongs to it.
 pub struct Connection {
     /// The profile with that address, and the header its key goes in.
     pub profile: EndpointProfile,
     pub secret: Option<String>,
-    /// Keys the client sends beside it, each in its own header.
-    also: Vec<(KeyHeader, String)>,
+    /// What to call the address where it came from a secret, which must not be
+    /// shown or kept.
+    pub shown_as: Option<String>,
 }
 
 impl Connection {
@@ -435,39 +431,82 @@ impl Connection {
         Self {
             profile,
             secret,
-            also: Vec::new(),
+            shown_as: None,
         }
     }
     pub fn authorize(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let Ok(client) = crate::adapters::agent(self.profile.provider) else {
-            return request;
-        };
-        let request =
-            crate::adapters::authorize(client, &self.profile, request, self.secret.as_deref());
-        self.also.iter().fold(request, |request, (header, key)| {
-            crate::adapters::with_key_header(request, header, key)
-        })
+        match crate::adapters::agent(self.profile.provider) {
+            Ok(client) => {
+                crate::adapters::authorize(client, &self.profile, request, self.secret.as_deref())
+            }
+            Err(_) => request,
+        }
     }
 }
 
 /// For an endpoint Tendly configures. An official account is never asked this
 /// way: its client holds its address and its sign-in.
 pub fn connection(state_dir: &Path, profile: &EndpointProfile) -> Result<Connection, ApiError> {
-    let mut effective = addressed(profile, |name, value| {
-        crate::environment::resolve(name, value, state_dir)
-    })?;
-    let mut keys = session_keys(state_dir, profile)?.into_iter();
-    let secret = keys.next().map(|(key, header)| {
+    let resolve =
+        |name: &str, value: &EnvironmentValue| crate::environment::resolve(name, value, state_dir);
+    let mut effective = addressed(profile, resolve)?;
+    keep_paired(profile, &effective, resolve)?;
+    let client = crate::adapters::agent(profile.provider)?;
+    let secret = endpoint_key(state_dir, profile)?.map(|(key, header)| {
         effective.key_header = header;
         key
     });
+    let shown_as = client
+        .address_variable()
+        .filter(|name| {
+            client.reads_address_variable(profile)
+                && matches!(
+                    profile.environment.get(*name),
+                    Some(EnvironmentValue::SecretRef { .. })
+                )
+        })
+        .map(|name| format!("environment:{name}"));
     Ok(Connection {
         profile: effective,
         secret,
-        also: keys
-            .filter_map(|(key, header)| Some((header?, key)))
-            .collect(),
+        shown_as,
     })
+}
+
+/// Refuse to send a key to an address it was not entered for: an address and a
+/// key both in the environment are a pair, which neither a saved key nor a
+/// saved address may split.
+fn keep_paired(
+    profile: &EndpointProfile,
+    effective: &EndpointProfile,
+    resolve: impl FnOnce(&str, &EnvironmentValue) -> Result<Resolved, ApiError>,
+) -> Result<(), ApiError> {
+    let client = crate::adapters::agent(profile.provider)?;
+    let Some((name, value)) = client
+        .address_variable()
+        .and_then(|name| Some((name, profile.environment.get(name)?)))
+        .filter(|_| crate::adapters::environment_has_key(client, profile))
+    else {
+        return Ok(());
+    };
+    let Resolved::Set(named) = resolve(name, value)? else {
+        return Ok(());
+    };
+    // The address the key about to be sent belongs to.
+    let own = if profile.secret_ref.is_some() {
+        profile.endpoint_url.as_deref()
+    } else {
+        Some(named.as_str())
+    };
+    let same = |a: Option<&str>, b: Option<&str>| {
+        a.map(|url| url.trim_end_matches('/')) == b.map(|url| url.trim_end_matches('/'))
+    };
+    if same(own, effective.endpoint_url.as_deref()) {
+        return Ok(());
+    }
+    Err(ApiError::bad(format!(
+        "{name} in this endpoint's environment comes with a key of its own, but the endpoint also has a saved key or address. Remove one of them, so that no key goes to the wrong address."
+    )))
 }
 
 /// The profile with the address its sessions use, as far as it is written out:
@@ -487,7 +526,9 @@ fn addressed(
     resolve: impl FnOnce(&str, &EnvironmentValue) -> Result<Resolved, ApiError>,
 ) -> Result<EndpointProfile, ApiError> {
     let mut effective = profile.clone();
-    if let Some(name) = crate::adapters::agent(profile.provider)?.endpoint_variable(profile)
+    let client = crate::adapters::agent(profile.provider)?;
+    if let Some(name) = client.address_variable()
+        && client.reads_address_variable(profile)
         && let Some(value) = profile.environment.get(name)
     {
         match resolve(name, value)? {
@@ -502,68 +543,115 @@ fn addressed(
     Ok(effective)
 }
 
-/// The key an endpoint's sessions authenticate with.
+/// The key of an endpoint: the saved one, and only without it the first of the
+/// client's key variables its environment sets.
 pub fn session_key(
     state_dir: &Path,
     profile: &EndpointProfile,
 ) -> Result<Option<String>, ApiError> {
-    Ok(session_keys(state_dir, profile)?
-        .into_iter()
-        .next()
-        .map(|(key, _)| key))
+    Ok(endpoint_key(state_dir, profile)?.map(|(key, _)| key))
 }
 
-/// The keys a session has, the one that counts first, and the header each goes
-/// in where it is not the client's usual one. A launch puts `secret_ref` in the
-/// client's variable and the endpoint's environment over it, so a variable of
-/// the same name replaces it. One of another name is what a client that sends
-/// every key it has adds, and is the key when there is no `secret_ref`.
-fn session_keys(
+/// That key and the header it goes in, where it is not the client's usual one.
+/// One key and never a second beside it: whoever answers sees no other.
+fn endpoint_key(
     state_dir: &Path,
     profile: &EndpointProfile,
-) -> Result<Vec<(String, Option<KeyHeader>)>, ApiError> {
-    let saved = profile
-        .secret_ref
-        .as_deref()
-        .map(|reference| crate::secrets::resolve_reference(state_dir, reference))
-        .transpose()?;
-    let Some(client) = crate::adapters::adapter(profile.provider) else {
-        return Ok(saved.into_iter().map(|key| (key, None)).collect());
-    };
-    let holds_saved = saved.as_ref().and_then(|_| client.secret_variable(profile));
-    let mut keys = Vec::new();
-    if let Some(key) = &saved
-        && holds_saved.is_none_or(|name| !profile.environment.contains_key(name))
-    {
-        keys.push((key.clone(), profile.key_header.clone()));
+) -> Result<Option<(String, Option<KeyHeader>)>, ApiError> {
+    if let Some(reference) = &profile.secret_ref {
+        let key = crate::secrets::resolve_reference(state_dir, reference)?;
+        return Ok(Some((key, profile.key_header.clone())));
     }
+    let Some(client) = crate::adapters::adapter(profile.provider) else {
+        return Ok(None);
+    };
     for variable in client.key_variables() {
         let Some(value) = profile.environment.get(variable.name) else {
             continue;
         };
-        let replaces = holds_saved == Some(variable.name);
-        // With a saved key a client that sends only one looks nowhere else.
-        if saved.is_some() && !replaces && variable.header.is_none() {
-            continue;
-        }
-        let Resolved::Set(key) = crate::environment::resolve(variable.name, value, state_dir)?
-        else {
-            continue;
-        };
-        if key.is_empty() {
-            continue;
-        }
-        let header = variable.header.map(|(name, value)| KeyHeader {
-            name: name.into(),
-            value: value.into(),
-        });
-        if replaces {
-            keys.insert(0, (key, header.or_else(|| profile.key_header.clone())));
-        } else {
-            keys.push((key, header));
+        if let Resolved::Set(key) = crate::environment::resolve(variable.name, value, state_dir)?
+            && !key.is_empty()
+        {
+            let header = variable.header.map(|(name, value)| KeyHeader {
+                name: name.into(),
+                value: value.into(),
+            });
+            return Ok(Some((key, header)));
         }
     }
-    Ok(keys)
+    Ok(None)
+}
+
+/// The client's key variables this profile holds written out.
+fn written_keys(profile: &EndpointProfile) -> Vec<(&'static str, String)> {
+    let Some(client) = crate::adapters::adapter(profile.provider) else {
+        return Vec::new();
+    };
+    client
+        .key_variables()
+        .iter()
+        .filter_map(|variable| match profile.environment.get(variable.name) {
+            Some(EnvironmentValue::Literal { value }) => Some((variable.name, value.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `validate_profile` for settings that are not stored as they are: a draft,
+/// or a profile about to be saved. Only here may the client's own key
+/// variables hold a key written out.
+pub fn validate_draft(profile: &EndpointProfile) -> Result<(), ApiError> {
+    let mut checked = profile.clone();
+    for (name, key) in written_keys(profile) {
+        if key.is_empty() || key.len() > 8192 || key.contains('\0') {
+            return Err(ApiError::bad(format!(
+                "The key in {name} must be 1 to 8192 bytes without NUL characters"
+            )));
+        }
+        checked
+            .environment
+            .insert(name.into(), EnvironmentValue::Unset);
+    }
+    crate::providers::validate_profile(&checked)
+}
+
+/// Move the keys written out in a profile to Tendly's key store, leaving
+/// references: what is saved, returned and shown never holds one. Each goes
+/// under a new name, as an earlier one may still serve an undo or a session.
+/// Gives the names stored, for `discard_keys` if the profile is not saved.
+pub async fn store_written_keys(
+    state: &AppState,
+    profile: &mut EndpointProfile,
+) -> Result<Vec<String>, ApiError> {
+    validate_draft(profile)?;
+    let mut stored = Vec::new();
+    for (variable, key) in written_keys(profile) {
+        let label = format!("{} {variable}", profile.name);
+        let kept = match crate::agent_config::fresh_secret_name(state, &label).await {
+            Ok(name) => crate::secrets::store(&state.state_dir, &name, &key).map(|()| name),
+            Err(error) => Err(error),
+        };
+        match kept {
+            Ok(name) => {
+                let reference = format!("env:{name}");
+                stored.push(name);
+                profile
+                    .environment
+                    .insert(variable.into(), EnvironmentValue::SecretRef { reference });
+            }
+            Err(error) => {
+                discard_keys(state, &stored);
+                return Err(error);
+            }
+        }
+    }
+    Ok(stored)
+}
+
+pub fn discard_keys(state: &AppState, names: &[String]) {
+    for name in names {
+        let _ = crate::secrets::remove(&state.state_dir, name);
+    }
 }
 
 /// The settings that decide which account a query asks about, or how it gets

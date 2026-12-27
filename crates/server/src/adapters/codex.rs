@@ -66,21 +66,16 @@ impl ClientAdapter for Codex {
             },
         ]
     }
-    fn secret_variable(&self, profile: &tendly_domain::EndpointProfile) -> Option<&'static str> {
-        matches!(
-            key_placement(profile),
-            KeyPlacement::Protocol | KeyPlacement::Bearer
-        )
-        .then_some("OPENAI_API_KEY")
+    fn address_variable(&self) -> Option<&'static str> {
+        Some("OPENAI_BASE_URL")
     }
     // Its generated configuration names the endpoint outright, and Codex reads
     // no address from the variable (0.179). It still says whose the key beside
     // it is, so that key goes there and nowhere else.
-    fn endpoint_variable(&self, profile: &tendly_domain::EndpointProfile) -> Option<&'static str> {
-        (profile.endpoint_url.is_none()
+    fn reads_address_variable(&self, profile: &tendly_domain::EndpointProfile) -> bool {
+        profile.endpoint_url.is_none()
             && profile.secret_ref.is_none()
-            && super::environment_has_key(self, profile))
-        .then_some("OPENAI_BASE_URL")
+            && super::environment_has_key(self, profile)
     }
     fn account_prefixes(&self) -> &'static [&'static str] {
         &["OPENAI_", "CODEX_", "AZURE_OPENAI_"]

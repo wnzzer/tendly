@@ -12,7 +12,6 @@
 use crate::{
     ApiError,
     endpoint_network::{Connection, Network, Otherwise, Route},
-    providers,
 };
 use futures_util::StreamExt;
 use serde::Serialize;
@@ -72,7 +71,7 @@ pub struct ProbePlan {
 
 /// What a check would send, without sending it.
 pub fn plan(profile: &EndpointProfile) -> Result<ProbePlan, ApiError> {
-    providers::validate_profile(profile)?;
+    crate::endpoint_network::validate_draft(profile)?;
     if profile.native_config.is_some() {
         return Err(ApiError::bad(
             "An official account's models are checked by its own client; open a session instead",
@@ -105,7 +104,7 @@ pub async fn probe(
     profile: &EndpointProfile,
     models: &[String],
 ) -> Result<Vec<ProbeResult>, ApiError> {
-    providers::validate_profile(profile)?;
+    crate::endpoint_network::validate_draft(profile)?;
     // An official account's models run through its own client, with its own
     // sign-in; a bare endpoint request would answer a question nobody asked.
     if profile.native_config.is_some() {

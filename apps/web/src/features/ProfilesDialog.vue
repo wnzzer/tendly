@@ -10,7 +10,7 @@ import {
   profileEnvironmentPayload,
   profileEnvironmentDraftChanged,
 } from "./native-profiles";
-import { environmentRows, newEnvironmentRow, type EnvironmentRow } from "./environment-model";
+import { connectionEnvironment, environmentRows, newEnvironmentRow, type EnvironmentRow } from "./environment-model";
 import {
   environmentLimit,
   limitKey,
@@ -247,8 +247,20 @@ function resetDiscovery() {
   modelError.value = "";
   discovering.value = false;
 }
+/** What the environment draft adds to the connection, and how often a value behind it was replaced. */
+const environmentConnection = computed(() => connectionEnvironment(environmentDraft.value)),
+  secretEdits = ref(0);
 watch(
-  () => [form.provider, form.endpoint_url, form.proxy_url, form.secret_ref, form.api, apiKey.value],
+  () => [
+    form.provider,
+    form.endpoint_url,
+    form.proxy_url,
+    form.secret_ref,
+    form.api,
+    apiKey.value,
+    environmentConnection.value,
+    secretEdits.value,
+  ],
   resetDiscovery,
 );
 
@@ -687,7 +699,7 @@ async function discover() {
   try {
     const result = stored
       ? await request<ModelCatalog>(`/endpoint-profiles/${encodeURIComponent(stored)}/models`, { method: "POST" })
-      : await request<ModelCatalog>("/endpoint-profiles/discover-models", json("POST", payload(false)));
+      : await request<ModelCatalog>("/endpoint-profiles/discover-models", json("POST", payload()));
     if (revision === discoveryRevision) models.value = result;
   } catch (cause) {
     if (revision === discoveryRevision) modelError.value = errorMessage(cause);
@@ -725,6 +737,7 @@ async function probeModels(
 ): Promise<ModelProbeResult[]> {
   if (!backendCapabilities.modelProbe || editingNative.value || !secretValid.value || aliases.value.error)
     throw new Error(t("This profile cannot be checked as it stands; fix the fields above first."));
+  if (environmentError.value) throw new Error(t(environmentError.value));
   if (secretMode.value === "stored" && apiKey.value.trim()) {
     // Stored first: the server resolves the reference, so the check must see
     // the same key discovery did. A failure here is the run's failure.
@@ -734,7 +747,7 @@ async function probeModels(
   // Pi is tried over each protocol in turn, and a refused key in the other
   // header: the draft names the one asked about.
   const profile = {
-    ...payload(false),
+    ...payload(),
     ...(api ? { api } : {}),
     ...(header !== undefined ? { key_header: header } : {}),
   };
@@ -764,7 +777,16 @@ const ownKeyHeader = computed(() => {
 /** Counts the person's own edits to the key. Storing a pasted key changes the
  * same fields under a check that is already sending it, so it does not count. */
 const keyEdits = ref(0);
-const checkKey = computed(() => [form.provider, form.endpoint_url, form.proxy_url, keyEdits.value].join("\n"));
+const checkKey = computed(() =>
+  [
+    form.provider,
+    form.endpoint_url,
+    form.proxy_url,
+    keyEdits.value,
+    environmentConnection.value,
+    secretEdits.value,
+  ].join("\n"),
+);
 /**
  * Which protocol a check would speak. Asked as the form changes and sent
  * nowhere near the endpoint, so it is safe on every keystroke; the answer is
@@ -776,15 +798,17 @@ let planRevision = 0;
 async function askPlan() {
   const revision = ++planRevision;
   probePlan.value = undefined;
-  if (!backendCapabilities.modelProbePlan || editingNative.value || !form.endpoint_url.trim()) return;
+  if (!backendCapabilities.modelProbePlan || editingNative.value) return;
+  // An address can also be in the environment alone.
+  if (!form.endpoint_url.trim() && !/_BASE_URL"/i.test(environmentConnection.value)) return;
   try {
-    const answer = await request<ModelProbePlan>("/endpoint-profiles/probe-plan", json("POST", payload(false)));
+    const answer = await request<ModelProbePlan>("/endpoint-profiles/probe-plan", json("POST", payload()));
     if (revision === planRevision) probePlan.value = answer;
   } catch {
     /* A plan is a hint: a form that cannot be checked shows none. */
   }
 }
-watch(() => [form.provider, form.endpoint_url, form.api, editingNative.value], askPlan);
+watch(() => [form.provider, form.endpoint_url, form.api, editingNative.value, environmentConnection.value], askPlan);
 /** Creating is the one explicit step: until then there is nothing to keep saved. */
 async function create() {
   if (busy.value || !canSave.value || editing.value) return;
@@ -1613,6 +1637,7 @@ onBeforeUnmount(() => {
                 </div>
                 <div v-if="models?.models.length || chosenModels.length" class="setting-row stack">
                   <ModelSelection
+                    :key="checkKey"
                     ref="modelSelection"
                     v-model:selected="chosenModels"
                     :catalog="models?.models ?? []"
@@ -1852,6 +1877,7 @@ onBeforeUnmount(() => {
                   manage-secrets
                   :supported="backendCapabilities.environment"
                   :disabled="busy"
+                  @secret-saved="secretEdits++"
                 />
                 <p v-if="environmentError" class="inline-error" role="alert">{{ t(environmentError) }}</p>
               </div>
