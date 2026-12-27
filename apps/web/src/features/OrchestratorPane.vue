@@ -55,7 +55,7 @@ import ModalDialog from "./ModalDialog.vue";
 import PermissionRequest from "./PermissionRequest.vue";
 import { approvalTitle, permissionKey, permissionTarget } from "./chat-approvals";
 import { ticketExecutor } from "./ticket-executor";
-import { machineName, remoteNote, remoteText, remoteTrouble } from "./ticket-remote";
+import { codeRefusedText, machineName, remoteNote, remoteText, remoteTrouble } from "./ticket-remote";
 import { runChipSaysRunning, tokensSummary } from "./ticket-run";
 import { errorMessage } from "./api";
 import { AGENT_CLIENTS, agentClient, providerLabel } from "./clients";
@@ -567,7 +567,10 @@ async function actOn<T extends RequirementView | void>(
     if (shown() && !tell?.(reason))
       setActionError(
         target.id,
-        t("“{action}” did not go through: {reason}", { action: t(PENDING_NAME[target.kind]), reason }),
+        t("“{action}” did not go through: {reason}", {
+          action: t(PENDING_NAME[target.kind]),
+          reason: serverText(reason, t),
+        }),
       );
   }
 }
@@ -622,7 +625,7 @@ const onTicketPage = (id: string) => {
   const shown = sameBrain();
   return (reason: string) => {
     if (!shown() || ticketDetailId.value !== id) return false;
-    ticketDetailError.value = reason;
+    ticketDetailError.value = serverText(reason, t);
     return true;
   };
 };
@@ -1548,7 +1551,11 @@ function rowNote(ticket: Ticket) {
   const deferred = reviewDeferredText(ticket, t);
   const hint = rowHint(ticket);
   const there = remoteNote(ticket, t, now.value);
-  return [hint, there !== hint && there, deferred, recovery && recoveryText(recovery, t)].filter(Boolean).join(" · ");
+  // Why it does not get on comes before that it does not.
+  const refused = codeRefusedText(ticket, t);
+  return [refused, hint, there !== hint && there, deferred, recovery && recoveryText(recovery, t)]
+    .filter(Boolean)
+    .join(" · ");
 }
 
 /** What waits for the person is read here, not in a hover: a question in full unless very long, else two lines. */

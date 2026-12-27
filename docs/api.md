@@ -613,6 +613,7 @@ Tickets carry `remote` once they were sent, in every answer that shows them to t
 | `branch`, `base`, `head` | its branch there, the commit it started from, and the last commit fetched to here |
 | `head_there` | the commit the worker is at there, as last heard; other than `head` when it has commits that are not here yet |
 | `fetch_error` | why its newest code could not be fetched; the ticket does not go to review meanwhile |
+| `code_refused` | why the code of its last `ready` report was not taken, for example names that differ only in case. The worker was told and the ticket stays `running`; `null` again once code is taken |
 | `reason`, `last_turn`, `last_activity_at`, `last_reply`, `approval`, `failure`, `uncommitted` | as in the view below, as text to show |
 | `messages` | `waiting` (not known to have arrived), `taken` (the machine has it, the worker not yet), and `uncertain`: `{message_id,text,error}` of each message it is not known whether the worker got, `text` being how it begins. Such a one is never sent again by itself; `continue` with `resend` sends it as a new one |
 | `acknowledged`, `kept` | whether the machine was told that everything is here, and what it did not delete: `{reason,message,files}`, with the reasons of `acknowledge` below, `not_fetched` (its last commits could not be taken over, so it was not told to delete anything) or `lost` (contact ended first) |

@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, provide, ref, watch } from "vue";
 import type { GitBranches, GitOutcome, GitRemote, GitStash, GitStatus } from "@tendly/protocol";
 import { ApiConnectionError, ApiError, errorMessage } from "./api";
 import { explainError, type Explained } from "./explain-error";
+import { serverText } from "./server-text";
 import InlineError from "./InlineError.vue";
 import { gitFailureMatters } from "./workspace-git";
 import { placeKey } from "./checkout-place";
@@ -201,7 +202,7 @@ async function run<T>(
     answered = !(cause instanceof ApiConnectionError);
     // The pane may show another checkout by now, which this is not about.
     if (alive && doing && id === runs) problem.value = explainError(doing, cause);
-    else if (alive && !doing) error.value = errorMessage(cause);
+    else if (alive && !doing) error.value = serverText(errorMessage(cause), t);
     return undefined;
   } finally {
     if (alive) {

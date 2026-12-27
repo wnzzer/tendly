@@ -36,13 +36,41 @@ test("the reasons a ticket is not restarted are said in the page's language", ()
     "This ticket's worker is on another machine, and this version cannot restart it from here. Look at it on that machine, or cancel the ticket.",
     "This ticket's worker runs on another machine. This session only stands in for it here and cannot be started; open the worker on that machine.",
     "This session stands in for a worker on another machine, which has not finished and cleaned up yet.",
-    "The result of a ticket on another machine goes to this worktree, and that machine has not finished and cleaned up yet. Cancel the ticket, or wait until it is over there.",
-    "The result of a ticket on another machine goes to this branch, and that machine has not finished and cleaned up yet. Cancel the ticket, or wait until it is over there.",
+    "The result of a ticket on another machine goes to this worktree, and that machine has not finished and cleaned up yet. Cancel the ticket, wait until it is over there, or unpair that machine; then this can be cleaned up.",
+    "The result of a ticket on another machine goes to this branch, and that machine has not finished and cleaned up yet. Cancel the ticket, wait until it is over there, or unpair that machine; then this can be cleaned up.",
     "The worktree the other machine's work was brought to is gone, so the work cannot be checked here.",
     "The ticket's branch has newer commits from the other machine, and their report was not taken yet. Wait for that report; if the ticket's worktree here is on another branch, switch it back.",
     "The machine this ticket names is no longer paired with this one. Change the ticket's machine.",
   ])
     assert.match(serverText(reason, zh), /工单/);
+});
+
+test("a sentence with a machine's name inside is said in the page's language, and names it", () => {
+  const kept = what =>
+    `This ${what} belongs to a ticket from my-mac.local, which has not taken the result yet. Cancel the ticket there, or unpair that machine in Settings → Machines; then this can be cleaned up.`;
+  assert.equal(
+    serverText(kept("branch"), zh),
+    "这个分支属于 my-mac.local 派来的工单，对方还没取回结果。请在那边取消工单，或在「设置 → 机器」解除与它的配对，之后就可以清理。",
+  );
+  assert.match(serverText(kept("worktree"), zh), /^这个工作树属于 my-mac\.local /);
+  assert.equal(serverText(kept("branch"), en), kept("branch"));
+});
+
+test("why a ticket elsewhere does not go on is said in the page's language", () => {
+  for (const reason of [
+    "How the run stands changes just now. Look at the ticket again.",
+    "The ticket has no worker on another machine now, so there is nothing to go on with.",
+    "The worker was not interrupted. Send it a message, or restart the ticket.",
+    "Contact with Studio is lost, so the run there cannot be gone on with. Restart the ticket, or cancel it.",
+    "Studio: It is disabled Put that right first, or restart the ticket elsewhere.",
+    "The ticket's run on Studio is not going on now.",
+    "The worker's session was deleted on Studio, so there is nothing to go on with. Restart the ticket, or cancel it.",
+  ]) {
+    const said = serverText(reason, zh);
+    assert.match(said, /[一-龥]/, reason);
+    assert.doesNotMatch(said, /\{\w+\}|ticket|[Ww]orker's/, reason);
+    if (reason.includes("Studio")) assert.match(said, /Studio/);
+  }
 });
 
 test("an unknown error is shown as written", () => {

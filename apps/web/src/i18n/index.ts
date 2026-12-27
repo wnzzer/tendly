@@ -1185,6 +1185,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Not run yet": "尚未运行",
   "just now": "刚刚",
   "Last progress {n} min ago": "最后进展 {n} 分钟前",
+  "Last progress just now": "最后进展：刚刚",
   "Turn in progress": "回合进行中",
   "At work": "工作中",
   "Terminal open": "终端开着",
@@ -3765,10 +3766,47 @@ export const zhCN: Readonly<Record<string, string>> = {
     "工单的 worker 在另一台机器上运行。这个会话只是它在本机的替身，不能启动；请到那台机器上打开 worker。",
   "This session stands in for a worker on another machine, which has not finished and cleaned up yet.":
     "这个会话是工单在另一台机器上的 worker 的替身，那边还没有结束并清理。",
-  "The result of a ticket on another machine goes to this worktree, and that machine has not finished and cleaned up yet. Cancel the ticket, or wait until it is over there.":
-    "另一台机器上的工单，结果要放进这个工作树，而那边还没有结束并清理。请取消工单，或等那边结束。",
-  "The result of a ticket on another machine goes to this branch, and that machine has not finished and cleaned up yet. Cancel the ticket, or wait until it is over there.":
-    "另一台机器上的工单，结果要放进这个分支，而那边还没有结束并清理。请取消工单，或等那边结束。",
+  "The result of a ticket on another machine goes to this worktree, and that machine has not finished and cleaned up yet. Cancel the ticket, wait until it is over there, or unpair that machine; then this can be cleaned up.":
+    "另一台机器上的工单，结果要放进这个工作树，而那边还没有结束并清理。取消工单、等那边结束，或解除与这台机器的配对后，就可以清理。",
+  "The result of a ticket on another machine goes to this branch, and that machine has not finished and cleaned up yet. Cancel the ticket, wait until it is over there, or unpair that machine; then this can be cleaned up.":
+    "另一台机器上的工单，结果要放进这个分支，而那边还没有结束并清理。取消工单、等那边结束，或解除与这台机器的配对后，就可以清理。",
+  "This worktree belongs to a ticket from {machine}, which has not taken the result yet. Cancel the ticket there, or unpair that machine in Settings → Machines; then this can be cleaned up.":
+    "这个工作树属于 {machine} 派来的工单，对方还没取回结果。请在那边取消工单，或在「设置 → 机器」解除与它的配对，之后就可以清理。",
+  "This branch belongs to a ticket from {machine}, which has not taken the result yet. Cancel the ticket there, or unpair that machine in Settings → Machines; then this can be cleaned up.":
+    "这个分支属于 {machine} 派来的工单，对方还没取回结果。请在那边取消工单，或在「设置 → 机器」解除与它的配对，之后就可以清理。",
+  "This ticket's worker runs on this machine: send it a message, or restart it.":
+    "这张工单的 worker 在本机运行：直接给它发消息，或重启它。",
+  "How the run stands changes just now. Look at the ticket again.": "工单的状态刚刚变了，请看一眼最新状态再操作。",
+  "The ticket has no worker on another machine now, so there is nothing to go on with.":
+    "工单现在没有在另一台机器上的 worker，没有可以继续的任务。",
+  "That message is not one that may have been lost; look at the ticket again.":
+    "这条消息已不在“可能没送到”之列，请看一眼工单的最新状态。",
+  "What that message said is not kept any more. Write it again.": "那条消息的内容已不再保留，请重新写一条。",
+  "The worker was not interrupted. Send it a message, or restart the ticket.":
+    "worker 没有被中断。可以给它发消息，或重派工单。",
+  "Contact with {machine} is lost, so the run there cannot be gone on with. Restart the ticket, or cancel it.":
+    "与 {machine} 失联，那边的任务不能继续。请重派或取消工单。",
+  "{machine}: {why} Put that right first, or restart the ticket elsewhere.":
+    "{machine}：{why} 请先解决这个问题，或把工单重派到别处。",
+  "The ticket's run on {machine} is not going on now.": "工单在 {machine} 上的任务现在没有在进行。",
+  "The worker's session was deleted on {machine}, so there is nothing to go on with. Restart the ticket, or cancel it.":
+    "{machine} 上的 worker 会话已被删除，不能继续。请重派或取消工单。",
+  "The worker is being started and has not got its task yet. Send this again in a moment.":
+    "worker 正在启动，还没收到任务，请稍后再发。",
+  "This worker was stopped before it got its task and is not started again; the ticket gets another one.":
+    "这个 worker 在收到任务之前就停掉了，不会再启动；工单会换一个 worker。",
+  "The code was not taken: {why}": "代码没能取回：{why}",
+  "The code was not taken": "代码没能取回",
+  "Its worker was told what to put right.": "已告诉 worker 怎么改。",
+  "file names that differ only in case": "文件名只有大小写不同",
+  "file names that differ only in how Unicode writes them": "文件名只有 Unicode 写法不同",
+  "file names that are not valid UTF-8": "文件名不是有效的 UTF-8",
+  "it has submodules": "包含子模块",
+  "it has Git LFS files": "包含 Git LFS 文件",
+  "it is too large": "超过大小上限",
+  "it did not pass Git's check": "没有通过 Git 的检查",
+  "it does not build on the commits it had before": "没有接在之前的提交后面",
+  "and {n} more": "另有 {n} 个",
   "The ticket's branch has newer commits from the other machine, and their report was not taken yet. Wait for that report; if the ticket's worktree here is on another branch, switch it back.":
     "工单分支上已有另一台机器的新提交，但对应的汇报还没有收下。请等那份汇报；如果工单在本机的工作树切到了别的分支，请切回来。",
   "The worktree the other machine's work was brought to is gone, so the work cannot be checked here.":

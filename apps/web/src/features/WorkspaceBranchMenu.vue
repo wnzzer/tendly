@@ -9,6 +9,7 @@ import type {
   GitRef,
 } from "@tendly/protocol";
 import { ApiError, errorMessage, json, refusal, request, workspacePath } from "./api";
+import { serverText } from "./server-text";
 import { claimPrune } from "./branch-prune";
 import { branchWork, confirmedOf, mergedOf, rescope, type SweepScope } from "./branch-work";
 import { relativeTime } from "./git-model";
@@ -674,7 +675,7 @@ async function run(work: () => Promise<Repo | unknown>, after?: () => void) {
     emit("changed");
     return true;
   } catch (cause) {
-    tell(errorMessage(cause));
+    tell(serverText(errorMessage(cause), t));
     return false;
   } finally {
     acting.value = false;
@@ -914,7 +915,7 @@ async function confirm() {
     said.value = t("Deleted {name}", { name: key });
     emit("changed");
   } catch (cause) {
-    const reason = errorMessage(cause);
+    const reason = serverText(errorMessage(cause), t);
     after = refSelector(key, group);
     // Closed meanwhile, perhaps opened again: its row may not be on show.
     if (confirming.value !== target) tell(`${key} · ${t("Not deleted: {reason}", { reason })}`);

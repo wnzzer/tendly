@@ -2,6 +2,7 @@
 import { computed, ref, watch } from "vue";
 import type { GitDiff, Session, TaskFile, TaskState } from "@tendly/protocol";
 import { ApiError, errorMessage, inCheckout, json, request, sessionPath, workspacePath } from "./api";
+import { serverText } from "./server-text";
 import { taskActions, taskTotals } from "./isolated-task";
 import GitDiffLines from "./GitDiffLines.vue";
 import ModalDialog from "./ModalDialog.vue";
@@ -75,7 +76,7 @@ async function act(run: () => Promise<Session | void>) {
   } catch (cause) {
     // What it holds now is shown before anything is confirmed again.
     if (cause instanceof ApiError && cause.status === 409) await load();
-    error.value = errorMessage(cause);
+    error.value = serverText(errorMessage(cause), t);
   } finally {
     busy.value = false;
   }

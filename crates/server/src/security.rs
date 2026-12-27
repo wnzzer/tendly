@@ -606,7 +606,7 @@ mod tests {
             let address: SocketAddr = address.parse().unwrap();
             let security = Security::new(address, Some("secret".into())).unwrap();
             assert_eq!(security.local_url(), url, "{address}");
-            let parsed = Url::parse(&url).unwrap();
+            let parsed = Url::parse(url).unwrap();
             let host = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
             assert!(security.hosts.contains(host) || security.addressed_by_ip(host));
             // Where it is reached from says nothing of who asks.

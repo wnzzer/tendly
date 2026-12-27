@@ -14,6 +14,8 @@ import { runChipSaysRunning } from "./ticket-run.ts";
 import { ticketExecutor } from "./ticket-executor.ts";
 import { ticketsLine } from "./peers.ts";
 import {
+  codeRefused,
+  codeRefusedText,
   keptText,
   leftThere,
   openHint,
@@ -120,6 +122,34 @@ test("an interrupted, lost or unconfirmed run waits for the person; one out of r
   const stall = { kind: "exited", reason: "Interrupted", session_id: "s", since: "" };
   assert.equal(ticketAttention(ticket(all.continuing, { stall })), undefined);
   assert.equal(ticketStatus(ticket(all.away)).label, "Out of reach");
+});
+
+test("code that was not taken says why, with the files it is about", () => {
+  const CASE =
+    'Some names differ only in case or Unicode normalization, so macOS would keep only one file of each and the worktree would always show changes. Rename them: "Case.txt" and "case.txt", "a \\"b\\"" and "A \\"b\\"" and 3 more';
+  const item = ticket({ status: "finished", code_refused: CASE });
+  assert.equal(codeRefusedText(item, zh), "代码没能取回：文件名只有大小写不同");
+  assert.equal(codeRefusedText(item, en), "The code was not taken: file names that differ only in case");
+  const { files, more } = codeRefused(item, zh);
+  assert.deepEqual(files, ["Case.txt ↔ case.txt", 'a "b" ↔ A "b"']);
+  assert.equal(more, 3);
+  const two = CASE.replace(/"Case[^]*$/, '"\\u{e9}" and "e\\u{301}" (the same name in two Unicode normalizations)');
+  assert.equal(codeRefusedText(ticket({ code_refused: two }), zh), "代码没能取回：文件名只有 Unicode 写法不同");
+  assert.deepEqual(codeRefused(ticket({ code_refused: two }), zh).files, ["é ↔ e\u0301"]);
+  for (const [said, why] of [
+    ['Submodules are not supported when a ticket runs on another machine: "lib"', "包含子模块"],
+    ["Commit 12 does not build on 34, the commit the work started from", "没有接在之前的提交后面"],
+    ["HEAD is at 12 there, without the commits of 34 that were reported before", "没有接在之前的提交后面"],
+    ["The code bundle is 80.0 MiB (83886080 bytes); the limit is 64.0 MiB", "超过大小上限"],
+    ["The code bundle is at least 80.0 MiB (83886080 bytes); the limit is 64.0 MiB", "超过大小上限"],
+  ])
+    assert.equal(codeRefusedText(ticket({ code_refused: said }), zh), `代码没能取回：${why}`);
+  // Of words not known here only the kind is said, and they are kept to unfold.
+  const odd = ticket({ code_refused: "Something else" });
+  assert.equal(codeRefusedText(odd, zh), "代码没能取回");
+  assert.equal(codeRefused(odd, zh).original, "Something else");
+  assert.equal(codeRefusedText(ticket({}), zh), "");
+  assert.equal(codeRefusedText({ ...item, stage: "delivered" }, zh), "");
 });
 
 test("an approval there is one line that says where, said once", () => {

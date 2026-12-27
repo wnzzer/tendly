@@ -41,6 +41,8 @@ import {
 } from "./orchestrator";
 import { ticketExecutor } from "./ticket-executor";
 import {
+  codeRefused,
+  codeRefusedText,
   isRemoteTicket,
   keptText,
   lastHeard,
@@ -179,7 +181,7 @@ function save() {
 // What the sections show: all of it read from the ticket, none of it editable here.
 const status = computed(() => ticketStatus(props.ticket));
 const statusLabel = computed(() => ticketStatusText(props.ticket, t, props.now));
-const minutesSince = (time: string) => String(Math.max(0, Math.floor((props.now - Date.parse(time)) / 60000)));
+const minutesSince = (time: string) => Math.max(0, Math.floor((props.now - Date.parse(time)) / 60000));
 const executor = computed(() => ticketExecutor(props.ticket, props.profiles, t));
 const conditions = computed(() => acceptanceSummary(props.ticket.acceptance));
 const acceptance = computed(() => ticketAcceptanceActions(props.ticket));
@@ -272,6 +274,7 @@ const there = computed(() => {
     /** What a client said when it stopped is shown whole; of the machine, what is known has words here. */
     itsWords: kind === "failed",
     code: ticket.deliverable !== "conclusion",
+    refused: codeRefused(ticket, t),
   };
 });
 /** One quiet list of label and value; what is empty is left out. */
@@ -471,7 +474,11 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
         <span :class="['td-st', status.tone]">{{ statusLabel }}</span>
         <span class="td-ago">
           <template v-if="ticket.last_progress_at && !ticket.watchdog_warning">
-            {{ t("Last progress {n} min ago", { n: minutesSince(ticket.last_progress_at) }) }}
+            {{
+              minutesSince(ticket.last_progress_at)
+                ? t("Last progress {n} min ago", { n: String(minutesSince(ticket.last_progress_at)) })
+                : t("Last progress just now")
+            }}
           </template>
           <template v-else>{{ since(ticket.last_report?.created_at ?? ticket.updated_at, now) }}</template>
         </span>
@@ -541,6 +548,21 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
             <p v-if="there.detail && there.itsWords" class="td-there-note td-there-detail">{{ there.detail }}</p>
             <MachineProblem v-else-if="there.detail" class="td-there-note td-there-detail" :problem="there.detail" />
           </dd>
+          <template v-if="there.refused">
+            <dt>{{ t("Code") }}</dt>
+            <dd data-code-refused>
+              {{ codeRefusedText(ticket, t) }}
+              <ul v-if="there.refused.files.length" class="td-there-files">
+                <li v-for="file in there.refused.files" :key="file">{{ file }}</li>
+                <li v-if="there.refused.more">{{ t("and {n} more", { n: String(there.refused.more) }) }}</li>
+              </ul>
+              <p class="td-there-note">{{ t("Its worker was told what to put right.") }}</p>
+              <details v-if="!there.refused.why" class="td-there-note">
+                <summary>{{ t("Original message") }}</summary>
+                {{ there.refused.original }}
+              </details>
+            </dd>
+          </template>
           <template v-if="there.workspace">
             <dt>{{ t("Workspace there") }}</dt>
             <dd>
@@ -1052,6 +1074,12 @@ h3 span {
 .td-there-note {
   font-size: var(--text-xs);
   white-space: pre-line;
+}
+.td-there-files {
+  margin: 2px 0;
+  padding: 0;
+  list-style: none;
+  font: var(--text-xs) / 1.6 var(--mono);
 }
 /* A quiet button has no edge to line up by: its words do, with the values above it. */
 .td-there-open {

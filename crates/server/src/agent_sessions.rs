@@ -142,40 +142,6 @@ async fn abandon(state: &AppState, id: SessionId, why: &str) {
     }
 }
 
-/// Lets a test act between a session being bound to its ticket and its task.
-#[cfg(test)]
-pub(crate) mod before_task {
-    use std::{collections::HashMap, path::PathBuf, sync::Arc, sync::Mutex};
-    use tokio::sync::{Semaphore, oneshot};
-
-    type Held = (oneshot::Sender<uuid::Uuid>, Arc<Semaphore>);
-    static HELD: Mutex<Option<HashMap<PathBuf, Held>>> = Mutex::new(None);
-
-    /// Hold the next start under this state directory: the receiver says which
-    /// session it is, and a permit lets it go on.
-    pub(crate) fn hold(state: &crate::AppState) -> (oneshot::Receiver<uuid::Uuid>, Arc<Semaphore>) {
-        let (reached, there) = oneshot::channel();
-        let go = Arc::new(Semaphore::new(0));
-        HELD.lock()
-            .unwrap()
-            .get_or_insert_default()
-            .insert(state.state_dir.clone(), (reached, go.clone()));
-        (there, go)
-    }
-
-    pub(super) async fn reached(state: &crate::AppState, id: uuid::Uuid) {
-        let held = HELD
-            .lock()
-            .unwrap()
-            .as_mut()
-            .and_then(|held| held.remove(&state.state_dir));
-        if let Some((reached, go)) = held {
-            let _ = reached.send(id);
-            let _ = go.acquire().await;
-        }
-    }
-}
-
 pub(crate) fn starting(id: SessionId) -> bool {
     STARTING
         .lock()
@@ -1297,4 +1263,38 @@ async fn handoff(
         crate::conversations::RestartRequester::Itself,
     )
     .await
+}
+
+/// Lets a test act between a session being bound to its ticket and its task.
+#[cfg(test)]
+pub(crate) mod before_task {
+    use std::{collections::HashMap, path::PathBuf, sync::Arc, sync::Mutex};
+    use tokio::sync::{Semaphore, oneshot};
+
+    type Held = (oneshot::Sender<uuid::Uuid>, Arc<Semaphore>);
+    static HELD: Mutex<Option<HashMap<PathBuf, Held>>> = Mutex::new(None);
+
+    /// Hold the next start under this state directory: the receiver says which
+    /// session it is, and a permit lets it go on.
+    pub(crate) fn hold(state: &crate::AppState) -> (oneshot::Receiver<uuid::Uuid>, Arc<Semaphore>) {
+        let (reached, there) = oneshot::channel();
+        let go = Arc::new(Semaphore::new(0));
+        HELD.lock()
+            .unwrap()
+            .get_or_insert_default()
+            .insert(state.state_dir.clone(), (reached, go.clone()));
+        (there, go)
+    }
+
+    pub(super) async fn reached(state: &crate::AppState, id: uuid::Uuid) {
+        let held = HELD
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|held| held.remove(&state.state_dir));
+        if let Some((reached, go)) = held {
+            let _ = reached.send(id);
+            let _ = go.acquire().await;
+        }
+    }
 }

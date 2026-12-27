@@ -8,6 +8,31 @@ const ENDPOINT_REFUSED =
 const REFUSED =
   /^Endpoint (.+?) cannot be used: (.+)\. Choose another endpoint, or fix it in Settings → Endpoint profiles\.$/;
 
+/** Other fixed sentences of the server with a machine's name, or what that said, inside. */
+const NAMED: readonly (readonly [RegExp, string])[] = [
+  [
+    /^This worktree belongs to a ticket from (?<machine>.+), which has not taken the result yet\. Cancel the ticket there, or unpair that machine in Settings → Machines; then this can be cleaned up\.$/,
+    "This worktree belongs to a ticket from {machine}, which has not taken the result yet. Cancel the ticket there, or unpair that machine in Settings → Machines; then this can be cleaned up.",
+  ],
+  [
+    /^This branch belongs to a ticket from (?<machine>.+), which has not taken the result yet\. Cancel the ticket there, or unpair that machine in Settings → Machines; then this can be cleaned up\.$/,
+    "This branch belongs to a ticket from {machine}, which has not taken the result yet. Cancel the ticket there, or unpair that machine in Settings → Machines; then this can be cleaned up.",
+  ],
+  [
+    /^Contact with (?<machine>.+) is lost, so the run there cannot be gone on with\. Restart the ticket, or cancel it\.$/,
+    "Contact with {machine} is lost, so the run there cannot be gone on with. Restart the ticket, or cancel it.",
+  ],
+  [
+    /^(?<machine>.+?): (?<why>.*) Put that right first, or restart the ticket elsewhere\.$/,
+    "{machine}: {why} Put that right first, or restart the ticket elsewhere.",
+  ],
+  [/^The ticket's run on (?<machine>.+) is not going on now\.$/, "The ticket's run on {machine} is not going on now."],
+  [
+    /^The worker's session was deleted on (?<machine>.+), so there is nothing to go on with\. Restart the ticket, or cancel it\.$/,
+    "The worker's session was deleted on {machine}, so there is nothing to go on with. Restart the ticket, or cancel it.",
+  ],
+];
+
 /** The part after the server's own "…：" is what a client said, so it is looked up on its own. */
 function line(text: string, t: Translate): string {
   const known = t(text.trim());
@@ -19,6 +44,13 @@ function line(text: string, t: Translate): string {
     return t(ENDPOINT_REFUSED)
       .replace("{endpoint}", () => refused[1]!)
       .replace("{reason}", () => line(refused[2]!, t));
+  for (const [pattern, key] of NAMED) {
+    const named = pattern.exec(text.trim())?.groups;
+    if (named && t(key) !== key)
+      return t(key).replace(/\{(\w+)\}/g, (_, name: string) =>
+        name === "why" ? line(named[name]!, t) : (named[name] ?? ""),
+      );
+  }
   const at = text.indexOf("：");
   return at < 0 ? text : text.slice(0, at + 1) + line(text.slice(at + 1).trim(), t);
 }

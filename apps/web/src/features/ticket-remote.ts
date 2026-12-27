@@ -53,6 +53,8 @@ export interface TicketRemote {
   head_there?: string | null;
   uncommitted?: number | null;
   fetch_error?: string | null;
+  /** Why the code of its last ready report was not taken. Its worker was told; stays until code is taken. */
+  code_refused?: string | null;
   reason?: string | null;
   last_activity_at?: string | null;
   last_reply?: string | null;
@@ -243,6 +245,61 @@ export function remoteDetail(remote: TicketRemote): string {
   if (kind === "fetch") return remote.fetch_error ?? "";
   if (kind === "failed") return remote.failure?.message ?? "";
   return "";
+}
+
+/** Why code was not taken, by the server's own sentence (crates/server/src/ticket_bundle.rs), whichever machine said it. */
+const CODE_REFUSED: readonly (readonly [RegExp, string])[] = [
+  [/names differ only in case/, "file names that differ only in case"],
+  [/^Submodules are not supported/, "it has submodules"],
+  [/^Git LFS files are not supported/, "it has Git LFS files"],
+  [/^Some file names are not valid UTF-8/, "file names that are not valid UTF-8"],
+  [/^The code bundle is (?:at least|too large|[\d.]+ MiB)/, "it is too large"],
+  [/failed Git's object check/, "it did not pass Git's check"],
+  [
+    /does not build on|without the commits of|that this one does not build on/,
+    "it does not build on the commits it had before",
+  ],
+];
+const TWO_NORMALIZATIONS = " (the same name in two Unicode normalizations)";
+/** As Rust quotes a name; \u{…} is what shows no letter of its own. */
+const QUOTED = /"((?:[^"\\]|\\.)*)"/g;
+const unquoted = (name: string) =>
+  name.replace(/\\(?:u\{([0-9a-f]+)\}|(.))/g, (_, code?: string, char?: string) =>
+    code ? String.fromCodePoint(parseInt(code, 16)) : ({ n: "\n", t: "\t", r: "\r" }[char!] ?? char!),
+  );
+
+export interface CodeRefused {
+  /** Undefined where its words are not known here. */
+  why?: string;
+  /** The files it is about, those that clash on one line. */
+  files: string[];
+  /** The server names only the first of them. */
+  more: number;
+  original: string;
+}
+export function codeRefused(
+  ticket: Pick<Ticket, "stage" | "machine" | "remote">,
+  t: Translate,
+): CodeRefused | undefined {
+  const original = ticket.machine && ticket.stage === "running" ? ticket.remote?.code_refused?.trim() : "";
+  if (!original) return undefined;
+  const key = CODE_REFUSED.find(([pattern]) => pattern.test(original))?.[1];
+  const names = [...original.matchAll(QUOTED)].map(found => unquoted(found[1]!));
+  const clash = key === CODE_REFUSED[0]![1];
+  const pairs = clash ? names.flatMap((name, at) => (at % 2 ? [`${names[at - 1]} ↔ ${name}`] : [])) : names;
+  const alike = clash && original.split(TWO_NORMALIZATIONS).length - 1 === pairs.length;
+  return {
+    why: alike ? t("file names that differ only in how Unicode writes them") : key && t(key),
+    files: key ? pairs : [],
+    more: key ? Number(/ and (\d+) more$/.exec(original)?.[1] ?? 0) : 0,
+    original,
+  };
+}
+/** The same in one line. */
+export function codeRefusedText(ticket: Pick<Ticket, "stage" | "machine" | "remote">, t: Translate): string {
+  const refused = codeRefused(ticket, t);
+  if (!refused) return "";
+  return refused.why ? t("The code was not taken: {why}", { why: refused.why }) : t("The code was not taken");
 }
 
 /** The line under its row: only what is out of the ordinary, and where an approval is decided. */

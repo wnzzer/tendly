@@ -42,18 +42,26 @@ test('an interrupted ticket goes on when the person says so, and not before', as
     await actions.getByRole('button', { name: '继续', exact: true }).waitFor();
     assert.ok(await actions.getByRole('button', { name: '重派…' }).isEnabled());
     await shoot(page, `interrupted-${size}-${colorScheme}`);
+    await page.context().close();
   }
   assert.equal(await told(), 0, 'nothing goes on by itself');
 
-  const page = await openPanel(t, rig);
-  const actions = (await openTicket(page, id)).locator('[data-remote-actions]');
-  // The first try fails and says why; the second is held for a moment.
+  // The first try fails and says why, in the page's language; the second is held for a moment.
   const path = `**/api/orchestrator/tickets/${id}/continue`;
-  await page.route(path, route => route.fulfill({ status: 409, json: { error: 'The ticket changed; look at it again' } }));
-  const go = actions.getByRole('button', { name: '继续', exact: true });
-  await go.click();
-  await page.locator('dialog.ticket-details[open]').getByText('The ticket changed; look at it again').or(page.locator('dialog.ticket-details[open] [role="alert"]')).first().waitFor();
-  await shoot(page, 'continue-failed-desktop-light');
+  let page, actions, go;
+  for (const size of ['phone-390', 'desktop']) {
+    await page?.context().close();
+    page = await openPanel(t, rig, SIZES[size]);
+    actions = (await openTicket(page, id)).locator('[data-remote-actions]');
+    await page.route(path, route => route.fulfill({ status: 409, json: { error: 'How the run stands changes just now. Look at the ticket again.' } }));
+    go = actions.getByRole('button', { name: '继续', exact: true });
+    await go.click();
+    const refusal = page.locator('dialog.ticket-details[open] .inline-error[role="alert"]');
+    await refusal.waitFor();
+    assert.equal((await refusal.innerText()).trim(), '工单的状态刚刚变了，请看一眼最新状态再操作。');
+    await refusal.scrollIntoViewIfNeeded();
+    await shoot(page, `continue-failed-${size}-light`);
+  }
   await page.unroute(path);
   let asked = 0, let_go;
   const held = new Promise(done => { let_go = done; });
@@ -151,6 +159,37 @@ test('a ticket cancelled while its machine is away is cancelled there once it is
   await rig.there.up();
   await until(() => !existsSync(worker.checkout_path), 90000, 'its worktree there to go');
   assert.ok(!['running', 'starting'].includes((await rig.theirs.api(`/sessions/${worker.id}`)).status));
+});
+
+test('code that cannot be taken says why on the row, and which files in the details', async t => {
+  await rig.plan('Case');
+  const worker = await rig.worker('Case', 'finished');
+  // Both names in one commit, also where the disk keeps only one of them.
+  const there = worker.checkout_path;
+  await commit(there, 'Case.txt');
+  const blob = git(there, 'rev-parse', 'HEAD:Case.txt');
+  git(there, 'config', 'core.ignorecase', 'false');
+  git(there, 'update-index', '--add', '--cacheinfo', `100644,${blob},case.txt`);
+  git(there, '-c', 'user.name=e2e', '-c', 'user.email=e2e@example.invalid', 'commit', '-qm', 'Add case.txt');
+  await rig.tool(rig.theirs.api, worker.id, 'tendly_report', { state: 'ready', summary: 'Both are there' });
+  // Told so, it only ends its turn.
+  await rig.settled('Case', item => item.remote.code_refused && item.remote.status === 'finished' && item.stall, 'to be refused and rest', 60000);
+  const { id } = await rig.find('Case');
+  for (const [size, options] of Object.entries(SIZES)) {
+    const page = await openPanel(t, rig, options);
+    const note = page.locator(`.orch-drawer [data-ticket="${id}"] + .tr-note`);
+    await note.waitFor();
+    assert.match(await note.innerText(), /^代码没能取回：文件名只有大小写不同/);
+    await note.scrollIntoViewIfNeeded();
+    await shoot(page, `code-refused-row-${size}`);
+    const dialog = await openTicket(page, id), why = dialog.locator('[data-code-refused]');
+    assert.match(await why.innerText(), /代码没能取回：文件名只有大小写不同\s+Case\.txt ↔ case\.txt/);
+    assert.match(await dialog.locator('.td-ago').innerText(), /最后进展：刚刚|最后进展 [1-9]\d* 分钟前/);
+    await why.scrollIntoViewIfNeeded();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    await shoot(page, `code-refused-details-${size}`);
+  }
+  await rig.mine.api(`/orchestrator/tickets/${id}/cancel`, {});
 });
 
 /** Handed over there and waiting to be accepted by the person here. */
