@@ -2067,6 +2067,48 @@ pub(crate) async fn keeps(state: &AppState, path: &str) -> std::result::Result<b
         .any(|run| run.worktree.as_deref() == Some(path) && awaited(state, run)))
 }
 
+/// Refuse to take away by hand the worktree of a run whose result was not
+/// confirmed. Call it with `operations` held.
+pub(crate) async fn refuse_kept_worktree(
+    state: &AppState,
+    path: &str,
+) -> std::result::Result<(), ApiError> {
+    let runs = db(state, |store| store.uncleaned_remote_runs()).await?;
+    match runs
+        .iter()
+        .find(|run| run.worktree.as_deref() == Some(path) && awaited(state, run))
+    {
+        Some(run) => Err(not_fetched(state, run, "worktree")),
+        None => Ok(()),
+    }
+}
+
+/// The same for the branch a run works on, which goes with its worktree.
+pub(crate) async fn refuse_kept_branch(
+    state: &AppState,
+    repo: &FsPath,
+    branch: &str,
+) -> std::result::Result<(), ApiError> {
+    let runs = db(state, |store| store.uncleaned_remote_runs()).await?;
+    for run in runs {
+        if branch_of(run.id) == branch
+            && awaited(state, &run)
+            && crate::remote_dispatch::same_repository(state, run.workspace_id, repo).await?
+        {
+            return Err(not_fetched(state, &run, "branch"));
+        }
+    }
+    Ok(())
+}
+
+fn not_fetched(state: &AppState, run: &RemoteRun, what: &str) -> ApiError {
+    let name = state.peers.name_of(run.peer_id);
+    let name = name.unwrap_or_else(|| "another machine".to_owned());
+    ApiError::conflict(format!(
+        "This {what} belongs to a ticket from {name}, which has not taken the result yet. Cancel the ticket there, or unpair that machine in Settings → Machines; then this can be cleaned up."
+    ))
+}
+
 /// Whether a session's run still waits to be confirmed by a machine that can.
 pub(crate) async fn keeps_session(
     state: &AppState,

@@ -599,15 +599,24 @@ pub(super) async fn start(state: &AppState, row: &mut RemoteDispatch) -> Result<
     if !asked_before {
         // Sending the code may have taken a while. Whoever ends the ticket
         // after this finds a run that was asked for, and it is ended there.
-        let _change = CHANGES.lock().await;
-        let wanted = ticket_of(state, row.ticket_id)
-            .await?
-            .is_some_and(|ticket| {
-                ticket.stage == TicketStage::Running
-                    && ticket.session_id == Some(row.session_id)
-                    && ticket.machine == Some(row.machine_id)
-            });
-        if !wanted {
+        let change = CHANGES.lock().await;
+        let wanted = ticket_of(state, row.ticket_id).await?.filter(|ticket| {
+            ticket.stage == TicketStage::Running
+                && ticket.session_id == Some(row.session_id)
+                && ticket.machine == Some(row.machine_id)
+        });
+        // Its tier may have risen meanwhile. It is held in the queue as one
+        // that was never sent out, and the run waits under its id. What was
+        // asked for once goes on whatever its tier becomes.
+        if let Some(why) = wanted
+            .as_ref()
+            .and_then(crate::orchestrator::machine_refusal)
+        {
+            drop(change);
+            requeue(state, row.ticket_id, row.session_id).await?;
+            return Ok(Placed::Held(why));
+        }
+        if wanted.is_none() {
             row.state = RemoteDispatchState::Closing;
             save(state, row).await?;
             look_at(row.run_id);

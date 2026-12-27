@@ -112,6 +112,11 @@ pub(super) fn heard(row: &mut RemoteDispatch, mut view: Value) -> bool {
         if row.view["late"] == true {
             view.insert("late".into(), json!(true));
         }
+        // Not that machine's to say.
+        view.remove(CODE_REFUSED);
+        if row.view[CODE_REFUSED].is_string() {
+            view.insert(CODE_REFUSED.into(), row.view[CODE_REFUSED].clone());
+        }
     }
     let news = |key: &str| row.view[key] != view[key];
     let changed = row.lost
@@ -731,6 +736,7 @@ async fn take_ready(state: &AppState, row: &mut RemoteDispatch, report: Taken) -
             Collected::Unusable(why) => {
                 send_back(state, row, id, &why).await?;
                 row.fetch_error = None;
+                row.view[CODE_REFUSED] = json!(why);
                 only = format!(
                     "It said that it is ready, but its code was not taken: {why}\nThe worker was told."
                 );
@@ -749,6 +755,7 @@ async fn take_ready(state: &AppState, row: &mut RemoteDispatch, report: Taken) -
             // ticket from being delivered with it.
             report.store(state, row, head).await?;
             row.fetch_error = None;
+            row.view[CODE_REFUSED] = Value::Null;
             save(state, row).await?;
             let ready = scheduler::ready_transition(state, row.session_id, &paths).await?;
             drop(change);

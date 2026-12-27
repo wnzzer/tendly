@@ -487,12 +487,48 @@ pub(crate) async fn reachable(state: &AppState, session: SessionId) -> Result<bo
     .is_some_and(|row| row.state == RemoteDispatchState::Running))
 }
 
+/// Whether the person may put away what a run brings its result to although it
+/// is not over: nothing goes on there with it, and commits that still come go
+/// onto a branch of their own when these are gone (`follow::keep_late`). A
+/// queued ticket still has the worktree its next worker starts from.
+fn let_go(row: &RemoteDispatch, ticket: Option<&Ticket>) -> bool {
+    ticket.is_none_or(|ticket| {
+        ticket.stage == TicketStage::Cancelled
+            || (recover::superseded(row, ticket)
+                && !(ticket.stage == TicketStage::Queued
+                    && ticket.session_id == Some(row.session_id)))
+    })
+}
+
+/// The runs that are not over; `by_hand` without those that do not keep the
+/// person from cleaning up.
+fn holding(
+    store: &tendly_persistence::Store,
+    by_hand: bool,
+) -> std::result::Result<Vec<RemoteDispatch>, tendly_persistence::DbError> {
+    let mut rows = store.open_remote_dispatches()?;
+    if by_hand {
+        let mut held = Vec::with_capacity(rows.len());
+        for row in rows {
+            if !let_go(&row, store.ticket(row.ticket_id)?.as_ref()) {
+                held.push(row);
+            }
+        }
+        rows = held;
+    }
+    Ok(rows)
+}
+
 /// Whether a run still needs its local worktree: its code may be fetched yet.
+/// For what is cleaned up by itself, which waits until the run is over.
 pub(crate) async fn keeps(state: &AppState, path: &str) -> Result<bool> {
+    keeps_worktree(state, path, false).await
+}
+
+async fn keeps_worktree(state: &AppState, path: &str, by_hand: bool) -> Result<bool> {
     let path = path.to_owned();
     db(state, move |store| {
-        let mut stand_ins: Vec<SessionId> = store
-            .open_remote_dispatches()?
+        let mut stand_ins: Vec<SessionId> = holding(store, by_hand)?
             .into_iter()
             .map(|row| row.session_id)
             .collect();
@@ -518,35 +554,49 @@ pub(crate) async fn keeps(state: &AppState, path: &str) -> Result<bool> {
 }
 
 /// Whether the result of a run that is not over goes to this branch of the
-/// repository at `repo`.
+/// repository at `repo`. For what is cleaned up by itself, as [`keeps`].
 pub(crate) async fn keeps_branch(
     state: &AppState,
     repo: &std::path::Path,
     branch: &str,
 ) -> Result<bool> {
-    let rows = db(state, |store| store.open_remote_dispatches()).await?;
-    let mut here = None;
+    branch_kept(state, repo, branch, false).await
+}
+
+async fn branch_kept(
+    state: &AppState,
+    repo: &std::path::Path,
+    branch: &str,
+    by_hand: bool,
+) -> Result<bool> {
+    let rows = db(state, move |store| holding(store, by_hand)).await?;
     for row in rows.iter().filter(|row| row.branch == branch) {
-        // Another workspace may be the same repository, or have a branch of
-        // the same name in another one.
-        let Ok(root) = crate::root(state, row.workspace_id).await else {
-            continue;
-        };
-        if here.is_none() {
-            here = Some(crate::ticket_bundle::common_dir(repo).await?);
-        }
-        if here.as_ref() == Some(&crate::ticket_bundle::common_dir(&root).await?) {
+        if same_repository(state, row.workspace_id, repo).await? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
+/// Whether a workspace is in the repository at `repo`. Another workspace may be
+/// the same one, or have a branch of the same name in another one.
+pub(crate) async fn same_repository(
+    state: &AppState,
+    workspace: tendly_domain::WorkspaceId,
+    repo: &std::path::Path,
+) -> Result<bool> {
+    let Ok(root) = crate::root(state, workspace).await else {
+        return Ok(false);
+    };
+    let common = crate::ticket_bundle::common_dir;
+    Ok(common(repo).await? == common(&root).await?)
+}
+
 /// Refuse to take away the worktree a run's result goes to. Nothing here shows
 /// that its worker is at work: the stand-in never runs. Call it with
 /// `operations` held.
 pub(crate) async fn refuse_kept_worktree(state: &AppState, path: &str) -> Result<()> {
-    if keeps(state, path).await? {
+    if keeps_worktree(state, path, true).await? {
         return Err(ApiError::conflict(WORKTREE_KEPT));
     }
     Ok(())
@@ -558,15 +608,15 @@ pub(crate) async fn refuse_kept_branch(
     repo: &std::path::Path,
     branch: &str,
 ) -> Result<()> {
-    if keeps_branch(state, repo, branch).await? {
+    if branch_kept(state, repo, branch, true).await? {
         return Err(ApiError::conflict(BRANCH_KEPT));
     }
     Ok(())
 }
 
-pub(crate) const WORKTREE_KEPT: &str = "The result of a ticket on another machine goes to this worktree, and that machine has not finished and cleaned up yet. Cancel the ticket, or wait until it is over there.";
+pub(crate) const WORKTREE_KEPT: &str = "The result of a ticket on another machine goes to this worktree, and that machine has not finished and cleaned up yet. Cancel the ticket, wait until it is over there, or unpair that machine; then this can be cleaned up.";
 
-const BRANCH_KEPT: &str = "The result of a ticket on another machine goes to this branch, and that machine has not finished and cleaned up yet. Cancel the ticket, or wait until it is over there.";
+const BRANCH_KEPT: &str = "The result of a ticket on another machine goes to this branch, and that machine has not finished and cleaned up yet. Cancel the ticket, wait until it is over there, or unpair that machine; then this can be cleaned up.";
 
 /// Whether the ticket's branch has commits of its run whose report is not in the
 /// ledger: something came in between when they were brought in (`take_ready`).
@@ -643,6 +693,22 @@ pub(crate) async fn running(state: &AppState) -> Result<HashMap<Uuid, usize>> {
     Ok(running)
 }
 
+/// Marks in a run's view why the code of its last ready report was not taken.
+/// It is this machine's own and stays until code is taken (`follow::heard`).
+const CODE_REFUSED: &str = "code_refused";
+
+/// Why a run's code was not taken, while nothing more pressing is to be said of
+/// it: its worker is on it, or ended its turn without handing over again.
+fn code_refused(row: &RemoteDispatch) -> Option<&str> {
+    let resting = matches!(row.status.as_deref(), Some("running" | "finished"));
+    (row.state == RemoteDispatchState::Running
+        && !row.lost
+        && resting
+        && !row.view["failure"].is_object())
+    .then(|| row.view[CODE_REFUSED].as_str())
+    .flatten()
+}
+
 /// How a run stands, in a sentence.
 fn said(row: &RemoteDispatch, messages: &[DispatchMessage]) -> String {
     let name = &row.machine_name;
@@ -685,6 +751,9 @@ fn said(row: &RemoteDispatch, messages: &[DispatchMessage]) -> String {
     }
     if recover::going_on(messages) {
         return format!("Going on with the work on {name}: the message is on its way");
+    }
+    if let Some(why) = code_refused(row) {
+        return format!("The code from {name} was not taken: {why}. Its worker was told.");
     }
     let interrupted = row.status.as_deref() == Some("interrupted");
     if !interrupted && let Some(message) = recover::undecided(messages).last() {
@@ -797,6 +866,7 @@ pub(crate) async fn view(state: &AppState, ticket: &Ticket) -> Result<Option<Val
         "head": row.head,
         "head_there": row.view["head"],
         "fetch_error": row.fetch_error,
+        "code_refused": code_refused(&row),
         "reason": row.view["reason"],
         "last_turn": row.view["last_turn"],
         "last_activity_at": row.view["last_activity_at"],

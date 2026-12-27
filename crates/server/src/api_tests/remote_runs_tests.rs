@@ -1228,6 +1228,66 @@ async fn unpairing_stops_what_that_machine_left_and_leaves_the_rest_to_the_perso
 }
 
 #[tokio::test]
+async fn what_was_not_taken_yet_is_put_away_by_hand_only_once_unpaired() {
+    let rig = Rig::new(peers::Grant::Spawn).await;
+    let (run, session, _) = rig.finished("result").await;
+    let tree = rig.worktree(run);
+    let repo = rig.there.path.join("repo");
+    let branch = crate::remote_runs::branch_of(run);
+    let peer = rig.there.state.peers.list()[0].clone();
+    let confirm = crate::worktree_cleanup::confirmation(tree.to_str().unwrap())
+        .await
+        .unwrap();
+    let git_url = format!("/api/workspaces/{}/git", rig.workspace);
+    let task = format!("/api/sessions/{session}/task");
+    let close = json!({ "discard": true, "confirm": confirm });
+    let remove = json!({ "path": tree, "confirm": confirm });
+    let tries = [
+        (format!("{task}/merge"), json!({ "confirm": confirm })),
+        (format!("{task}/close"), close.clone()),
+        (format!("{git_url}/worktrees/remove"), remove.clone()),
+        (
+            format!("{git_url}/branches/rename"),
+            json!({ "from": branch, "to": "mine" }),
+        ),
+        (
+            format!("{git_url}/branches/delete"),
+            json!({ "branch": branch, "force": true }),
+        ),
+    ];
+    for (url, body) in &tries {
+        let (status, said) = rig.local("POST", url, body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{url}: {said}");
+        let why = said["error"].as_str().unwrap();
+        for part in [&*peer.name, "Cancel the ticket there", "unpair"] {
+            assert!(why.contains(part), "{url}: {why}");
+        }
+    }
+    assert!(tree.exists());
+    assert_ne!(git(&repo, &["branch", "--list", &branch]), "");
+    // Another branch and worktree are the person's as before.
+    git(&repo, &["branch", "other"]);
+    let (status, said) = rig
+        .local(
+            "POST",
+            &format!("{git_url}/branches/delete"),
+            json!({ "branch": "other", "force": true }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+
+    let (status, _) = rig
+        .local("DELETE", &format!("/api/peers/{}", peer.id), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, said) = rig.local("POST", &tries[1].0, close).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    assert!(!tree.exists());
+    assert_eq!(git(&repo, &["branch", "--list", &branch]), "");
+    rig.end().await;
+}
+
+#[tokio::test]
 async fn a_worktree_that_is_not_the_runs_own_is_never_deleted() {
     let rig = Rig::new(peers::Grant::Spawn).await;
     let repo = rig.there.path.join("repo");

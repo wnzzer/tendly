@@ -575,6 +575,7 @@ async fn rename_branch(
     let _guard = state.operations.lock().await;
     let repo = root(&state, id).await?;
     crate::remote_dispatch::refuse_kept_branch(&state, &repo, input.from.trim()).await?;
+    crate::remote_runs::refuse_kept_branch(&state, &repo, input.from.trim()).await?;
     workspace_io::git_branch_rename(&repo, input.from.trim(), input.to.trim()).await?;
     let listed = workspace_io::git_branches(&repo).await?;
     refresh_labels(&state, id, &listed).await;
@@ -589,6 +590,7 @@ async fn delete_branch(
     let _guard = state.operations.lock().await;
     let repo = root(&state, id).await?;
     crate::remote_dispatch::refuse_kept_branch(&state, &repo, input.branch.trim()).await?;
+    crate::remote_runs::refuse_kept_branch(&state, &repo, input.branch.trim()).await?;
     workspace_io::git_branch_delete(&repo, input.branch.trim(), input.force).await?;
     Ok(Json(workspace_io::git_branches(&repo).await?))
 }
@@ -650,6 +652,7 @@ async fn claim(
     let _guard = state.operations.lock().await;
     crate::worktree_cleanup::unclaimed(path)?;
     crate::remote_dispatch::refuse_kept_worktree(state, path).await?;
+    crate::remote_runs::refuse_kept_worktree(state, path).await?;
     let bound = bound_to(state, id, path).await?;
     let running = running(state, &bound);
     if running > 0 {

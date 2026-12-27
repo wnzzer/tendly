@@ -190,9 +190,16 @@ impl Security {
     pub fn required(&self, via_tailnet: bool) -> bool {
         via_tailnet || self.token.is_some()
     }
-    /// This server as a process on the same machine reaches it.
+    /// This server as a process on the same machine reaches it. One bound to a
+    /// single address of the machine does not answer on loopback.
     pub fn local_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+        let bound = self.bound.to_canonical();
+        let at = if bound.is_unspecified() || bound.is_loopback() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            bound
+        };
+        format!("http://{}", SocketAddr::new(at, self.port))
     }
     /// Whether anything but this machine can connect here at all.
     pub fn listens_beyond_loopback(&self) -> bool {
@@ -580,6 +587,32 @@ mod tests {
 
     fn bound(port: u16) -> Security {
         Security::for_test(format!("127.0.0.1:{port}").parse().unwrap(), None)
+    }
+
+    /// A worker reports to the server where it listens, and what it sends there
+    /// is recognised as this server's own address and as nothing more.
+    #[test]
+    fn a_process_here_is_sent_to_the_address_that_was_bound() {
+        for (address, url) in [
+            ("127.0.0.1:28789", "http://127.0.0.1:28789"),
+            ("127.0.0.2:28789", "http://127.0.0.1:28789"),
+            ("[::1]:28789", "http://127.0.0.1:28789"),
+            ("0.0.0.0:28789", "http://127.0.0.1:28789"),
+            ("[::]:28789", "http://127.0.0.1:28789"),
+            ("192.168.0.254:28902", "http://192.168.0.254:28902"),
+            ("[::ffff:192.168.0.254]:28902", "http://192.168.0.254:28902"),
+            ("[fd00::12]:28902", "http://[fd00::12]:28902"),
+        ] {
+            let address: SocketAddr = address.parse().unwrap();
+            let security = Security::new(address, Some("secret".into())).unwrap();
+            assert_eq!(security.local_url(), url, "{address}");
+            let parsed = Url::parse(&url).unwrap();
+            let host = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
+            assert!(security.hosts.contains(host) || security.addressed_by_ip(host));
+            // Where it is reached from says nothing of who asks.
+            assert!(security.required(false));
+            assert!(!security.authenticated(&axum::http::HeaderMap::new(), false));
+        }
     }
 
     /// Reaching the workspace at the machine's own address must not require

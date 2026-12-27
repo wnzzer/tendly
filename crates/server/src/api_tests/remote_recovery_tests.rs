@@ -560,6 +560,129 @@ async fn remote_recovery_cancels_while_the_result_is_on_its_way() {
     rig.end().await;
 }
 
+/// A run whose machine is away for good, for all this one knows. Its worker
+/// commits something that is not here.
+async fn away_with_work(rig: &mut Rig) -> (Uuid, String) {
+    let run = rig.sent("A", "code", json!({ "task": STAYS })).await;
+    rig.stop_there().await;
+    rig.until("A", "cannot reach it", |view| {
+        view["remote"]["reachable"] == false
+    })
+    .await;
+    let head = commit(&rig.worktree(run), "feature.txt", "good\n");
+    (run, head)
+}
+
+impl Rig {
+    /// What was not here yet when its branch went is on a branch of its own.
+    async fn late_arrives(&mut self, run: Uuid, head: &str) {
+        self.back().await;
+        self.until("A", "ends the old run", |_| {
+            let runs = self.all_runs("A");
+            let row = runs.iter().find(|row| row.run_id == run).unwrap();
+            row.state == RemoteDispatchState::Closed
+        })
+        .await;
+        let repo = self.here.path.join("repo");
+        let late = format!("refs/heads/tendly/late-{run}");
+        assert_eq!(git(&repo, &["rev-parse", &late]), head);
+    }
+}
+
+#[tokio::test]
+async fn remote_recovery_lets_go_of_a_cancelled_tickets_worktree_while_the_machine_is_away() {
+    for way in ["merge", "close", "remove"] {
+        let mut rig = Rig::new().await;
+        let (run, head) = away_with_work(&mut rig).await;
+        let (session, branch) = (rig.stand_in("A").id, rig.row("A").branch);
+        let place = rig.here_worktree("A");
+        let confirm = rig.confirm("A").await;
+        let task = format!("/api/sessions/{session}/task/{way}");
+        let put_away = async |rig: &Rig| match way {
+            "merge" => call(rig.here.app(), "POST", &task, json!({ "confirm": confirm })).await,
+            "close" => {
+                let body = json!({ "discard": true, "confirm": confirm });
+                call(rig.here.app(), "POST", &task, body).await
+            }
+            _ => {
+                let body = json!({ "path": place, "confirm": confirm });
+                rig.git_call("A", "POST", "worktrees/remove", body).await
+            }
+        };
+        let (status, said) = put_away(&rig).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{way}: {said}");
+        assert!(error_of(&said).contains("unpair that machine"), "{said}");
+        rig.cancel("A").await;
+        // What cleans up by itself still leaves it alone.
+        let state = &rig.here.state;
+        assert!(
+            crate::remote_dispatch::keeps(state, &place)
+                .await
+                .is_ok_and(|kept| kept)
+        );
+        let (status, said) = put_away(&rig).await;
+        assert_eq!(status, StatusCode::OK, "{way}: {said}");
+        assert!(!PathBuf::from(&place).exists());
+        if way == "remove" {
+            let body = json!({ "branch": branch, "force": true });
+            let (status, said) = rig.git_call("A", "POST", "branches/delete", body).await;
+            assert_eq!(status, StatusCode::OK, "{said}");
+        }
+        rig.late_arrives(run, &head).await;
+        rig.end().await;
+    }
+}
+
+#[tokio::test]
+async fn remote_recovery_lets_go_of_the_worktree_once_another_worker_has_taken_over() {
+    let mut rig = on_disk().await;
+    let (run, head) = away_with_work(&mut rig).await;
+    let (old, branch) = (rig.stand_in("A").id, rig.row("A").branch);
+    let place = rig.here_worktree("A");
+    // Sent out anew it still waits: its next worker starts from that worktree.
+    rig.pause(true).await;
+    rig.restart_on("A", rig.anew()).await;
+    rig.assert_waits("A", old);
+    let body = json!({ "from": branch, "to": "mine" });
+    let (status, _) = rig
+        .git_call("A", "POST", "branches/rename", body.clone())
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    rig.pause(false).await;
+    rig.restart_on("A", rig.home()).await;
+    rig.stage("A", "running").await;
+    let new = rig.ticket("A").session_id.unwrap();
+    assert_ne!(new, old);
+    // From here on its own worker is all that holds it.
+    rig.here.state.chats.stop(new).await.unwrap();
+    let (status, said) = rig.git_call("A", "POST", "branches/rename", body).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    let body = json!({ "path": place, "confirm": rig.confirm("A").await });
+    let (status, said) = rig.git_call("A", "POST", "worktrees/remove", body).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    rig.late_arrives(run, &head).await;
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_recovery_lets_go_of_a_delivered_tickets_worktree_once_unpaired() {
+    let mut rig = Rig::new().await;
+    let run = rig.sent("A", "code", json!({})).await;
+    rig.still_arrives("A", run).await;
+    rig.stop_there().await;
+    rig.accept("A").await;
+    let path = format!("/api/sessions/{}/task/merge", rig.stand_in("A").id);
+    let body = json!({ "confirm": rig.confirm("A").await });
+    let (status, said) = call(rig.here.app(), "POST", &path, body.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    assert!(error_of(&said).contains("unpair that machine"), "{said}");
+    rig.unpair().await;
+    rig.closed("A").await;
+    let (status, said) = call(rig.here.app(), "POST", &path, body).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    rig.end().await;
+}
+
 // ---- Restarted.
 
 #[tokio::test]

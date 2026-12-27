@@ -109,8 +109,11 @@ fn locate() -> Upstream {
         .ok()
         .filter(|token| injected.is_some() && !token.is_empty())
         .or_else(crate::security::existing_token);
+    // What a session was given with its own token is Tendly on this machine,
+    // also where that is bound to one of the machine's other addresses.
+    let own = injected.is_some() && env::var_os("TENDLY_AGENT_TOKEN").is_some();
     Upstream {
-        client: client_for(&url),
+        client: client_for(&url, own),
         url,
         token,
     }
@@ -122,9 +125,9 @@ fn locate() -> Upstream {
 /// to read them, a request for Tendly on this machine would go to the proxy,
 /// fail, and leave the client without any of these tools. Tendly on this
 /// machine is never reached through a proxy.
-fn client_for(url: &str) -> reqwest::Client {
+fn client_for(url: &str, own: bool) -> reqwest::Client {
     let builder = reqwest::Client::builder();
-    let builder = if loopback(url) {
+    let builder = if own || loopback(url) {
         builder.no_proxy()
     } else {
         builder
@@ -378,7 +381,7 @@ mod tests {
             }
         });
         let upstream = Upstream {
-            client: client_for(&url),
+            client: client_for(&url, false),
             url,
             token: None,
         };
@@ -391,5 +394,38 @@ mod tests {
             list["result"]["tools"][0]["name"], "tendly_report",
             "{list}"
         );
+        // The same at an address of this machine that is not loopback, where it
+        // has one: only a session's own server is known to be this machine.
+        let Some(address) = own_address() else {
+            return;
+        };
+        let listener = std::net::TcpListener::bind((address, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0u8; 4096]);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+            }
+        });
+        let ask = |own| {
+            let request = client_for(&url, own).get(&url).send();
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(request)
+                .is_ok()
+        };
+        assert!(ask(true));
+        assert!(!ask(false), "anything else goes through the proxy");
+    }
+
+    /// The address this machine would reach others from. Nothing is sent.
+    fn own_address() -> Option<std::net::IpAddr> {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        socket.connect("192.0.2.1:9").ok()?;
+        let address = socket.local_addr().ok()?.ip();
+        (!address.is_loopback() && !address.is_unspecified()).then_some(address)
     }
 }

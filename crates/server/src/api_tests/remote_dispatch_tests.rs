@@ -1005,6 +1005,13 @@ async fn remote_dispatch_sends_rewritten_history_back_to_the_worker() {
     fs::write(worktree.join("feature.txt"), "good\n").unwrap();
     git(&worktree, &["commit", "-qa", "--amend", "-m", "Rewritten"]);
     rig.ready(run, "Second").await;
+    let refused = |view: &Value| view["remote"]["code_refused"].as_str().map(str::to_owned);
+    let view = rig
+        .until("A", "says why", |view| refused(view).is_some())
+        .await;
+    assert_eq!(view["remote"]["fetch_error"], Value::Null);
+    let said = view["remote"]["message"].as_str().unwrap();
+    assert!(said.contains("was not taken"), "{said}");
     rig.until_heard(run, "Your ready report was not accepted")
         .await;
     let view = rig.view("A").await;
@@ -1933,6 +1940,54 @@ async fn remote_dispatch_does_not_start_a_ticket_cancelled_while_its_code_was_se
     assert_eq!(view["stage"], "cancelled");
     assert_eq!(rig.asked("/start"), 0, "never asked for");
     assert_eq!(rig.runs(), 0);
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_dispatch_does_not_start_a_ticket_whose_tier_rose_while_its_code_was_sent() {
+    let mut rig = Rig::faulty().await;
+    commit(&rig.here.path.join("repo"), "mine", "only here\n");
+    let gate = rig.hold("PUT /bundle");
+    let input = rig.remote("A", "code", json!({}));
+    rig.approve(vec![input]).await;
+    Box::pin(crate::scheduler::pass(&rig.here.state)).await;
+    rig.until_asked("/bundle", 0).await;
+    let store = rig.here.state.store.clone();
+    let tier = |tier| {
+        let mut ticket = store.ticket(rig.ids["A"]).unwrap().unwrap();
+        ticket.risk_record = Some(tendly_domain::Risk {
+            tier,
+            ..ticket.risk()
+        });
+        store.update_ticket(&ticket).unwrap();
+    };
+    let before = rig.ticket("A").tier();
+    tier(tendly_domain::RiskTier::R2);
+    gate.add_permits(100);
+    let view = rig
+        .until("A", "is held back", |view| {
+            view["stage"] == "queued" && view["blocked"].is_string()
+        })
+        .await;
+    let why = view["blocked"].as_str().unwrap();
+    assert!(
+        why.contains("must be R0 or R1, and this one is R2"),
+        "{why}"
+    );
+    assert_eq!(rig.asked("/start"), 0, "never asked for");
+    assert_eq!(rig.runs(), 0);
+    rig.brain_told("cannot be sent to its machine").await;
+    rig.steps().await;
+    assert_eq!(rig.brain_heard("cannot be sent to its machine"), 1);
+    // It goes out as it would have once it may.
+    tier(before);
+    crate::scheduler::retry_now(rig.ids["A"]);
+    let run = rig.running("A").await;
+    assert_eq!(rig.runs(), 1);
+    // At work there, it stays there whatever its tier becomes.
+    tier(tendly_domain::RiskTier::R2);
+    rig.steps().await;
+    rig.still_arrives("A", run).await;
     rig.end().await;
 }
 
