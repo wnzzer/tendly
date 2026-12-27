@@ -344,6 +344,12 @@ export function machineHeld(text: string, t: Translate): string | undefined {
   return undefined;
 }
 
+/** The server's `at_work`: a worker that can be asked and is in its turn. */
+const atWork = (remote: TicketRemote) =>
+  remote.reachable &&
+  remote.state === "running" &&
+  ["starting", "running", "waiting_for_approval"].includes(remote.status);
+
 /** What the person can decide about a run that does not simply go on; undefined while nothing is theirs to decide. */
 export interface RemoteChoices {
   goOn: boolean;
@@ -363,7 +369,8 @@ export function remoteChoices(
     return held && again ? { goOn: false, resend: [], restart: true, cancel: true } : undefined;
   }
   const remote = ticket.remote;
-  if (ticket.stage !== "running" || !remote) return undefined;
+  const review = ticket.stage === "review";
+  if ((ticket.stage !== "running" && !review) || !remote) return undefined;
   const kind = remoteKind(remote);
   // That was decided: nothing more until it is known what came of it.
   if (kind === "continuing") return undefined;
@@ -371,13 +378,18 @@ export function remoteChoices(
   const cut = kind === "interrupted" || kind === "uncertain";
   // Out of reach it takes no message, whatever it did before.
   const told = cut && !!remote.can_continue;
+  // Nothing holds up a ticket that was handed over, so its rework says itself that it ended badly.
+  const ended =
+    ["failed", "cancelled", "start_failed"].includes(kind) || (kind === "undelivered" && !remote.messages?.waiting);
+  const stuck = review ? ended : !!ticket.stall && !ticket.stall.pending_failover && kind !== "away";
   const choices = {
     goOn: kind === "interrupted" && told,
     resend: cut ? (remote.messages?.uncertain ?? []) : [],
-    restart: gone || cut || (!!ticket.stall && !ticket.stall.pending_failover && kind !== "away"),
+    // In review the server takes it from no worker that is at work.
+    restart: (gone || cut || stuck) && !(review && atWork(remote)),
     cancel: gone,
   };
-  return choices.restart ? choices : undefined;
+  return choices.restart || choices.resend.length ? choices : undefined;
 }
 
 const short = (commit: string) => commit.slice(0, 10);

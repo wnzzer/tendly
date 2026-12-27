@@ -170,6 +170,35 @@ test("what can be decided follows how it stands, and an interruption comes befor
   assert.equal(ticketRowActions(ticket(all.interrupted), { session: false }).primary.id, "decide");
 });
 
+test("handed over, the same can be decided, but it is not taken from a worker at work", () => {
+  const lost = [{ message_id: "x", text: "Use tabs" }];
+  const review = (run, changes) => ticket(run, { stage: "review", activity: "idle", ...changes });
+  const choices = run => remoteChoices(review(run));
+  const none = { goOn: false, resend: [], restart: true, cancel: false };
+  assert.deepEqual(choices(all.lost), { ...none, cancel: true });
+  assert.deepEqual(choices(all.refused), { ...none, cancel: true });
+  assert.equal(choices(all.away), undefined);
+  assert.deepEqual(choices({ ...all.away, long_away: true }), { ...none, cancel: true });
+  assert.deepEqual(choices({ ...all.interrupted, can_continue: true }), { ...none, goOn: true });
+  assert.equal(choices(all.continuing), undefined);
+  // A message may be lost while its worker is at work, and after that.
+  const messages = { waiting: 0, taken: 0, uncertain: lost };
+  for (const status of ["starting", "running", "waiting_for_approval"])
+    assert.deepEqual(choices({ status, messages }), { ...none, restart: false, resend: lost }, status);
+  assert.deepEqual(choices({ status: "finished", messages }), { ...none, resend: lost });
+  // No stall is written down for a rework that ended badly.
+  for (const kind of ["failed", "cancelled", "start_failed", "undelivered"])
+    assert.deepEqual(choices(all[kind]), none, kind);
+  // That one is sent again by itself.
+  assert.equal(choices({ ...all.undelivered, messages: { ...messages, waiting: 1, uncertain: [] } }), undefined);
+  for (const kind of ["running", "approval", "question", "finished", "fetch", "closed"])
+    assert.equal(choices(all[kind]), undefined, kind);
+  // It can still be accepted from its row.
+  const actions = ticketRowActions(review(all.lost), { session: false });
+  assert.ok([actions.primary, ...actions.menu].some(action => action?.id === "decide"));
+  assert.equal(ticketAttention(review(all.lost)).kind, "ready");
+});
+
 test("sending it out anew says first what stays there", () => {
   const said = run => leftThere(ticket({ run_id: "r1", base: "b".repeat(40), ...run }), zh).join("\n");
   assert.match(said({}), /没有取回过提交/);

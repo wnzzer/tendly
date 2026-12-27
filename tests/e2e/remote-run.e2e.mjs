@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 import { until } from './harness.mjs';
-import { BUSY, startRig } from './remote-rig.mjs';
+import { BUSY, commit, startRig } from './remote-rig.mjs';
 
 let rig;
 before(async () => { rig = await startRig(); }, { timeout: 60000 });
@@ -23,12 +23,15 @@ test('a ticket for another machine runs there, and its code and report are judge
   assert.equal(planned.machine, rig.machine);
   const worker = await rig.worker('Export', 'finished');
   assert.ok(worker.checkout_path.startsWith(rig.there.home) || worker.checkout_path.includes('shop'), worker.checkout_path);
-  await rig.deliver(rig.theirs.api, worker);
+  // Its worktree there goes once this is delivered, so what it committed is read before that.
+  await commit(worker.checkout_path, 'total.txt');
+  const head = git(worker.checkout_path, 'rev-parse', 'HEAD');
+  await rig.tool(rig.theirs.api, worker.id, 'tendly_report', { state: 'ready', summary: 'The total is right' });
   await rig.settled('Export', item => item.stage === 'delivered', 'to pass its check here');
   const done = await rig.find('Export');
   assert.equal(done.acceptance[0].status, 'passed');
   assert.equal(git(rig.here.workspace, 'show', `${done.checkout_branch}:total.txt`), '42');
-  assert.equal(git(rig.here.workspace, 'rev-parse', done.checkout_branch), git(worker.checkout_path, 'rev-parse', 'HEAD'));
+  assert.equal(git(rig.here.workspace, 'rev-parse', done.checkout_branch), head);
   const { reports } = await rig.mine.api(`/sessions/${done.session_id}/reports`);
   assert.ok(reports.some(report => report.state === 'ready' && report.summary === 'The total is right'));
 });

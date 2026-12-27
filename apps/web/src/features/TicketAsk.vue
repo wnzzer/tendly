@@ -17,7 +17,10 @@ const { t } = useI18n();
 
 const ask = computed(() => {
   const report = props.ticket.last_report;
-  return report?.state === "waiting" && props.ticket.stage === "running" ? (report.ask ?? undefined) : undefined;
+  // What holds it up comes first: an answer would not reach its worker.
+  return report?.state === "waiting" && props.ticket.stage === "running" && !props.ticket.stall
+    ? (report.ask ?? undefined)
+    : undefined;
 });
 const answer = computed(() => ask.value?.answer ?? undefined);
 const check = computed(() => ask.value?.check ?? undefined);

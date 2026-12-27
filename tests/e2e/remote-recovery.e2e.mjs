@@ -1,7 +1,8 @@
 // What the person does when a ticket's machine fails under it, on two real
 // gateways: the one that works is killed as by a power cut and started again.
 // Its ticket says it was interrupted, and "Continue" or "Send out anew" in the
-// window takes it from there. Nothing in the server's answers is changed.
+// window takes it from there, also while it waits to be accepted. Last, the
+// pairing itself is ended. Nothing in the server's answers is changed.
 //
 // TENDLY_E2E_SHOTS=/some/dir also saves a picture of each step.
 import assert from 'node:assert/strict';
@@ -150,4 +151,82 @@ test('a ticket cancelled while its machine is away is cancelled there once it is
   await rig.there.up();
   await until(() => !existsSync(worker.checkout_path), 90000, 'its worktree there to go');
   assert.ok(!['running', 'starting'].includes((await rig.theirs.api(`/sessions/${worker.id}`)).status));
+});
+
+/** Handed over there and waiting to be accepted by the person here. */
+async function handedOver(title) {
+  await rig.plan(title, { acceptance: [{ label: 'Read by the person', kind: 'person' }] });
+  const worker = await rig.worker(title, 'finished');
+  await rig.deliver(rig.theirs.api, worker);
+  await rig.settled(title, item => item.stage === 'review', 'to wait for the person');
+  return worker;
+}
+
+test('a rework cut off while the ticket waits for acceptance goes on when the person says so', async t => {
+  const worker = await handedOver('Rework');
+  const { id } = await rig.find('Rework');
+  await rig.tool(rig.mine.api, rig.brain.id, 'tendly_session', { action: 'message', session_id: id, text: `Mend it. ${BUSY}` });
+  await rig.settled('Rework', item => item.remote.status === 'running', 'to be worked on again');
+  const page = await openPanel(t, rig);
+  const dialog = await openTicket(page, id), actions = dialog.locator('[data-remote-actions]');
+  await dialog.locator('[data-there]').waitFor();
+  assert.equal(await actions.count(), 0, 'nothing to decide while it works');
+  await rig.there.kill();
+  await rig.settled('Rework', item => item.remote.reachable === false, 'to be out of reach');
+  await rig.there.up();
+  await rig.settled('Rework', item => item.remote.status === 'interrupted', 'to be interrupted', 60000);
+  assert.equal((await rig.find('Rework')).stage, 'review');
+  await actions.getByRole('button', { name: '重派…' }).waitFor();
+  await shoot(page, 'review-interrupted-desktop-light');
+  await actions.getByRole('button', { name: '继续', exact: true }).click();
+  await rig.settled('Rework', item => item.remote.status === 'finished' && !item.remote.continuing, 'to go on there');
+  assert.equal((await rig.find('Rework')).remote.session_id, worker.id);
+  await rig.deliver(rig.theirs.api, worker, 'mended.txt', 'Mended');
+  await rig.settled('Rework', item => item.delivery_report?.summary === 'Mended', 'to be handed over again');
+  await rig.mine.api(`/orchestrator/tickets/${id}/cancel`, {});
+});
+
+// The last one: the two machines are not paired after it.
+test('once the pairing is ended, a ticket at work and one to be accepted say so in the page\'s language, and go on here', async t => {
+  await handedOver('To accept');
+  await rig.plan('At work');
+  const worker = await rig.worker('At work', 'finished');
+  await rig.tool(rig.theirs.api, worker.id, 'tendly_report', { state: 'progress', summary: 'Half way through', detail: 'The export is next.' });
+  await rig.settled('At work', item => item.last_report?.summary === 'Half way through', 'to report');
+  await rig.mine.api(`/peers/${rig.machine}`, undefined, 'DELETE');
+  await rig.settled('To accept', item => item.remote.status === 'lost', 'to be lost');
+  await rig.settled('At work', item => item.remote.status === 'lost' && item.stall, 'to be lost and held up');
+  const reason = (await rig.find('At work')).remote.problem;
+  assert.match(reason, /[a-z]{3}/, 'the server says why in English');
+  const reports = { 'To accept': 'The total is right', 'At work': 'Half way through' };
+  for (const colorScheme of ['light', 'dark']) for (const [size, options] of Object.entries(SIZES)) {
+    const page = await openPanel(t, rig, { ...options, colorScheme });
+    for (const [title, report] of Object.entries(reports)) {
+      const dialog = await openTicket(page, (await rig.find(title)).id);
+      const actions = dialog.locator('[data-remote-actions]');
+      await actions.getByRole('button', { name: '重派…' }).waitFor();
+      assert.deepEqual(await actions.locator('button').allInnerTexts(), ['重派…', '取消工单'], title);
+      // All of the page, with everything that folds unfolded.
+      for (const more of await dialog.locator('button[aria-expanded="false"].td-more').all()) await more.click();
+      await dialog.locator('details').evaluateAll(all => all.forEach(one => { one.open = true; }));
+      const text = await dialog.innerText();
+      assert.ok(text.includes(report), `${title}: ${text}`);
+      assert.ok(!text.includes(reason), `${title}: ${text}`);
+      assert.doesNotMatch(text, /paired|Noted by Tendly|restart|does not know/i, title);
+      assert.match(text, /失联/, title);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+      await shoot(page, `unpaired-${title === 'At work' ? 'running' : 'review'}-${size}-${colorScheme}`);
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'hidden' });
+    }
+  }
+  const { id, session_id } = await rig.find('To accept');
+  const page = await openPanel(t, rig);
+  const actions = (await openTicket(page, id)).locator('[data-remote-actions]');
+  await actions.getByRole('button', { name: '重派…' }).click();
+  await actions.locator('[data-anew-machine]').selectOption('');
+  await actions.getByRole('button', { name: '确认重派' }).click();
+  await rig.settled('To accept', item => !item.machine && item.session_id && item.session_id !== session_id && item.stage === 'running', 'to run here');
+  const local = await rig.mine.api(`/sessions/${(await rig.find('To accept')).session_id}`);
+  assert.ok(existsSync(`${local.checkout_path}/total.txt`), 'what was fetched is gone on from');
 });

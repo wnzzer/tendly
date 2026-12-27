@@ -33,6 +33,12 @@ impl Rig {
         .await
     }
 
+    async fn unpair(&self) {
+        let path = format!("/api/peers/{}", self.machine);
+        let (status, _) = call(self.here.app(), "DELETE", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
     /// How many things the sidebar says wait for the person.
     async fn waiting(&self) -> i64 {
         let (status, all) = call(
@@ -994,12 +1000,19 @@ async fn remote_recovery_says_when_the_version_there_runs_no_tickets() {
 async fn remote_recovery_stops_when_the_machine_is_unpaired() {
     let mut rig = Rig::new().await;
     let run = rig.sent("A", "code", json!({ "task": STAYS })).await;
-    let path = format!("/api/peers/{}", rig.machine);
-    let (status, _) = call(rig.here.app(), "DELETE", &path, Value::Null).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    let half = json!({ "state": "progress", "summary": "Half way" });
+    rig.report(run, half).await;
+    rig.until("A", "hears of it", |view| {
+        view["last_report"]["summary"] == "Half way"
+    })
+    .await;
+    rig.unpair().await;
     let view = rig
         .until("A", "is held up", |view| view["stall"].is_object())
         .await;
+    // What Tendly notes of it, with the reason in English, does not cover what the worker said.
+    assert_eq!(view["last_report"]["summary"], "Half way", "{view}");
+    rig.brain_told("send it out again").await;
     assert_eq!(view["remote"]["status"], "lost", "{view}");
     assert!(stall(&view).contains("失联"), "{view}");
     assert_eq!(view["stage"], "running", "neither over nor given away");
@@ -1020,6 +1033,66 @@ async fn remote_recovery_stops_when_the_machine_is_unpaired() {
     rig.here.state.chats.shutdown().await;
     rig.there.state.chats.shutdown().await;
     stop(rig.server).await;
+}
+
+#[tokio::test]
+async fn remote_recovery_sends_out_anew_from_review_once_contact_is_lost() {
+    let mut rig = Rig::new().await;
+    let run = rig.sent("A", "code", json!({})).await;
+    commit(&rig.worktree(run), "feature.txt", "good\n");
+    rig.ready(run, "Done").await;
+    rig.stage("A", "review").await;
+    rig.unpair().await;
+    let view = rig
+        .until("A", "is lost", |view| view["remote"]["status"] == "lost")
+        .await;
+    assert_eq!(view["stage"], "review", "it may still be accepted");
+    assert_eq!(view["last_report"]["summary"], "Done");
+    assert_eq!(rig.waiting().await, 1, "to be accepted, and only once");
+    rig.restart_on("A", rig.home()).await;
+    rig.until("A", "runs here", |view| {
+        view["stage"] == "running" && view["remote"].is_null()
+    })
+    .await;
+    rig.here.state.chats.shutdown().await;
+    rig.there.state.chats.shutdown().await;
+    stop(rig.server).await;
+}
+
+#[tokio::test]
+async fn remote_recovery_goes_on_with_a_rework_that_was_interrupted_in_review() {
+    let mut rig = Rig::new().await;
+    let run = rig.sent("A", "code", json!({})).await;
+    commit(&rig.worktree(run), "feature.txt", "bad\n");
+    rig.ready(run, "Done").await;
+    rig.stage("A", "review").await;
+    rig.message("A", &format!("Mend it. {STAYS}")).await;
+    rig.until("A", "is at work", |view| {
+        view["remote"]["status"] == "running"
+    })
+    .await;
+    // Nobody takes it from a worker that is at work.
+    let (status, said) = rig.post("A", "restart", rig.anew()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{said}");
+    rig.interrupt(run).await;
+    let view = rig
+        .until("A", "is interrupted", |view| {
+            view["remote"]["status"] == "interrupted"
+        })
+        .await;
+    assert_eq!(view["stage"], "review");
+    assert_eq!(view["remote"]["can_continue"], true, "{view}");
+    rig.go_on("A", json!({})).await;
+    rig.until_heard(run, "Your work on this ticket was interrupted")
+        .await;
+    let head = commit(&rig.worktree(run), "feature.txt", "good\n");
+    rig.ready(run, "Mended").await;
+    rig.until("A", "is handed over again", |view| {
+        view["delivery_report"]["summary"] == "Mended"
+    })
+    .await;
+    assert_eq!(rig.branch("A"), head);
+    rig.end().await;
 }
 
 #[tokio::test]
@@ -1080,7 +1153,7 @@ async fn remote_recovery_names_the_endpoint_that_has_no_quota() {
     for part in [name, "codex fixture", "额度"] {
         assert!(stall(&view).contains(part), "{part}: {view}");
     }
-    assert_eq!(view["last_report"]["state"], "blocked");
+    assert_eq!(view["last_report"], Value::Null, "its worker said nothing");
     // The endpoint of the same name here is not held for it.
     assert!(crate::stall::held(rig.here.endpoint("codex")).is_none());
     rig.brain_told("codex fixture").await;
@@ -1136,7 +1209,7 @@ async fn remote_recovery_reminds_a_silent_worker_once_and_takes_its_reply_when_t
     assert_eq!(rig.heard(run, crate::agent_roles::REMINDER), 1);
     rig.steps().await;
     assert_eq!(rig.heard(run, crate::agent_roles::REMINDER), 1);
-    assert_eq!(view["last_report"]["state"], "blocked");
+    assert_eq!(view["last_report"], Value::Null, "its worker said nothing");
     // Its files first, if it left any.
     let draft = rig.worktree(run).join("draft.txt");
     fs::write(&draft, "mine\n").unwrap();

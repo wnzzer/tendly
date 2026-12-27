@@ -1509,7 +1509,7 @@ async fn person_view_with(
         let Some(session) = ticket.session_id else {
             continue;
         };
-        let report = standing_report(state, ticket, session).await?;
+        let report = shown_report(state, ticket, session).await?;
         let delivery = ticket_handoff_report(state, ticket).await?;
         let turn = db(state, move |store| store.last_worker_turn(session)).await?;
         let worker = db(state, move |store| store.get_session(session)).await?;
@@ -6291,6 +6291,20 @@ async fn standing_report(
         }
     })
     .await
+}
+
+/// The report the person is shown. What held up a worker on another machine is
+/// told by `stall` and `remote`, in the page's own words; Tendly's note of it
+/// would only cover what the worker itself said last.
+async fn shown_report(
+    state: &AppState,
+    ticket: &Ticket,
+    session: SessionId,
+) -> Result<Option<tendly_domain::AgentReport>, ApiError> {
+    if ticket.machine.is_none() {
+        return standing_report(state, ticket, session).await;
+    }
+    db(state, move |store| store.latest_report_said(session)).await
 }
 
 /// Whether a ticket waits for the person, by the same rules as the screen's

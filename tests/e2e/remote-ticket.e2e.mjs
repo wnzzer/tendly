@@ -246,7 +246,20 @@ test('each state is said in the page\'s language, fits, and offers nothing that 
 
 test('the details of what went wrong there say why, and what was left behind', async t => {
   const kept = { reason: 'uncommitted_changes', message: 'It has uncommitted changes', files: ['src/orders.ts', 'src/export.ts'] };
-  const change = items => gallery(items).map(item => item.id === 'state-away' || item.id === 'state-lost' ? { ...item, remote: { ...item.remote, kept } } : item);
+  // Handed over, and then something goes wrong with it.
+  const review = (items, name, from, changes, remote) => {
+    const item = items.find(item => item.id === `state-${from}`);
+    return { ...item, id: `state-${name}`, title: name, stage: 'review', activity: 'idle', ...changes, remote: { ...item.remote, ...remote } };
+  };
+  const change = items => { const made = gallery(items); return [
+    ...made,
+    review(made, 'review-lost', 'lost'),
+    review(made, 'review-interrupted', 'interrupted'),
+    review(made, 'review-uncertain', 'uncertain', {}, { status: 'finished' }),
+    review(made, 'review-working', 'uncertain', { activity: 'working' }),
+    review(made, 'review-failed', 'interrupted', {}, { status: 'finished', failure: { kind: 'failed', message: 'The model crashed' } }),
+    review(made, 'review-fine', 'interrupted', {}, { status: 'finished' }),
+  ].map(item => item.id === 'state-away' || item.id === 'state-lost' ? { ...item, remote: { ...item.remote, kept } } : item); };
   /** What each says, and what the person can do about it. */
   const cases = {
     approval: [/请到 studio 上批准/, []],
@@ -257,6 +270,13 @@ test('the details of what went wrong there say why, and what was left behind', a
     interrupted: [/不会自动继续/, ['继续', '重派…']],
     uncertain: [/Use the new column names/, ['重新发送', '重派…']],
     lost: [/失联.*有未提交的改动 · src\/orders\.ts/s, ['重派…', '取消工单']],
+    'review-lost': [/失联/, ['重派…', '取消工单']],
+    'review-interrupted': [/不会自动继续/, ['继续', '重派…']],
+    'review-uncertain': [/Use the new column names/, ['重新发送', '重派…']],
+    // Its worker is at work: it is not taken from it.
+    'review-working': [/Use the new column names/, ['重新发送']],
+    'review-failed': [/The model crashed/, ['重派…']],
+    'review-fine': [/studio/, []],
   };
   for (const [size, options] of Object.entries(SIZES)) for (const colorScheme of ['light', 'dark']) {
     const page = await open(t, { ...options, colorScheme }, { change });
@@ -266,7 +286,7 @@ test('the details of what went wrong there say why, and what was left behind', a
       const text = await dialog.locator('[data-there]').innerText();
       assert.match(text, expected, name);
       // The server's own words are not shown as they are; unknown ones are folded.
-      assert.doesNotMatch(text, /paired anew|cannot be reached|connection refused|no space left|timed out|frobnicator/, name);
+      assert.doesNotMatch(await dialog.innerText(), /paired anew|cannot be reached|connection refused|no space left|timed out|frobnicator/, name);
       assert.deepEqual(await dialog.locator('[data-remote-actions] button').allInnerTexts(), buttons, name);
       if (name === 'strange') {
         await dialog.locator('.machine-why summary').click();
