@@ -69,7 +69,7 @@ test('work that only waits for its running checks is not said to wait for the pe
   assert.match(await auto.innerText(), /正在检查/);
   assert.doesNotMatch(await auto.innerText(), /等你验收|去验收/);
   assert.match(await auto.locator('.ticket-state').getAttribute('title'), /正在检查/);
-  assert.match(await mix.innerText(), /去验收/);
+  assert.match(await mix.innerText(), /等你验收/);
   await auto.locator('.tr').click();
   await details.waitFor();
   assert.equal(await details.locator('.td-st').innerText(), '正在检查');
