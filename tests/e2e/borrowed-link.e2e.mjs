@@ -11,8 +11,8 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, afterEach, before, test } from 'node:test';
-import { until } from './harness.mjs';
-import { commit, forgetBothWays, linked, over, startRig, terminal } from './remote-rig.mjs';
+import { openBrowser, startGateway, until } from './harness.mjs';
+import { ALONE, cable, commit, forgetBothWays, linked, over, startRig, terminal } from './remote-rig.mjs';
 
 let rig, shop, there, talk;
 before(async () => {
@@ -304,4 +304,54 @@ test('ended on box, the pairing is gone on mac as well', async () => {
   assert.equal((await there.call('GET', `/sessions/${talk}`)).status, 404);
   const kept = await readFile(join(rig.there.home, 'state/peers.json'), 'utf8');
   assert.doesNotMatch(kept, /"token"/);
+});
+
+test('used at its address again, a terminal of a machine that was reached the other way round ends with full control and with the pairing', { timeout: 120000 }, async t => {
+  // Two of its own, where mac has an address as well: box uses it as soon as the line there is up.
+  const line = await cable();
+  line.cut();
+  const named = (label, address) => base => ({ ...ALONE, TENDLY_INSTANCE_LABEL: label, TENDLY_PUBLIC_URL: address ?? base, TENDLY_ALLOWED_ORIGINS: line.base });
+  const [far, near] = await Promise.all([startGateway({ host: 'localhost', env: named('box') }), startGateway({ env: named('mac', line.base) })]);
+  line.lead(new URL(near.base).port);
+  const [mine, theirs] = await Promise.all([openBrowser(far), openBrowser(near)]);
+  t.after(async () => { await mine.close(); await theirs.close(); await far.stop(); await near.stop(); await line.close(); });
+  const workspace = await theirs.api('/workspaces', { name: 'Remote', root_path: near.workspace });
+  const { code } = await mine.api('/peers/invite', { grant: 'control', origin: far.base });
+  await theirs.api('/peers', { address: far.base, code, grant: 'control', origin: line.base });
+  const mac = async () => (await mine.api('/peers')).peers[0], { id } = await mac(), box = (await theirs.api('/peers')).peers[0].id;
+  await linked(mine.api, id);
+  line.mend();
+  await until(async () => { const peer = await mac(); return peer.online && peer.via !== 'borrowed'; }, 40000, 'its address to be used');
+
+  const to = over(far, id);
+  async function typedInto(title) {
+    const { id: shell } = await to.json('POST', `/workspaces/${workspace.id}/sessions`, { provider: 'terminal', title });
+    await to.json('POST', `/sessions/${shell}/start`, {});
+    const on = terminal(far, id, shell);
+    await on.open;
+    await on.ready();
+    on.type('echo first-$((3+4))\n');
+    await until(() => on.text.includes('first-7'), 10000, 'what was typed');
+    assert.notEqual((await mac()).via, 'borrowed', 'it is reached at its address');
+    return { shell, on };
+  }
+  /** Nothing typed after it counts, and the terminal itself is still there. */
+  async function ended({ shell, on }, why) {
+    await until(() => on.closed, 5000, `the terminal to close, ${why}`).catch(() => {});
+    if (!on.closed) on.type('echo probe-$((3+4))\n');
+    await new Promise(done => setTimeout(done, 500));
+    assert.ok(!on.text.includes('probe-7'), `${why}: typed and done`);
+    assert.ok(on.closed, `${why}: still open`);
+    assert.equal((await theirs.api(`/sessions/${shell}`)).status, 'running', why);
+  }
+  const lowered = await typedInto('until lowered');
+  await theirs.api(`/peers/${box}`, { grant: 'view' }, 'PUT');
+  await ended(lowered, 'lowered');
+  await assert.rejects(terminal(far, id, lowered.shell).open);
+
+  await theirs.api(`/peers/${box}`, { grant: 'control' }, 'PUT');
+  await until(async () => (await to.call('GET', `/workspaces/${workspace.id}`)).status === 200, 30000, 'it to work again');
+  const removed = await typedInto('until removed');
+  await theirs.api(`/peers/${box}`, undefined, 'DELETE');
+  await ended(removed, 'removed');
 });

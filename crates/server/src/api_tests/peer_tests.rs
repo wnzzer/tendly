@@ -2662,3 +2662,205 @@ async fn an_older_version_is_asked_again_after_ten_minutes_or_once_it_was_update
     assert_eq!(lent.seen().await["link"], Value::Null);
     stop(server).await;
 }
+
+// ---- What a paired machine has open here, however it got here.
+
+/// One terminal, and what is typed into it from several places.
+struct Shell {
+    there: Fixture,
+    at: SocketAddr,
+    server: tokio::task::JoinHandle<()>,
+    session: String,
+    process: Arc<tendly_runtime::RuntimeSession>,
+}
+
+/// A socket on it, whichever way it goes.
+type Typing = tokio_tungstenite::WebSocketStream<Box<dyn crate::peer_route::Wire>>;
+
+impl Shell {
+    async fn new() -> Self {
+        let (there, at, server) = proving().await;
+        let store = &there.state.store;
+        let repo = there.path.join("repo");
+        let workspace = store
+            .create_workspace("shared", repo.to_str().unwrap())
+            .unwrap();
+        let session = store
+            .create_session(workspace.id, ProviderKind::Terminal, "shell")
+            .unwrap();
+        let (program, args) = waiting_process(&["-i"]);
+        let process = there.state.runtime.start(
+            session.id.to_string(),
+            tendly_runtime::SpawnSpec {
+                program,
+                args,
+                cwd: repo,
+                env: BTreeMap::new(),
+                env_remove: Vec::new(),
+            },
+        );
+        let process = process.await.unwrap();
+        Self {
+            session: session.id.to_string(),
+            there,
+            at,
+            server,
+            process,
+        }
+    }
+    /// A machine with full control here, and its key.
+    async fn machine(&self) -> (Fixture, Uuid, String) {
+        let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+        let known: Vec<_> = self.ids();
+        let (_, key) = paired(&here, &self.there, self.at, peers::Grant::Control).await;
+        let id = self.ids().into_iter().find(|id| !known.contains(id));
+        (here, id.unwrap(), key)
+    }
+    fn ids(&self) -> Vec<Uuid> {
+        let all = self.there.state.peers.list();
+        all.into_iter().map(|peer| peer.id).collect()
+    }
+    async fn open(&self, path: &str, key: &str, wire: Box<dyn crate::peer_route::Wire>) -> Typing {
+        let url = format!("ws://{}{path}/{}/pty/ws", self.at, self.session);
+        let mut request = url.into_client_request().unwrap();
+        let bearer = format!("Bearer {key}").parse().unwrap();
+        request.headers_mut().insert(header::AUTHORIZATION, bearer);
+        let opened = tokio_tungstenite::client_async(request, wire).await;
+        opened.unwrap().0
+    }
+    async fn wire(&self) -> Box<dyn crate::peer_route::Wire> {
+        Box::new(tokio::net::TcpStream::connect(self.at).await.unwrap())
+    }
+    /// As over HTTPS or Tailscale: its key, on a connection nothing else marks.
+    async fn by_key(&self, key: &str) -> Typing {
+        self.open("/api/peer/proxy/sessions", key, self.wire().await)
+            .await
+    }
+    /// Through a channel, as on a LAN.
+    async fn by_channel(&self, here: &Fixture, key: &str) -> Typing {
+        let mut walk = crate::peer_route::Walk::new(&here.state, &only(here));
+        let route = walk.next().await.unwrap();
+        let wire = route.channel.expect("a channel").stream();
+        self.open("/api/peer/proxy/sessions", key, wire).await
+    }
+    /// The person's own, on that computer.
+    async fn window(&self) -> Typing {
+        self.open("/api/sessions", "there-token", self.wire().await)
+            .await
+    }
+    /// Whether what is typed there is run.
+    async fn runs(&self, socket: &mut Typing, word: &str) -> bool {
+        let input = json!({ "type": "input", "data": announce("AD", word) }).to_string();
+        let _ = socket.send(WsMessage::Text(input.into())).await;
+        let done = format!("AD_{word}_READY");
+        for _ in 0..40 {
+            let said = self.process.snapshot().into_iter();
+            let said: Vec<u8> = said
+                .filter_map(|event| match event {
+                    tendly_runtime::RuntimeEvent::Output { data, .. } => Some(data),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            if String::from_utf8_lossy(&said).contains(&done) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        false
+    }
+    fn open_here(&self) -> usize {
+        self.there.state.peers.open_here().count()
+    }
+    async fn change(&self, method: &str, id: Uuid, body: Value) {
+        let path = format!("/api/peers/{id}");
+        let (status, said) = call_on(&self.there, self.at, method, &path, body).await;
+        assert!(status.is_success(), "{said}");
+    }
+}
+
+async fn closed(socket: &mut Typing) -> bool {
+    let ended = async { while let Some(Ok(_)) = socket.next().await {} };
+    tokio::time::timeout(Duration::from_secs(3), ended)
+        .await
+        .is_ok()
+}
+
+#[tokio::test]
+async fn a_terminal_opened_directly_takes_nothing_more_once_full_control_is_over() {
+    let shell = Shell::new().await;
+    let (_other, _, other_key) = shell.machine().await;
+    let mut others = shell.by_key(&other_key).await;
+    let mut window = shell.window().await;
+    for (n, end) in ["view", "spawn", "keys", "removed"].into_iter().enumerate() {
+        let (here, id, key) = shell.machine().await;
+        let mut lan = shell.by_channel(&here, &key).await;
+        let mut https = shell.by_key(&key).await;
+        assert!(shell.runs(&mut lan, &format!("LAN{n}")).await);
+        assert!(shell.runs(&mut https, &format!("HTTPS{n}")).await);
+        match end {
+            "keys" => shell.there.state.peers.amend(id, |peer| {
+                peer.inbound = crate::peers::digest("another key altogether");
+            }),
+            "removed" => shell.change("DELETE", id, Value::Null).await,
+            grant => shell.change("PUT", id, json!({ "grant": grant })).await,
+        }
+        assert!(
+            !shell.runs(&mut lan, &format!("LANAFTER{n}")).await,
+            "{end}: typed through a channel"
+        );
+        assert!(
+            !shell.runs(&mut https, &format!("HTTPSAFTER{n}")).await,
+            "{end}: typed at an address"
+        );
+        assert!(closed(&mut lan).await && closed(&mut https).await, "{end}");
+        until("nothing to be kept of them", || shell.open_here() == 1).await;
+        // Nobody else's.
+        assert!(shell.runs(&mut others, &format!("OTHER{n}")).await);
+        assert!(shell.runs(&mut window, &format!("WINDOW{n}")).await);
+    }
+    assert!(shell.process.running());
+    stop(shell.server).await;
+}
+
+#[tokio::test]
+async fn what_a_machine_has_open_goes_on_while_it_may_and_is_forgotten_once_closed() {
+    let shell = Shell::new().await;
+    let (here, id, key) = shell.machine().await;
+    let mut lan = shell.by_channel(&here, &key).await;
+    let mut https = shell.by_key(&key).await;
+    assert_eq!(shell.open_here(), 2);
+    // Another name, another address, and what it may do saved again.
+    let peers = &shell.there.state.peers;
+    peers.amend(id, |peer| {
+        peer.name = "renamed".into();
+        peer.lan = Some("http://192.168.7.7:1/".into());
+    });
+    shell.change("PUT", id, json!({ "grant": "control" })).await;
+    assert!(shell.runs(&mut lan, "LAN").await);
+    assert!(shell.runs(&mut https, "HTTPS").await);
+
+    // Closed by the caller, politely or not, or refused: nothing is kept.
+    lan.close(None).await.unwrap();
+    assert!(closed(&mut lan).await);
+    drop(https);
+    until("both to be forgotten", || shell.open_here() == 0).await;
+    let missing = format!("ws://{}/api/peer/proxy/sessions/{id}/pty/ws", shell.at);
+    let mut request = missing.into_client_request().unwrap();
+    let bearer = format!("Bearer {key}").parse().unwrap();
+    request.headers_mut().insert(header::AUTHORIZATION, bearer);
+    match connect_async(request).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(answer)) => {
+            assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(shell.open_here(), 0);
+
+    // Raised from less, it opens again.
+    shell.change("PUT", id, json!({ "grant": "view" })).await;
+    shell.change("PUT", id, json!({ "grant": "control" })).await;
+    let mut again = shell.by_key(&key).await;
+    assert!(shell.runs(&mut again, "AGAIN").await);
+    stop(shell.server).await;
+}

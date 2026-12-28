@@ -212,6 +212,7 @@ struct Inner {
     tickets: Mutex<Vec<Ticket>>,
     lines: peer_route::Lines,
     standing: peer_link::Standing,
+    open_here: crate::peer_proxy::Open,
     /// The app itself, which `peer_proxy` hands what it lets through to.
     app: std::sync::OnceLock<Router>,
     /// An address a test has [`Peers::via`] call the tailnet's: it has no
@@ -323,6 +324,11 @@ impl Peers {
         &self.0.standing
     }
 
+    /// The sockets other machines have open on this one.
+    pub(crate) fn open_here(&self) -> &crate::peer_proxy::Open {
+        &self.0.open_here
+    }
+
     /// Whether the person here has to say so before `peer` can use this machine
     /// over a connection this one keeps to it: the one place this is decided.
     ///
@@ -366,21 +372,23 @@ impl Peers {
             .then_some("old")
     }
 
-    /// End the links of pairings that are not what they were, and have the
+    /// End what pairings that are not what they were have open, and have the
     /// rest looked at.
     fn settle(&self, before: &[Peer], after: &[Peer]) {
         let standing = self.standing();
         for was in before {
-            match after.iter().find(|now| now.id == was.id) {
+            let now = after.iter().find(|now| now.id == was.id);
+            // What it has open here, a terminal say, ends with its full
+            // control, whether it came over a link or by itself.
+            if now.is_none_or(|now| {
+                !now.same_keys(was) || was.grant == Grant::Control && now.grant < Grant::Control
+            }) {
+                standing.cut_lent(was.id);
+                self.open_here().cut(was.id);
+            }
+            match now {
                 None => standing.gone(was.id),
-                Some(now) if !now.same_keys(was) => {
-                    standing.cut_lent(was.id);
-                    standing.cut_borrowed(was.id);
-                }
-                // What it has open here, a terminal say, ends with it.
-                Some(now) if was.grant == Grant::Control && now.grant < Grant::Control => {
-                    standing.cut_lent(was.id);
-                }
+                Some(now) if !now.same_keys(was) => standing.cut_borrowed(was.id),
                 Some(_) => {}
             }
         }
@@ -2286,6 +2294,16 @@ pub(crate) fn calling(state: &AppState, headers: &HeaderMap) -> Result<Peer> {
         status: StatusCode::UNAUTHORIZED,
         message: "This machine does not know yours".into(),
     })
+}
+
+/// `peer`, which called with its key just now, as it is by now.
+pub(crate) fn calling_as(state: &AppState, peer: &Peer) -> Result<Peer> {
+    let now = state.peers.get(peer.id);
+    now.filter(|now| now.same_keys(peer))
+        .ok_or_else(|| ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            message: "This machine does not know yours".into(),
+        })
 }
 
 pub(crate) fn allowed(peer: &Peer, needed: Grant) -> Result<()> {

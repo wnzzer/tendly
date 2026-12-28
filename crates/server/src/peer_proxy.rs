@@ -10,6 +10,10 @@
 //! route, marked [`Proxied`], which only [`serve`] can set: a request cannot
 //! carry it. `/api/peer/` and `/api/machines/` are not on that list, so a
 //! forwarded call cannot be forwarded again.
+//!
+//! A call is judged as it comes. A socket, a terminal say, goes on after it:
+//! each is kept in [`Open`] under the machine that opened it, whichever way it
+//! came, and ends when `Peers::settle` says that machine may no more.
 use crate::{
     ApiError, AppState, Result,
     peer_route::{self, Route, Walk},
@@ -27,11 +31,68 @@ use axum::{
     routing::any,
 };
 use futures_util::{Sink, SinkExt, StreamExt, stream::BoxStream};
-use std::{net::SocketAddr, pin::Pin, time::Duration};
-use tokio::io::{AsyncRead, AsyncWrite};
+use hyper_util::rt::TokioIo;
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::oneshot,
+};
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 use tower::ServiceExt;
 use uuid::Uuid;
+
+/// The sockets paired machines have open here, by machine. Dropping what is
+/// kept of one ends it.
+#[derive(Clone, Default)]
+pub(crate) struct Open(Arc<Mutex<HashMap<Uuid, Vec<oneshot::Sender<()>>>>>);
+
+impl Open {
+    /// Keep one more; what is returned is over when it has to end.
+    fn keep(&self, peer: Uuid) -> Kept {
+        let (keep, ended) = oneshot::channel();
+        let mut open = self.0.lock().expect("open sockets");
+        open.entry(peer).or_default().push(keep);
+        Kept {
+            open: self.clone(),
+            peer,
+            ended,
+        }
+    }
+    /// End every one of this machine's, and no other's.
+    pub(crate) fn cut(&self, peer: Uuid) {
+        self.0.lock().expect("open sockets").remove(&peer);
+    }
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.0.lock().unwrap().values().map(Vec::len).sum()
+    }
+}
+
+/// Held by a socket for as long as it is open.
+struct Kept {
+    open: Open,
+    peer: Uuid,
+    ended: oneshot::Receiver<()>,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        self.ended.close();
+        let mut open = self.open.0.lock().expect("open sockets");
+        if let Some(sockets) = open.get_mut(&self.peer) {
+            sockets.retain(|socket| !socket.is_closed());
+            if sockets.is_empty() {
+                open.remove(&self.peer);
+            }
+        }
+    }
+}
 
 /// A call [`serve`] let through; `security::guard` takes it as signed in.
 #[derive(Clone, Copy)]
@@ -373,9 +434,7 @@ async fn serve(State(state): State<AppState>, mut request: Request) -> Result<Re
     let (mut parts, body) = request.into_parts();
     let mut extensions = Extensions::new();
     extensions.insert(Proxied);
-    if let Some(upgrade) = parts.extensions.remove::<hyper::upgrade::OnUpgrade>() {
-        extensions.insert(upgrade);
-    }
+    let upgrade = parts.extensions.remove::<hyper::upgrade::OnUpgrade>();
     if let Some(via) = parts.extensions.remove::<crate::security::ViaTailnet>() {
         extensions.insert(via);
     }
@@ -385,13 +444,68 @@ async fn serve(State(state): State<AppState>, mut request: Request) -> Result<Re
     if let Some(from) = parts.extensions.remove::<ConnectInfo<SocketAddr>>() {
         extensions.insert(from);
     }
+    let app = state.peers.app(&state);
+    if let Some(upgrade) = upgrade
+        && parts.headers.contains_key(header::UPGRADE)
+    {
+        let request = Request::from_parts(parts, body);
+        return socket(&state, peer, app, request, extensions, upgrade).await;
+    }
     parts.extensions = extensions;
-    state
-        .peers
-        .app(&state)
-        .oneshot(Request::from_parts(parts, body))
+    app.oneshot(Request::from_parts(parts, body))
         .await
         .map_err(|never| match never {})
+}
+
+/// Let the app answer a request for a socket on a line inside this process,
+/// and join that to the caller's. What the app does with its end is its own;
+/// here is what ends any of them, whatever it is for and however it came.
+async fn socket(
+    state: &AppState,
+    peer: peers::Peer,
+    app: Router,
+    request: Request,
+    extensions: Extensions,
+    theirs: hyper::upgrade::OnUpgrade,
+) -> Result<Response> {
+    let mut kept = state.peers.open_here().keep(peer.id);
+    // What changed before it was kept; what changes from here on ends it.
+    let now = peers::calling_as(state, &peer)?;
+    peers::allowed(&now, peers::Grant::Control)?;
+    let (near, far) = tokio::io::duplex(64 << 10);
+    let inside = hyper::service::service_fn(move |request: axum::http::Request<_>| {
+        let mut request = request.map(Body::new);
+        request.extensions_mut().extend(extensions.clone());
+        app.clone().oneshot(request)
+    });
+    tokio::spawn(
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(far), inside)
+            .with_upgrades(),
+    );
+    let (mut caller, connection) = hyper::client::conn::http1::handshake(TokioIo::new(near))
+        .await
+        .map_err(ApiError::internal)?;
+    tokio::spawn(connection.with_upgrades());
+    let answer = caller.send_request(request).await;
+    let mut answer = answer.map_err(ApiError::internal)?;
+    if answer.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let ours = hyper::upgrade::on(&mut answer);
+        tokio::spawn(async move {
+            let joined = async {
+                let (theirs, ours) = tokio::try_join!(theirs, ours).ok()?;
+                let (mut theirs, mut ours) = (TokioIo::new(theirs), TokioIo::new(ours));
+                let ended = tokio::io::copy_bidirectional(&mut theirs, &mut ours).await;
+                ended.ok()
+            };
+            tokio::select! {
+                biased;
+                _ = &mut kept.ended => {}
+                _ = joined => {}
+            }
+        });
+    }
+    Ok(answer.map(Body::new))
 }
 
 #[cfg(test)]
