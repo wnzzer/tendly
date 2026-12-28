@@ -119,7 +119,7 @@ const title = computed(() => {
   color: var(--muted);
 }
 .balance-badge.busy {
-  animation: balance-pulse 1s ease-in-out infinite;
+  animation: balance-pulse 1.6s ease-in-out infinite;
 }
 @keyframes balance-pulse {
   50% {

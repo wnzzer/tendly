@@ -129,7 +129,7 @@ defineExpose({ close });
   box-shadow: var(--shadow-lg);
   padding-bottom: env(safe-area-inset-bottom);
   outline: 0;
-  transition: transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: transform var(--duration-normal) var(--ease-out);
 }
 .sheet-grip {
   display: flex;
@@ -166,7 +166,7 @@ defineExpose({ close });
 }
 .sheet-fade-enter-active,
 .sheet-fade-leave-active {
-  transition: opacity 0.22s ease;
+  transition: opacity var(--duration-normal) var(--ease-out);
 }
 .sheet-fade-enter-from,
 .sheet-fade-leave-to {
@@ -174,7 +174,7 @@ defineExpose({ close });
 }
 .sheet-rise-enter-active,
 .sheet-rise-leave-active {
-  transition: transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: transform var(--duration-normal) var(--ease-out);
 }
 .sheet-rise-enter-from,
 .sheet-rise-leave-to {

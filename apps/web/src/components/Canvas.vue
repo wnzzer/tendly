@@ -57,6 +57,7 @@ import { placeKey } from "../features/checkout-place";
 import { isDirtyDraft } from "../features/file-drafts";
 import { showToast } from "../features/toasts";
 import { vMenuFit } from "../features/menu-fit";
+import { MOTION } from "../features/motion-time";
 import {
   SWIPE_EDGE_PX,
   SWIPE_LONG_PRESS_MS,
@@ -652,7 +653,7 @@ function compactNeighbor(step: -1 | 1) {
 function setSwipeOffset(offset: number, animate: boolean) {
   const element = compactContent.value;
   if (!element) return;
-  element.style.transition = animate ? "transform .2s cubic-bezier(.2,.8,.2,1)" : "none";
+  element.style.transition = animate ? "transform var(--duration-normal) var(--ease-out)" : "none";
   element.style.transform = offset ? `translateX(${offset}px)` : "";
 }
 function swipeStart(event: TouchEvent) {
@@ -718,7 +719,8 @@ function swipeEnd() {
     swipeSettle = undefined;
     enterFrom.value = step > 0 ? "right" : "left";
     selectPane(target);
-  }, 160);
+    // All but out of sight by now: the next one need not wait for the last of it.
+  }, MOTION.normal * 0.8);
 }
 function swipeCancel() {
   if (swipe?.axis) setSwipeOffset(0, true);
@@ -1040,7 +1042,7 @@ onBeforeUnmount(() => {
 }
 /* Files and Git arrive like a pushed page. */
 .dock-compact-content:is([data-kind="git_diff"], [data-kind="editor"], [data-kind="file_preview"]) {
-  animation: dock-push 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: dock-push var(--duration-normal) var(--ease-out);
 }
 @keyframes dock-push {
   from {
@@ -1050,10 +1052,10 @@ onBeforeUnmount(() => {
 }
 /* A swiped-to view arrives from the side it was pulled from. */
 .dock-compact-content.enter-from-right {
-  animation: dock-swipe-right 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: dock-swipe-right var(--duration-normal) var(--ease-out);
 }
 .dock-compact-content.enter-from-left {
-  animation: dock-swipe-left 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: dock-swipe-left var(--duration-normal) var(--ease-out);
 }
 @keyframes dock-swipe-right {
   from {

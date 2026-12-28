@@ -248,8 +248,8 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
   min-width: 26px;
   background: var(--teal);
   transition:
-    width 0.16s ease,
-    box-shadow 0.16s ease;
+    width var(--duration-fast) ease,
+    box-shadow var(--duration-fast) ease;
 }
 /* The charged look lies over the plain fill and fades: a gradient cannot be
    transitioned to a colour, and the bar went blank for a moment on the way. */
@@ -260,19 +260,34 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
   border-radius: inherit;
   background: linear-gradient(92deg, var(--accent-ink), #3f9fd0 62%, #6b6ee0);
   opacity: 0;
-  transition: opacity 0.16s ease;
+  transition: opacity var(--duration-fast) ease;
 }
+/* As wide as the slider, so that a share of it is a distance it can be moved
+   by; the knob is at its left end. */
 .chat-effort-thumb {
+  --knob: 22px;
+  /* The pulse's ring, 3px and 7px past the knob. */
+  --ring: 1.273;
+  --ring-wide: 1.636;
   position: absolute;
-  top: 50%;
-  left: calc(11px + (100% - 22px) * var(--effort-fill));
-  width: 22px;
-  height: 22px;
-  margin: -11px 0 0 -11px;
+  inset: calc(50% - var(--knob) / 2) 0 auto;
+  height: var(--knob);
+  transform: translateX(calc((100% - var(--knob)) * var(--effort-fill)));
+  transition: transform var(--duration-fast) ease;
+}
+.chat-effort-thumb::before,
+.chat-effort.vivid .chat-effort-thumb::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--knob);
+  height: var(--knob);
   border-radius: 50%;
+}
+.chat-effort-thumb::before {
   background: var(--surface);
   box-shadow: var(--shadow-md);
-  transition: left 0.16s ease;
 }
 .chat-effort-slider input {
   position: absolute;
@@ -295,7 +310,7 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
 .chat-effort-slider:has(input:disabled) :is(.chat-effort-fill, .chat-effort-thumb) {
   opacity: 0.45;
 }
-.chat-effort-slider:has(input:focus-visible) .chat-effort-thumb {
+.chat-effort-slider:has(input:focus-visible) .chat-effort-thumb::before {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
@@ -307,11 +322,16 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
 .chat-effort.vivid .chat-effort-fill::after {
   opacity: 1;
 }
-.chat-effort.vivid .chat-effort-thumb {
-  box-shadow:
-    0 1px 6px #243b4c33,
-    0 0 0 3px #6b6ee02e;
-  animation: effort-pulse 2.1s ease-in-out infinite;
+.chat-effort.vivid .chat-effort-thumb::before {
+  box-shadow: 0 1px 6px #243b4c33;
+}
+/* Its ring: 3px wide at rest, 7px and fainter at the top of the pulse. */
+.chat-effort.vivid .chat-effort-thumb::after {
+  z-index: -1;
+  background: #6b6ee0;
+  opacity: 0.18;
+  transform: scale(var(--ring));
+  animation: effort-pulse 2.4s ease-in-out infinite;
 }
 @media (prefers-reduced-motion: reduce) {
   .chat-effort-fill,
@@ -319,7 +339,7 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
   .chat-effort-thumb {
     transition: none;
   }
-  .chat-effort.vivid .chat-effort-thumb {
+  .chat-effort.vivid .chat-effort-thumb::after {
     animation: none;
   }
 }
@@ -340,10 +360,9 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
     min-width: 34px;
   }
   .chat-effort-thumb {
-    left: calc(14px + (100% - 28px) * var(--effort-fill));
-    width: 28px;
-    height: 28px;
-    margin: -14px 0 0 -14px;
+    --knob: 28px;
+    --ring: 1.214;
+    --ring-wide: 1.5;
   }
 }
 /* Depth: the slider at full width, sized for a thumb. */
@@ -360,16 +379,9 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
   font-size: var(--text-sm);
 }
 @keyframes effort-pulse {
-  0%,
-  100% {
-    box-shadow:
-      0 1px 6px #243b4c33,
-      0 0 0 3px #6b6ee02e;
-  }
   50% {
-    box-shadow:
-      0 1px 6px #243b4c33,
-      0 0 0 7px #6b6ee014;
+    opacity: 0.08;
+    transform: scale(var(--ring-wide));
   }
 }
 </style>

@@ -3293,7 +3293,7 @@ async function setUp() {
   flex: none;
   color: var(--faint);
   transform: rotate(90deg);
-  transition: transform var(--duration-fast, 0.12s);
+  transition: transform var(--duration-fast);
 }
 .att-chevron.open {
   transform: rotate(-90deg);
@@ -3576,7 +3576,7 @@ async function setUp() {
 }
 .orch-chat :deep(.chat-turn-usage) {
   opacity: 0;
-  transition: opacity var(--duration-fast, 0.12s);
+  transition: opacity var(--duration-fast);
 }
 .orch-chat :deep(.chat-message:hover .chat-turn-usage),
 .orch-chat :deep(.chat-message:focus-within .chat-turn-usage) {
@@ -4007,7 +4007,7 @@ async function setUp() {
   background-color: var(--surface);
   color: var(--ink);
   font-size: var(--text-sm);
-  transition: border-color var(--duration-fast, 0.12s);
+  transition: border-color var(--duration-fast);
 }
 .orch-setup input::placeholder {
   color: var(--faint);

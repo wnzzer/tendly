@@ -139,7 +139,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKey, true));
 }
 .lightbox-enter-active,
 .lightbox-leave-active {
-  transition: opacity 0.18s ease;
+  transition: opacity var(--duration-normal) var(--ease-out);
 }
 .lightbox-enter-from,
 .lightbox-leave-to {

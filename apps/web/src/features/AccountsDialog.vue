@@ -2246,7 +2246,7 @@ onBeforeUnmount(() => {
   content: "›";
   display: inline-block;
   width: 14px;
-  transition: transform 0.15s ease;
+  transition: transform var(--duration-fast);
   color: var(--muted);
 }
 .account-more[open] > summary::before {
@@ -2354,7 +2354,7 @@ onBeforeUnmount(() => {
   content: "›";
   display: inline-block;
   width: 10px;
-  transition: transform 0.15s ease;
+  transition: transform var(--duration-fast);
   color: var(--muted);
 }
 .account-credit-list[open] > summary::before {

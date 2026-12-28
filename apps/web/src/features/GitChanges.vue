@@ -810,7 +810,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   flex: 1;
   min-height: 0;
-  transition: opacity 0.15s;
+  transition: opacity var(--duration-fast);
 }
 .git-diff-body.stale {
   opacity: 0.55;

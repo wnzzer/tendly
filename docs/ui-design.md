@@ -121,7 +121,7 @@ Tendly 不做“霓虹赛博风”的炫技界面，而是以明亮、克制的�
 - 阴影：只给浮层使用，面板主要依靠白色层级、浅灰边框和轻微阴影区分。
 - 字体：Inter（UI）+ JetBrains Mono（代码、终端、Git）。
 - 图标：Lucide，线性图标，统一 16/18/20px 尺寸。
-- 动效：150–220ms，ease-out；避免大面积持续动画。规则见「5.0 动效」。
+- 动效：悬停和按下 140ms，菜单、弹窗、折叠 260ms，`--ease-out`（起步也要看得见）；避免大面积持续动画。规则见「5.0 动效」。
 - 主按钮使用 cyan，Agent 建议使用 violet，危险操作必须使用 red。
 
 ### 输入框聚焦
@@ -203,7 +203,9 @@ TENDLY_E2E_SHOTS=/tmp/focus pnpm test:input-focus
 
 ## 5.0 动效
 
-动效只用来说明「收到了」「还在做」「变了多少」，不做装饰。共用规则在 `features/motion.css`，一律用现有的 `--duration-*` 和 `--ease-*`，不为单处新增变量。
+动效只用来说明「收到了」「还在做」「变了多少」，不做装饰。共用规则在 `features/motion.css`，一律用现有的 `--duration-*` 和 `--ease-*`，不为单处新增变量；脚本里要等动画的地方用 `features/motion-time.ts` 的同一组数。
+
+循环播放的动画只动 `transform` 和 `opacity`：光晕画在单独的伪元素上再缩放淡出，不逐帧改 `box-shadow` 或颜色。拖动时每帧都在变的变量不要让整棵子树继承，也不要在每次宽度变化时反复改了再量。`motion.test.mjs` 会检查，确实要改尺寸的几处例外连同理由也列在那里。
 
 | 情形 | 用什么 |
 | --- | --- |
@@ -223,7 +225,7 @@ TENDLY_E2E_SHOTS=/tmp/focus pnpm test:input-focus
 | 弹层、折叠、分区切换 | `reveal` / `menu-in`：短促淡入加 4px 位移 |
 | 收起一大段（工单面板里的一个需求） | `<Transition name="fold">`：展开用 `reveal`，收起用 `row-leave` 整段收拢；超过 40 张工单时直接开合 |
 | 列表新增一项 | `useFreshKeys` 加 `.reveal`，只动新增的那一项 |
-| 列表删除一项 | `LeavingRows` 加 `v-leaving`：正在删除的那一行原地淡出并收拢，约 180ms，下面的跟着合上 |
+| 列表删除一项 | `LeavingRows` 加 `v-leaving`：正在删除的那一行原地淡出并收拢，约 260ms，下面的跟着合上 |
 
 ### 页面缩放
 

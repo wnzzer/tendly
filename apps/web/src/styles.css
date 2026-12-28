@@ -218,12 +218,13 @@
   --mobile-topbar-height: 52px;
   --mobile-topbar-gutter: 6px;
 
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-out: cubic-bezier(0.3, 0.5, 0.3, 1);
   --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
   --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
-  --duration-fast: 0.1s;
-  --duration-normal: 0.18s;
-  --duration-slow: 0.3s;
+  /* motion-time.ts has the same figures for scripts. */
+  --duration-fast: 0.14s;
+  --duration-normal: 0.26s;
+  --duration-slow: 0.36s;
 
   /* Gentle warm paper sheen + faint contour lines peeking around the floating panels. */
   --backdrop-glow: linear-gradient(
@@ -1125,6 +1126,12 @@ svg {
 }
 /* Side panels sit as --sunken cards on --bg, separated by --panel-gap. Flex
    lets a collapsed or fixed-position drawer leave without leaving an empty gap. */
+/* Dragged frame by frame, and only .app-body and .sidebar read it: inherited, it
+   had everything on the page work out its style again for every pixel. */
+@property --rail-left {
+  syntax: "*";
+  inherits: false;
+}
 .app-body {
   --rail-left: 248px;
   --rail-right: 232px;
@@ -1149,6 +1156,7 @@ svg {
   position: relative;
   display: flex;
   flex-direction: column;
+  --rail-left: inherit;
   width: var(--rail-left);
   flex: none;
   min-height: 0;
@@ -1402,17 +1410,36 @@ svg {
 .state-dot.connected {
   background: var(--focus);
 }
-/* Under way breathes the same way everywhere: StatusBadge's halo, as a dot's ring. */
-.state-dot.running {
-  animation: dot-breathe 1.8s ease-out infinite;
+/* Under way breathes the same way everywhere: StatusBadge's halo, as a dot's
+   ring, 4px past its edge. A layer of its own grows and fades: a box-shadow
+   would be painted again every frame, for as long as anything is running. */
+:is(.state-dot.running, .slot-metric.on .status-dot, .run-chip.working .run-dot) {
+  --halo-grow: 2.6;
+  position: relative;
+  isolation: isolate;
+}
+:is(.slot-metric.on .status-dot, .run-chip.working .run-dot) {
+  --halo-grow: 2.143;
+}
+:is(.state-dot.running, .slot-metric.on .status-dot, .run-chip.working .run-dot)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--focus);
+  opacity: 0;
+  pointer-events: none;
+  animation: dot-breathe 2.4s ease-out infinite;
 }
 @keyframes dot-breathe {
   0% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--focus) 55%, transparent);
+    transform: none;
+    opacity: 0.55;
   }
   80%,
   100% {
-    box-shadow: 0 0 0 4px color-mix(in srgb, var(--focus) 0%, transparent);
+    transform: scale(var(--halo-grow));
+    opacity: 0;
   }
 }
 .state-dot.starting,
@@ -2024,7 +2051,7 @@ svg {
     z-index: 45;
     border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
     transform: translateX(-100%);
-    transition: transform 0.2s;
+    transition: transform var(--duration-normal) var(--ease-out);
     box-shadow: var(--shadow-lg);
   }
   .sidebar.drawer-open {
@@ -2229,8 +2256,8 @@ svg {
   text-align: left;
   overflow-wrap: anywhere;
   transition:
-    background 0.15s ease,
-    border-color 0.15s ease;
+    background var(--duration-fast),
+    border-color var(--duration-fast);
 }
 .chat-file-ref svg {
   flex-shrink: 0;
@@ -2399,7 +2426,7 @@ svg {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   box-shadow: var(--shadow-xl);
-  transition: transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: transform var(--duration-normal) var(--ease-out);
 }
 .app-shell.is-mobile .sidebar:not(.drawer-open) {
   box-shadow: none;
@@ -2514,7 +2541,7 @@ html {
     z-index: 0;
     background: var(--overlay);
     cursor: default;
-    animation: sheet-backdrop-in 0.22s ease;
+    animation: sheet-backdrop-in var(--duration-normal) var(--ease-out);
   }
   .chat-tab-menu[open] > nav,
   .session-tab-menu[open] > .session-menu-content {
@@ -2530,7 +2557,7 @@ html {
     border-radius: var(--radius-xl) var(--radius-xl) 0 0;
     background: var(--surface);
     box-shadow: 0 -8px 40px #1b2a3624;
-    animation: sheet-panel-in 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: sheet-panel-in var(--duration-normal) var(--ease-out);
   }
   .chat-tab-menu[open] > nav::before,
   .session-tab-menu[open] > .session-menu-content::before {
@@ -2640,7 +2667,7 @@ html {
     border: 0;
     border-radius: var(--radius-xl) var(--radius-xl) 0 0;
     padding-bottom: env(safe-area-inset-bottom);
-    animation: sheet-panel-in 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: sheet-panel-in var(--duration-normal) var(--ease-out);
   }
   .modal-backdrop .dialog-header h2 {
     font-size: var(--text-lg);
@@ -2665,7 +2692,7 @@ html {
     padding: 10px 10px calc(12px + env(safe-area-inset-bottom)) !important;
     border: 0 !important;
     border-radius: var(--radius-xl) var(--radius-xl) 0 0 !important;
-    animation: sheet-panel-in 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: sheet-panel-in var(--duration-normal) var(--ease-out);
   }
   .ws-branch-panel {
     box-shadow: 0 0 0 100vmax var(--overlay) !important;

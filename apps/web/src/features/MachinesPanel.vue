@@ -1125,7 +1125,7 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
   gap: 5px;
 }
 .machine-buttons svg {
-  transition: transform 0.15s;
+  transition: transform var(--duration-fast);
 }
 .machine-buttons svg.turned {
   transform: rotate(90deg);

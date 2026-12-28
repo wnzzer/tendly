@@ -1,7 +1,8 @@
 import { computed, nextTick, onScopeDispose, shallowRef, watch, type ComputedRef, type Directive } from "vue";
+import { MOTION } from "./motion-time";
 
 /** As long as `row-leave` plays (motion.css, --duration-normal). */
-export const LEAVE_FOR = 180;
+export const LEAVE_FOR = MOTION.normal;
 /** What one operation deletes leaves together; with more rows than this, over all its lists, all of it just goes. */
 export const LEAVE_MOST = 40;
 
