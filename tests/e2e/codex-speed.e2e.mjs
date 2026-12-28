@@ -552,6 +552,8 @@ test('a ticket restarted from its page without a word on speed keeps Fast only w
   const { id } = await plan.ticket();
   const page = await board(plan.brain.id);
   const details = page.locator('dialog.ticket-details[open]');
+  // The ticket's own: the page also asks whether its session is to restart.
+  const restarted = response => response.request().method() === 'POST' && response.url().endsWith(`/tickets/${encodeURIComponent(id)}/restart`);
   const restart = async () => {
     await page.locator(`[data-ticket="${id}"] .openable`).click();
     await details.locator('.td-status').waitFor();
@@ -562,11 +564,13 @@ test('a ticket restarted from its page without a word on speed keeps Fast only w
       await move.click();
     }
     const [answer] = await Promise.all([
-      page.waitForResponse(response => response.url().endsWith('/restart')),
+      page.waitForResponse(restarted),
       details.locator('[form=td-configuration]').click(),
     ]);
     assert.equal(answer.status(), 200, await answer.text());
-    assert.ok(!('codex_fast' in answer.request().postDataJSON()), answer.request().postData());
+    const sent = answer.request().postDataJSON();
+    assert.equal(sent.endpoint_id, endpoint.profile.id);
+    assert.ok(!('codex_fast' in sent), JSON.stringify(sent));
     await details.waitFor({ state: 'detached' });
   };
   const settled = async before => { await until(async () => (await run.sent()).length > before && (await plan.ticket()).activity === 'idle', 30000, 'worker'); return (await run.sent()).at(-1); };
@@ -640,7 +644,7 @@ test('a ticket on a paired machine has no Fast, and is sent out anew without one
   await until(async () => await actions.locator('[data-anew-endpoint]').inputValue() === profile.id, 12000, 'its own endpoint');
   const starts = () => line.asked.filter(call => call.endsWith('/start')).length, before = starts();
   const [answer] = await Promise.all([
-    page.waitForResponse(response => response.url().endsWith('/restart')),
+    page.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith(`/tickets/${encodeURIComponent(id)}/restart`)),
     actions.locator('.there-buttons.end .primary').click(),
   ]);
   assert.equal(answer.status(), 200, await answer.text());
