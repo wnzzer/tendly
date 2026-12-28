@@ -154,11 +154,15 @@ async fn forward(
         if let Some(body) = body.take() {
             outgoing = outgoing.body(reqwest::Body::wrap_stream(body.into_data_stream()));
         }
+        // A failure says as well whether the call may have arrived.
         let sent = match route.channel.take() {
-            None => outgoing.send().await.map_err(|error| error.to_string()),
+            None => outgoing
+                .send()
+                .await
+                .map_err(|error| (error.to_string(), !error.is_connect())),
             Some(channel) => match outgoing.build() {
-                Ok(outgoing) => channel.send(outgoing).await,
-                Err(error) => Err(error.to_string()),
+                Ok(outgoing) => channel.send(outgoing).await.map_err(|why| (why, true)),
+                Err(error) => Err((error.to_string(), false)),
             },
         };
         match sent {
@@ -166,10 +170,14 @@ async fn forward(
                 walk.answered(&route.base);
                 break answer;
             }
-            Err(why) => {
+            Err((why, arrived)) => {
                 walk.failed(&route.base, why);
                 if once {
-                    return Err(unreachable());
+                    return Err(if arrived {
+                        peers::unconfirmed(&peer.name)
+                    } else {
+                        unreachable()
+                    });
                 }
             }
         }

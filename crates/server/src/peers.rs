@@ -587,7 +587,7 @@ impl Peers {
             .any(|(by, on, there)| *by == session && *on == peer && there == id)
     }
 
-    fn started(&self, session: SessionId, peer: Uuid, id: &str) {
+    pub(crate) fn started(&self, session: SessionId, peer: Uuid, id: &str) {
         self.link(|links| {
             links.remote_children.push((session, peer, id.to_owned()));
             true
@@ -939,6 +939,17 @@ fn unreachable(name: &str, why: &str) -> ApiError {
     ApiError::conflict(format!("{name} cannot be reached: {why}"))
 }
 
+/// For what changes something, when it was sent and no answer came: unlike one
+/// that never left, it may be done, and doing it again would do it twice.
+pub(crate) fn unconfirmed(name: &str) -> ApiError {
+    ApiError {
+        status: StatusCode::GATEWAY_TIMEOUT,
+        message: format!(
+            "This was sent to {name}, but no answer came back. It may have been done there all the same: check before trying it again."
+        ),
+    }
+}
+
 async fn send(
     base: &str,
     method: reqwest::Method,
@@ -1177,6 +1188,12 @@ fn no_way(state: &AppState, peer: &Peer) -> Failure {
     Failure::NoAddress
 }
 
+/// Whether this is what a Tendly says to `hello`, and not a page that something
+/// in front of it answers everything with.
+fn says_hello(answer: &Value) -> bool {
+    answer["peer_api"].as_u64() == Some(PEER_API) && Grant::deserialize(&answer["grant"]).is_ok()
+}
+
 /// Whether a machine answers at one of its addresses, without the connection
 /// it keeps to this one.
 pub(crate) async fn reaches(state: &AppState, peer: &Peer) -> bool {
@@ -1187,12 +1204,12 @@ pub(crate) async fn reaches(state: &AppState, peer: &Peer) -> bool {
             let request = CLIENT.get(hello).bearer_auth(&route.secret);
             let channel = route.channel.take();
             match answered(&route.base, channel, request, None).await {
-                Ok(_) => {
+                Ok(answer) if says_hello(&answer) => {
                     walk.answered(&route.base);
                     return true;
                 }
                 Err(Failure::Unreachable { why, .. }) => walk.failed(&route.base, why),
-                Err(_) => {}
+                Ok(_) | Err(_) => {}
             }
         }
         false
@@ -2783,7 +2800,12 @@ pub async fn forward(
             _ => {}
         }
     }
-    let answer = call(
+    let reads = match name {
+        "tendly_list" => true,
+        "tendly_session" => matches!(text(&arguments, "action"), Some("list" | "result" | "wait")),
+        _ => false,
+    };
+    let (answer, _) = try_call(
         state,
         &peer,
         reqwest::Method::POST,
@@ -2791,7 +2813,11 @@ pub async fn forward(
         Some(&json!({ "name": name, "arguments": arguments })),
         LONGEST_CALL,
     )
-    .await?;
+    .await
+    .map_err(|failure| match failure {
+        Failure::Unreachable { sent: true, .. } if !reads => unconfirmed(&peer.name),
+        failure => failure.into_api(&peer.name),
+    })?;
     if let Some(error) = answer["error"].as_str() {
         return Err(ApiError::bad(format!("{}: {error}", peer.name)));
     }

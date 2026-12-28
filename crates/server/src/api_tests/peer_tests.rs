@@ -2392,11 +2392,122 @@ async fn an_open_stream_nobody_reads_holds_up_no_other_and_nothing_is_done_twice
         let standing = lent.there.state.peers.standing();
         standing.cut_borrowed(lent.id.parse().unwrap());
     };
-    let ((status, _), ()) = tokio::join!(lent.ask("POST", &path, json!({})), cut);
+    let ((status, said), ()) = tokio::join!(lent.ask("POST", &path, json!({})), cut);
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    let said = said["error"].as_str().unwrap();
+    assert!(said.contains("may have been done"), "{said}");
+    // With no link to open a stream on, nothing was sent, and it says no such thing.
+    assert!(lent.link().is_none());
+    let (status, said) = lent.ask("POST", &path, json!({})).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        said["error"],
+        format!("{} cannot be reached", only(&lent.there).name)
+    );
     lent.up().await;
     assert_eq!(big().await.status(), 200, "the next link works");
     assert_eq!(acts.load(Ordering::SeqCst), 1);
+    stop(lent.server).await;
+}
+
+#[tokio::test]
+async fn an_agent_is_told_when_what_it_asked_for_may_be_done_already() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let lent = Lent::new("control").await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    lent.mac.state.peers.serve_with(axum::Router::new().route(
+        "/api/peer/call",
+        axum::routing::post(move || async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await
+        }),
+    ));
+    lent.keep();
+    let there = &lent.there.state;
+    let store = &there.store;
+    let repo = lent.there.path.join("repo");
+    let workspace = store.create_workspace("w", repo.to_str().unwrap()).unwrap();
+    let session = store
+        .create_session(workspace.id, ProviderKind::ClaudeCode, "asks")
+        .unwrap();
+    let mac = lent.id.parse().unwrap();
+    there.peers.started(session.id, mac, "theirs");
+    let ask = |action: &str| {
+        let arguments =
+            json!({ "machine": lent.id, "action": action, "id": "theirs", "text": "go on" });
+        async move {
+            let caller = crate::agent::Caller::Session(session.id);
+            let asked = crate::peers::forward(there, caller, "tendly_session", &arguments).await;
+            asked.unwrap_err().message
+        }
+    };
+    for (n, action, unsure) in [(1, "message", true), (2, "result", false)] {
+        lent.up().await;
+        let cut = async {
+            until("the call", || calls.load(Ordering::SeqCst) == n).await;
+            there.peers.standing().cut_borrowed(mac);
+        };
+        let (said, ()) = tokio::join!(ask(action), cut);
+        assert_eq!(said.contains("may have been done"), unsure, "{said}");
+        // Never sent, it is only away.
+        let said = ask(action).await;
+        assert!(said.contains("cannot be reached"), "{said}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "nothing is sent again");
+    stop(lent.server).await;
+}
+
+#[tokio::test]
+async fn a_page_that_answers_for_a_machine_is_not_the_machine() {
+    use axum::{response::Html, routing::get};
+    let lent = Lent::new("view").await;
+    lent.keep();
+    lent.up().await;
+    let serve = |app: axum::Router| async {
+        let listener = listen("127.0.0.1:0".parse().unwrap()).await;
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{at}/")
+    };
+    // Called without a channel, as an address with a certificate is: what a
+    // proxy there says to everyone comes back as an answer.
+    let id = lent.id.parse().unwrap();
+    let there = &lent.there.state;
+    let point_at = |url: String| {
+        there.peers.amend(id, |peer| {
+            peer.url = Some(url);
+            peer.old = Some(true);
+        });
+    };
+    let reaches = || async { Box::pin(peers::reaches(there, &only(&lent.there))).await };
+    for said in ["<html>Sign in</html>", "{}", r#"{"peer_api":1}"#] {
+        let hello = get(move || async move { Html(said) });
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        let hello = hello.layer(axum::middleware::from_fn(
+            move |request: Request<Body>, next: axum::middleware::Next| {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                next.run(request)
+            },
+        ));
+        point_at(serve(axum::Router::new().route("/api/peer/hello", hello)).await);
+        assert!(!reaches().await, "{said}");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "{said}");
+    }
+    // The link is not given up for it.
+    pass(60).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(lent.link().is_some_and(|link| !link.retired()));
+    assert_eq!(lent.seen().await["via"], "borrowed");
+
+    // An address after it that is the machine's own is still come to.
+    let (at, server) = serve_at(&lent.mac, 0).await;
+    there
+        .peers
+        .amend(id, |peer| peer.away = Some(format!("http://{at}/")));
+    assert!(reaches().await);
+    stop(server).await;
     stop(lent.server).await;
 }
 
