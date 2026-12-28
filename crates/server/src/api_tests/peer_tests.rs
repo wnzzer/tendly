@@ -1567,8 +1567,12 @@ async fn each_way_an_address_fails_has_its_own_reason_and_is_told_with_that_addr
     here.state.peers.lines().forget(id);
     let listener = listen(address).await;
     let other = tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         while let Ok((mut socket, _)) = listener.accept().await {
+            // Closing with the request unread resets the connection, and Windows
+            // then drops the answer before it is read.
+            let mut lines = BufReader::new(&mut socket).lines();
+            while matches!(lines.next_line().await, Ok(Some(line)) if !line.is_empty()) {}
             let _ = socket.write_all(b"SSH-2.0-OpenSSH_9.9\r\n\r\n").await;
         }
     });
