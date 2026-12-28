@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 import Icon from "./Icon.vue";
+import { machineTurned } from "./machine-reach";
 import MachineProblem from "./MachineProblem.vue";
 import Skeleton from "./Skeleton.vue";
 import { machineProblem } from "./machine-problem";
@@ -323,6 +324,9 @@ async function load(quiet = false): Promise<void> {
     if (turn > shown && turn > outdated) {
       shown = turn;
       name.value = next.name;
+      // The sidebar's own round may be half a minute away.
+      const reach = (list?: Peer[]) => list?.map(peer => `${peer.id} ${peer.online} ${peer.granted}`).join();
+      if (reach(peers.value) !== reach(next.peers)) machineTurned();
       peers.value = next.peers;
     } else if (turn === asks && !disposed) {
       // Nothing newer is on its way, and what this was asked for is still not known.
@@ -663,8 +667,8 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
               <span>{{
                 t(
                   peer.grant === "control"
-                    ? "{machine} can now use this computer too, over the connection this computer makes. You once gave it “{grant}”: it can start sessions here, use terminals and read the files in sessions."
-                    : "{machine} can now use this computer too, over the connection this computer makes. You once gave it “{grant}”: it can start sessions here, follow them, and run its tickets.",
+                    ? "{machine} can use this computer over the connection this computer makes, once you allow it. You once gave it “{grant}”: it can start sessions here, use terminals and read the files in sessions."
+                    : "{machine} can use this computer over the connection this computer makes, once you allow it. You once gave it “{grant}”: it can start sessions here, follow them, and run its tickets.",
                   { machine: peer.name, grant: t(GRANT_LABELS[peer.grant]) },
                 )
               }}</span>

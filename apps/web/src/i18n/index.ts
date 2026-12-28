@@ -3631,10 +3631,10 @@ export const zhCN: Readonly<Record<string, string>> = {
   "A browser cannot reach this computer. Open its sessions here.": "浏览器连不到这台电脑，请在这里打开它的会话。",
   "A browser cannot reach {machine}. Open its sessions here instead.": "浏览器连不到 {machine}，请在这里打开它的会话。",
   "{machine} is out of reach. It connects again by itself once it is back.": "联系不上 {machine}，恢复后会自动重连。",
-  "{machine} can now use this computer too, over the connection this computer makes. You once gave it “{grant}”: it can start sessions here, use terminals and read the files in sessions.":
-    "现在 {machine} 也能通过这台电脑建立的连接使用它了。你当初给它的权限是「{grant}」：它可以在这里启动会话、使用终端和读取会话里的文件。",
-  "{machine} can now use this computer too, over the connection this computer makes. You once gave it “{grant}”: it can start sessions here, follow them, and run its tickets.":
-    "现在 {machine} 也能通过这台电脑建立的连接使用它了。你当初给它的权限是「{grant}」：它可以在这里启动会话并跟进，也可以把工单派到这里执行。",
+  "{machine} can use this computer over the connection this computer makes, once you allow it. You once gave it “{grant}”: it can start sessions here, use terminals and read the files in sessions.":
+    "{machine} 可以通过这台电脑建立的连接使用本机，你允许后才会生效。你当初给它的权限是「{grant}」：它可以在这里启动会话、使用终端和读取会话里的文件。",
+  "{machine} can use this computer over the connection this computer makes, once you allow it. You once gave it “{grant}”: it can start sessions here, follow them, and run its tickets.":
+    "{machine} 可以通过这台电脑建立的连接使用本机，你允许后才会生效。你当初给它的权限是「{grant}」：它可以在这里启动会话并跟进，也可以把工单派到这里执行。",
   "Let it only look": "改为仅查看",
   "To open these here, give this computer “Full control” in {machine}'s Settings → Machines.":
     "想在这里打开，请在 {machine} 的「设置 → 机器」里给本机「完全控制」。",

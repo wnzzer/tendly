@@ -83,7 +83,7 @@ test('a pairing from before this is allowed on that machine first, and both page
   const page = await machines(macs, mac);
   const notice = rowOf(page, 'box').locator('.machine-confirm');
   await notice.waitFor();
-  assert.match(await notice.innerText(), /现在 box 也能通过这台电脑建立的连接使用它了[\s\S]*完全控制/);
+  assert.match(await notice.innerText(), /box 可以通过这台电脑建立的连接使用本机，你允许后才会生效[\s\S]*完全控制/);
   await shoot(page, 'confirm-on-mac');
   await page.setViewportSize({ width: 390, height: 844 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'fits a phone');
