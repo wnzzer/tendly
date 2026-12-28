@@ -676,13 +676,7 @@ async fn remote_dispatch_takes_a_code_ticket_all_the_way_to_delivery() {
         .unwrap();
     let verdict = pass_review(&rig.here, round.reviewer, round.id, "Fine").await;
     assert_eq!(verdict["isError"], false, "{verdict}");
-    rig.until("A", "passed", |view| {
-        view["stage"] == "delivered" || view["acceptance"][0]["met"] == true
-    })
-    .await;
-    if rig.ticket("A").stage != TicketStage::Delivered {
-        rig.accept("A").await;
-    }
+    rig.stage("A", "delivered").await;
     let view = rig.closed("A").await;
     assert_eq!(view["remote"]["acknowledged"], true);
     assert_eq!(view["remote"]["kept"], Value::Null, "{view}");
@@ -774,13 +768,7 @@ async fn remote_dispatch_fetches_again_for_work_sent_back() {
     assert_eq!(rig.branch("A"), third);
     let verdict = pass_review(&rig.here, again.reviewer, again.id, "Fine now").await;
     assert_eq!(verdict["isError"], false, "{verdict}");
-    rig.until("A", "passed", |view| {
-        view["stage"] == "delivered" || view["acceptance"][0]["met"] == true
-    })
-    .await;
-    if rig.ticket("A").stage != TicketStage::Delivered {
-        rig.accept("A").await;
-    }
+    rig.stage("A", "delivered").await;
     rig.closed("A").await;
     // One run and one worker all along, told each thing once.
     assert_eq!(rig.runs(), 1);
