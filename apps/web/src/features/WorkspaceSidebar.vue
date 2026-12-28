@@ -3,7 +3,7 @@ import WorkspaceBranchMenu from "./WorkspaceBranchMenu.vue";
 import { brainsPending, brainsRead, isBrain } from "./orchestrator";
 import SuperAgentNav from "./SuperAgentNav.vue";
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
-import type { ProviderKind, Session, Workspace } from "@tendly/protocol";
+import type { EndpointProfile, ProviderKind, Session, Workspace } from "@tendly/protocol";
 import { providerLabel } from "./api";
 import {
   emptyWorkspaceGroupPreferences,
@@ -70,6 +70,7 @@ const emit = defineEmits<{
   selectWorkspace: [id: string];
   openSession: [session: Session];
   openRemoteSession: [machine: { id: string; name: string }, session: { id: string; title: string; provider: string }];
+  newRemoteSession: [machine: { id: string; name: string }, workspace: Workspace, profiles: EndpointProfile[]];
   sessionEnvironment: [id: string];
   renameSession: [session: Session, title: string];
   openFiles: [id: string];
@@ -558,6 +559,7 @@ defineExpose({ revealSession });
         :query="query"
         @settings="emit('machines')"
         @open-session="(machine, session) => emit('openRemoteSession', machine, session)"
+        @new-session="(machine, workspace, profiles) => emit('newRemoteSession', machine, workspace, profiles)"
       />
     </nav>
   </div>

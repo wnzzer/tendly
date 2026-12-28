@@ -93,7 +93,8 @@ import {
 import { AGENT_CLIENTS, DEFAULT_CLIENT, PROVIDER_KINDS } from "./features/clients";
 import { loadPreferences, preferenceFor } from "./features/preferences";
 import { placeKey, placeOf, placeUrl } from "./features/checkout-place";
-import { remotePane } from "./features/remote-session";
+import { remoteFileProblem, remotePane } from "./features/remote-session";
+import { machineTurned } from "./features/machine-reach";
 import { openPeerWindow } from "./features/peers";
 import {
   paneDisplayTitle,
@@ -251,7 +252,13 @@ const showWorkspace = ref(false),
 /** The host has let this browser in: until it says so, nothing that polls is mounted. */
 const signedIn = ref(false);
 /** A file an agent named outside every workspace, shown read-only. */
-const hostPreview = ref<{ path: string; line?: number; session?: string }>();
+const hostPreview = ref<{
+  path: string;
+  line?: number;
+  session?: string;
+  machine?: { id: string; name: string };
+  place?: { workspaceId: string; checkout: string | null };
+}>();
 /**
  * App also renders without a router (the read-only UI preview, and tests that
  * mount it alone); it is then always on the canvas and navigation is a no-op.
@@ -767,14 +774,20 @@ function openStandIn(id: string) {
 async function openRemoteSession(
   machine: { id: string; name: string },
   session: { id: string; title: string; provider: string },
+  here = false,
 ) {
-  // No workspace here means no canvas to hold a tab: its own window it is.
-  if (!canvasReady.value) {
-    openPeerWindow(machine.id, session.id).catch(report);
-    return;
+  // No workspace here means no canvas to hold a tab: its own window it is,
+  // unless a browser does not get to that one.
+  if (!canvasReady.value && !here) {
+    try {
+      return await openPeerWindow(machine.id, session.id);
+    } catch (cause) {
+      if (!/which a browser cannot use/.test(errorMessage(cause))) return report(cause);
+    }
   }
   rememberRemote(machine.id, [session.id]);
-  if (route.name !== "canvas") void router.push({ name: "canvas" });
+  if (route.name !== "canvas") await router.push({ name: "canvas" });
+  if (!canvasReady.value) await initializeCanvas(selectedWorkspace.value, remotePane(machine, session));
   sidebarOpen.value = false;
   canvas.value?.openPane(remotePane(machine, session));
   try {
@@ -783,6 +796,22 @@ async function openRemoteSession(
   } catch {
     /* The tab says what is wrong. */
   }
+}
+/** The form for a new session of a paired machine, with that machine's workspace and endpoints. */
+const newRemoteSession = ref<{
+  machine: { id: string; name: string };
+  workspace: Workspace;
+  profiles: EndpointProfile[];
+}>();
+async function remoteSessionCreated(session: Session) {
+  const machine = newRemoteSession.value?.machine;
+  newRemoteSession.value = undefined;
+  if (!machine) return;
+  // The sidebar's list of that machine has one more.
+  machineTurned();
+  await openRemoteSession(machine, session, true);
+  await nextTick();
+  canvas.value?.focusSelected();
 }
 /** Back from an escape-hatch terminal to the conversation it reopened: its tab, opened again if it was closed meanwhile.
  * The view it held from before is dropped, so the conversation is read afresh rather than resumed from it; the open
@@ -896,24 +925,42 @@ function fileMoved(id: string, checkout: string | null, from: string, to: string
  * workspace (or the session's worktree) becomes relative, a path with a
  * directory opens as it is, and a bare name is looked up in the workspace
  * index -- an exact name match, the shallowest if several. A line is kept for
- * the file pane to show.
+ * the file pane to show. A file of a paired machine (`there`) is found the same
+ * way in its workspace there, and shown read-only.
  */
 async function openReference(
   id: string | undefined,
   reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string; exact?: boolean },
+  there?: { id: string; name: string },
 ) {
-  const workspace = workspaces.value.find(item => item.id === id);
+  /** That machine's words are about it, and go on this page's top line with its name. */
+  const failed = (cause: unknown) => {
+    if (!there || cause instanceof ApiConnectionError || (cause instanceof ApiError && cause.status === 401))
+      return report(cause);
+    error.value = `${there.name}: ${remoteFileProblem(errorMessage(cause), there.name, t)}`;
+  };
+  let workspace = workspaces.value.find(item => item.id === id);
+  if (there && id) {
+    try {
+      workspace = await request<Workspace>(workspacePath(id));
+    } catch (cause) {
+      return failed(cause);
+    }
+  }
   if (id && !workspace) return;
-  const knownCheckouts = sessions.value.flatMap(session =>
-    session.checkout_path ? [{ workspaceId: session.workspace_id, checkout: session.checkout_path }] : [],
-  );
+  const known = there && workspace ? [workspace] : workspaces.value;
+  const knownCheckouts = there
+    ? []
+    : sessions.value.flatMap(session =>
+        session.checkout_path ? [{ workspaceId: session.workspace_id, checkout: session.checkout_path }] : [],
+      );
   const cwdResolved = reference.exact
     ? { path: reference.path, fallbackPath: undefined }
     : resolveWithTerminalCwd(reference.path, reference.cwd, reference.checkout ?? workspace?.root_path);
   let target = resolveReference(
     { path: cwdResolved.path, checkout: reference.checkout, exact: reference.exact },
     workspace,
-    workspaces.value,
+    known,
     knownCheckouts,
   );
   if (!target) return;
@@ -932,7 +979,7 @@ async function openReference(
         const alt = resolveReference(
           { path: cwdResolved.fallbackPath, checkout: reference.checkout },
           workspace,
-          workspaces.value,
+          known,
           knownCheckouts,
         );
         if (
@@ -947,7 +994,7 @@ async function openReference(
     }
   }
   if (target.kind === "host") {
-    hostPreview.value = { path: target.path, line: reference.line, session: reference.session };
+    hostPreview.value = { path: target.path, line: reference.line, session: reference.session, machine: there };
     return;
   }
   let path: string;
@@ -960,7 +1007,7 @@ async function openReference(
       let exact = found.files
         .filter(hit => hit.kind === "file" && hit.name === target.name)
         .sort((a, b) => a.path.split("/").length - b.path.split("/").length || a.path.length - b.path.length);
-      if (!exact.length && !found.available) {
+      if (!exact.length && !found.available && !there) {
         const walked = await findFileWithoutIndex(searchPlace, target.name);
         if (walked) exact = [{ path: walked, name: target.name, kind: "file" }];
       }
@@ -970,10 +1017,14 @@ async function openReference(
       }
       path = exact[0].path;
     } catch (cause) {
-      report(cause);
-      return;
+      return failed(cause);
     }
   } else path = target.path;
+  if (there) {
+    const { workspaceId, checkout } = target;
+    hostPreview.value = { path, line: reference.line, machine: there, place: { workspaceId, checkout } };
+    return;
+  }
   if (reference.line) requestJump(placeKey(target.workspaceId, target.checkout), path, reference.line);
   openFile(target.workspaceId, path, target.checkout);
 }
@@ -2191,6 +2242,12 @@ onUnmounted(() => {
           @select-workspace="selectWorkspace"
           @open-session="openSession"
           @open-remote-session="openRemoteSession"
+          @new-remote-session="
+            (machine, workspace, profiles) => {
+              newRemoteSession = { machine, workspace, profiles };
+              sidebarOpen = false;
+            }
+          "
           @rename-session="renameSession"
           @archive-session="archiveSession"
           @archive-sessions="archiveSessions"
@@ -2431,6 +2488,7 @@ onUnmounted(() => {
           :loading="loading"
           @changed="refreshProfiles"
           @open-session="openSession"
+          @open-remote-session="(machine, session) => openRemoteSession(machine, session, true)"
         />
         <SessionsPage
           v-else-if="page === 'sessions'"
@@ -2614,6 +2672,8 @@ onUnmounted(() => {
     :path="hostPreview.path"
     :line="hostPreview.line"
     :session="hostPreview.session"
+    :machine="hostPreview.machine"
+    :place="hostPreview.place"
     @close="hostPreview = undefined"
     @add-workspace="
       folder => {
@@ -2808,6 +2868,15 @@ onUnmounted(() => {
     @created="newSessionCreated"
     @profiles="openSettings('endpoints')"
     @workspace="worktreeWorkspace"
+  />
+  <CreateSessionDialog
+    v-if="newRemoteSession"
+    :key="newRemoteSession.workspace.id"
+    :workspace="newRemoteSession.workspace"
+    :profiles="newRemoteSession.profiles"
+    :machine="newRemoteSession.machine"
+    @close="newRemoteSession = undefined"
+    @created="remoteSessionCreated"
   />
   <LoadHistoryDialog
     v-if="historyWorkspace && backendCapabilities.nativeHistory"

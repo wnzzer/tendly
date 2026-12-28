@@ -21,13 +21,19 @@ export interface Peer {
   name: string;
   /** The address it is reached at just now; while it is not, the one `problem` is about. */
   url: string | null;
-  /** What that address is; not from an older server. */
-  via?: "lan" | "tailnet" | "other" | null;
+  /** What that address is, or `borrowed` over the connection it keeps to this one, with no address; not from an older server. */
+  via?: "lan" | "tailnet" | "other" | "borrowed" | null;
+  /**
+   * What stands in the way of the two using each other: `confirm`, the person
+   * here has to allow it; `waiting`, the one there has to; `old`, its version
+   * keeps no connection to this one. Not from an older server.
+   */
+  link?: "confirm" | "waiting" | "old" | null;
   /** Its Tailscale address, while it is reached at another one; not from an older server. */
   tailnet_url?: string;
   /** It said that it listens on loopback only, which is why it is reached over Tailscale. */
   loopback_only?: boolean;
-  /** The two share a LAN, but this machine listens on loopback only: Tailscale is the only way back there may be. */
+  /** The two share a LAN, but this machine listens on loopback only: Tailscale is the only address of it that one may have. */
   back_by_tailnet?: boolean;
   /** Its addresses that did not do, and why: while it is reached another way only a LAN one. Not from an older server. */
   unused?: { url: string; via?: Peer["via"]; problem: string }[];
@@ -278,10 +284,19 @@ export function routeNotes(peer: Pick<Peer, "loopback_only" | "back_by_tailnet">
   if (peer.loopback_only) notes.push("It listens on itself only, so the LAN does not reach it.");
   if (peer.back_by_tailnet)
     notes.push(
-      "This machine does not listen on the LAN, so for that one to connect back to it, Tailscale is the only way.",
+      "This machine does not listen on the LAN, so that one uses it over Tailscale, or over the connection this machine makes.",
     );
   return notes;
 }
+/** How a machine stands, for its dot. One that waits to be allowed or updated is not away. */
+export type PeerState = "online" | "offline" | "one-way";
+export function peerState(peer: Pick<Peer, "online" | "link">): PeerState {
+  if (peer.online) return "online";
+  if (peer.link === "waiting" || peer.link === "old") return "one-way";
+  return peer.online === false ? "offline" : "one-way";
+}
+/** Whether a browser can go to its window: over the connection between the two machines it cannot. */
+export const opensWindow = (peer: Pick<Peer, "url" | "tailnet_url">): boolean => !!(peer.url || peer.tailnet_url);
 /** The addresses of a machine that did not do, for a line each: a key to translate, the address, and why. */
 export function unusedAddresses(
   peer: Pick<Peer, "online" | "unused" | "problem">,

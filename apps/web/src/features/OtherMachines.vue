@@ -3,11 +3,14 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { machineProblem } from "./machine-problem";
 import { machineTurns } from "./machine-reach";
+import RowMenu from "./RowMenu.vue";
+import { openAt } from "./row-menu";
+import { showToast } from "./toasts";
 import ProviderIcon from "./ProviderIcon.vue";
-import { errorMessage } from "./api";
+import { errorMessage, rememberRemote, request, workspacePath } from "./api";
 import { backendCapabilities } from "./backend-capabilities";
 import { REMOTE_STATE_LABELS, allPeerSessions, sidebarMachine, type MachineRow, type MachineSessions } from "./peers";
-import type { ProviderKind } from "@tendly/protocol";
+import type { EndpointProfile, ProviderKind, Workspace } from "@tendly/protocol";
 import { useI18n } from "../i18n";
 
 /**
@@ -19,7 +22,12 @@ import { useI18n } from "../i18n";
  * back; a session's own content is fetched when its tab is looked at.
  */
 const props = defineProps<{ query: string }>();
-const emit = defineEmits<{ settings: []; openSession: [machine: { id: string; name: string }, session: MachineRow] }>();
+const emit = defineEmits<{
+  settings: [];
+  openSession: [machine: { id: string; name: string }, session: MachineRow];
+  /** The form for a new session there, with what that machine has for it. */
+  newSession: [machine: { id: string; name: string }, workspace: Workspace, profiles: EndpointProfile[]];
+}>();
 const { t } = useI18n();
 
 const STORAGE_KEY = "tendly.sidebar.machines.collapsed";
@@ -104,6 +112,55 @@ const shown = computed(() =>
 /** A tab here, like one of this machine's sessions. What it holds is fetched then, not before. */
 function open(machine: MachineSessions, row: MachineRow) {
   if (machine.granted === "control") emit("openSession", { id: machine.id, name: machine.name }, row);
+  else showToast(needsControl(machine), { tone: "info" });
+}
+const needsControl = (machine: MachineSessions) =>
+  t(
+    "To open sessions there or start new ones here, set this machine to Full control in {name}'s Settings → Machines.",
+    {
+      name: machine.name,
+    },
+  );
+
+/** Which of its workspaces a new session is for, where it has several. */
+const choosing = ref<{ x: number; y: number; machine: MachineSessions }>();
+const preparing = ref<string>(),
+  prepareProblem = ref<{ id: string; text: string }>();
+function startSession(event: MouseEvent, machine: MachineSessions) {
+  if (preparing.value) return;
+  if (machine.workspaces.length === 1) return void prepare(machine, machine.workspaces[0]!.id);
+  const at = openAt(event);
+  if (at) choosing.value = { ...at, machine };
+}
+/** Read before the menu goes, which it does first. */
+const workspaceItems = computed(() => {
+  const machine = choosing.value?.machine;
+  if (!machine) return [];
+  return [
+    { heading: t("Workspace") },
+    ...machine.workspaces.map(({ id, name }) => ({ label: name, icon: "folder", run: () => prepare(machine, id) })),
+  ];
+});
+async function prepare(machine: MachineSessions, workspaceId: string) {
+  preparing.value = machine.id;
+  prepareProblem.value = undefined;
+  rememberRemote(machine.id, [workspaceId]);
+  try {
+    const [workspace, profiles] = await Promise.all([
+      request<Workspace>(workspacePath(workspaceId)),
+      request<EndpointProfile[]>(`/machines/${encodeURIComponent(machine.id)}/endpoint-profiles`),
+    ]);
+    rememberRemote(
+      machine.id,
+      profiles.map(profile => profile.id),
+    );
+    if (!disposed) emit("newSession", { id: machine.id, name: machine.name }, workspace, profiles);
+  } catch (cause) {
+    const said = machineProblem(errorMessage(cause), t);
+    prepareProblem.value = { id: machine.id, text: said.original || said.text };
+  } finally {
+    preparing.value = undefined;
+  }
 }
 </script>
 
@@ -126,30 +183,49 @@ function open(machine: MachineSessions, row: MachineRow) {
     </header>
     <p v-if="error" class="other-machines-problem">{{ error }}</p>
     <div v-for="{ machine, view } in shown" :key="machine.id" class="other-machine" :data-machine="machine.name">
-      <button class="other-machine-header" :aria-expanded="!collapsed[machine.id]" @click="toggle(machine.id)">
-        <Icon name="chevron" :size="11" :class="['other-machine-chevron', { expanded: !collapsed[machine.id] }]" />
-        <Icon name="monitor" :size="14" />
-        <strong>{{ machine.name }}</strong>
-        <i
-          :class="['other-machine-dot', machine.online ? 'online' : machine.online === false ? 'offline' : '']"
-          :title="machine.online ? t('Reachable') : machineProblem(machine.problem, t).text"
-        />
-        <span
-          v-if="view.waiting"
-          class="other-machine-count waiting"
-          :title="t('{count} waiting for you', { count: view.waiting })"
-          >{{ view.waiting }}</span
+      <div class="other-machine-top">
+        <button class="other-machine-header" :aria-expanded="!collapsed[machine.id]" @click="toggle(machine.id)">
+          <Icon name="chevron" :size="11" :class="['other-machine-chevron', { expanded: !collapsed[machine.id] }]" />
+          <Icon name="monitor" :size="14" />
+          <strong>{{ machine.name }}</strong>
+          <i
+            :class="['other-machine-dot', machine.online ? 'online' : machine.online === false ? 'offline' : '']"
+            :title="machine.online ? t('Reachable') : machineProblem(machine.problem, t).text"
+          />
+          <span
+            v-if="view.waiting"
+            class="other-machine-count waiting"
+            :title="t('{count} waiting for you', { count: view.waiting })"
+            >{{ view.waiting }}</span
+          >
+          <span
+            v-else-if="view.working"
+            class="other-machine-count"
+            :title="t('{count} sessions at work', { count: view.working })"
+            >{{ view.working }}</span
+          >
+        </button>
+        <button
+          v-if="machine.online && machine.granted === 'control' && machine.workspaces.length"
+          class="icon-button other-machine-new"
+          :disabled="!!preparing"
+          :aria-busy="preparing === machine.id || undefined"
+          :aria-label="t('New session on {machine}', { machine: machine.name })"
+          :title="t('New session on {machine}', { machine: machine.name })"
+          @click="startSession($event, machine)"
         >
-        <span
-          v-else-if="view.working"
-          class="other-machine-count"
-          :title="t('{count} sessions at work', { count: view.working })"
-          >{{ view.working }}</span
-        >
-      </button>
+          <Icon name="plus" :size="13" />
+        </button>
+      </div>
+      <p v-if="prepareProblem?.id === machine.id" class="other-machines-problem" role="alert">
+        {{ prepareProblem.text }}
+      </p>
       <ul v-show="!collapsed[machine.id]" class="other-machine-sessions">
         <li v-if="machine.online !== true" class="other-machine-note" :title="machineProblem(machine.problem, t).text">
-          {{ machine.online === null ? t("No address this machine can reach") : t("Unreachable") }}
+          <button v-if="machine.online === null" class="text-button" @click="emit('settings')">
+            {{ t("Cannot be used from here yet. See why in Settings → Machines") }}</button><template v-else>{{
+            t("Unreachable. It connects again by itself once it is back.")
+          }}</template>
         </li>
         <li v-else-if="!view.rows.length" class="other-machine-note">{{ t("No sessions there.") }}</li>
         <li v-for="row in view.rows" :key="row.id">
@@ -167,14 +243,10 @@ function open(machine: MachineSessions, row: MachineRow) {
           </button>
         </li>
         <li
-          v-if="machine.online === true && view.rows.length && machine.granted !== 'control'"
+          v-if="machine.online === true && machine.granted !== 'control'"
           class="other-machine-note other-machine-viewonly"
         >
-          {{
-            t("To open these, set this machine to Full control in {name}'s Settings → Machines.", {
-              name: machine.name,
-            })
-          }}
+          {{ needsControl(machine) }}
         </li>
         <li v-if="view.more" class="other-machine-note">
           <button class="text-button" @click="emit('settings')">
@@ -183,6 +255,14 @@ function open(machine: MachineSessions, row: MachineRow) {
         </li>
       </ul>
     </div>
+    <RowMenu
+      v-if="choosing"
+      :x="choosing.x"
+      :y="choosing.y"
+      :label="t('New session on {machine}', { machine: choosing.machine.name })"
+      :items="workspaceItems"
+      @close="choosing = undefined"
+    />
   </section>
 </template>
 
@@ -228,11 +308,22 @@ function open(machine: MachineSessions, row: MachineRow) {
   min-width: 0;
   margin-bottom: 4px;
 }
+.other-machine-top {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.other-machine-new {
+  flex: none;
+  width: 24px;
+  height: 24px;
+}
 .other-machine-header {
   display: flex;
   align-items: center;
   gap: 6px;
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   min-height: 32px;
   padding: 4px 6px 4px 2px;
   border: 0;
@@ -367,6 +458,10 @@ function open(machine: MachineSessions, row: MachineRow) {
 @media (pointer: coarse) {
   .other-machine-header {
     min-height: 44px;
+  }
+  .other-machine-new {
+    width: 40px;
+    height: 40px;
   }
   .other-machine-session {
     min-height: 44px;

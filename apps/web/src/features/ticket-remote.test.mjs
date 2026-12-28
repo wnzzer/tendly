@@ -274,11 +274,14 @@ test("why a machine did not do it is said in the page's language, and unknown wo
     "it could not be reached for the code",
     "no space left on device",
     "It runs a different version of Tendly. Update both.",
+    "studio cannot be reached: the connection it keeps to this machine is down. It comes back by itself once that machine is on, Tendly runs there, and it reaches this one.",
+    "studio is reached only by the connection it keeps to this machine, which a browser cannot use. Open its sessions here instead.",
     ...REFUSED,
   ]) {
     const { text, original } = machineProblem(known, zh);
     assert.match(text, /[一-龥]/, known);
     assert.equal(original, "", known);
+    assert.doesNotMatch(text, /\{machine\}/, known);
   }
   assert.deepEqual(machineProblem("it answered 502 Bad Gateway", zh), {
     text: "原因不在常见情况里，详见原文。",

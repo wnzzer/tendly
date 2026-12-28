@@ -33,6 +33,8 @@ import {
   ticketsLine,
   unusedAddresses,
   openPeer,
+  opensWindow,
+  peerState,
   peerSessions,
   readPeers,
   regrantPeer,
@@ -43,6 +45,7 @@ import {
   type Grant,
   type Invite,
   type Peer,
+  type RemoteSession,
   type RemoteSessions,
 } from "./peers";
 import { readTailnet, switchTailnet, type TailnetStatus } from "./tailnet";
@@ -63,7 +66,11 @@ import { explainError, type Explained } from "./explain-error";
  * Tailscale account are listed too and pair with a click, Remote access
  * turning on first when it is off.
  */
-const emit = defineEmits<{ remote: [] }>();
+const emit = defineEmits<{
+  remote: [];
+  /** One of another machine's sessions, in a tab here. */
+  openSession: [machine: { id: string; name: string }, session: RemoteSession];
+}>();
 const { t } = useI18n();
 
 const name = ref(""),
@@ -390,15 +397,18 @@ async function pair() {
 }
 /** Why a machine's grant was not changed, said on its own row. */
 const grantProblems = ref(new Map<string, Explained>());
-async function regrant(peer: Peer, control: HTMLSelectElement) {
+async function regrant(peer: Peer, grant: Grant, control?: HTMLElement | null) {
   busy.value.add(peer.id);
   grantProblems.value.delete(peer.id);
   changed();
   try {
-    const saved = await regrantPeer(peer.id, control.value as Grant);
+    const saved = await regrantPeer(peer.id, grant);
     changed();
     // The list may have been read again meanwhile, and `peer` be of the one before.
-    Object.assign(peers.value?.find(other => other.id === peer.id) ?? peer, saved);
+    const row = peers.value?.find(other => other.id === peer.id) ?? peer;
+    Object.assign(row, saved);
+    // Saving it, whatever was chosen, is what was asked for.
+    if (row.link === "confirm") row.link = null;
   } catch (cause) {
     grantProblems.value.set(peer.id, explainError(t("change what {name} may do here", { name: peer.name }), cause));
     // What it may do now is the server's to say: an answer that was lost may have been a yes.
@@ -409,8 +419,11 @@ async function regrant(peer: Peer, control: HTMLSelectElement) {
   }
   await nextTick();
   // It was disabled meanwhile, which takes the focus off it.
-  if (document.activeElement === document.body) control.focus();
+  if (document.activeElement === document.body) control?.focus();
 }
+/** The answer to whether a machine may use this one; its buttons go with the question, and the grant is what is left. */
+const answerLink = (peer: Peer, grant: Grant, event: MouseEvent) =>
+  regrant(peer, grant, (event.currentTarget as HTMLElement).closest(".machine-row")?.querySelector("select"));
 /** The machines being removed, and why one was not: each said on its own row. */
 const removing = ref(new Set<string>()),
   removeProblems = ref(new Map<string, string>());
@@ -534,17 +547,30 @@ async function pairWith(machine: Discovered) {
 
 const sessionsOf = (listing: RemoteSessions, workspace: string) =>
   listing.sessions.filter(session => session.workspace_id === workspace);
+/** Where it is reached; nothing for one that is only away, or that waits, as no address is at fault. */
 const address = (peer: Peer) => {
+  if (peer.via === "borrowed") return t("Over the connection it made");
   const at = reachedAt(peer);
-  return at ? t(at.key, { host: at.host }) : t("No address this machine can reach");
+  if (at) return t(at.key, { host: at.host });
+  return peer.online === false || peer.link ? "" : t("No address this machine can reach");
 };
+/** Its address, version and whether it answers, in one line. */
+const summary = (peer: Peer) =>
+  [
+    address(peer),
+    peer.version,
+    peerState(peer) === "one-way" && (peer.link === "waiting" || peer.link === "old")
+      ? t("Cannot be used from here yet")
+      : t(STATE_LABELS[peerState(peer)]),
+  ]
+    .filter(Boolean)
+    .join(" · ");
 /** Its addresses that did not do, a line each; words not known here are said as they came. */
 const unusedLines = (peer: Peer) =>
   unusedAddresses(peer).map(({ key, at, problem }) => {
     const why = machineProblem(problem, t);
     return t(key, { address: t(at.key, { host: at.host }), why: why.original || why.text });
   });
-const state = (peer: Peer) => (peer.online === true ? "online" : peer.online === false ? "offline" : "one-way");
 const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "Calls here only" } as const;
 </script>
 
@@ -580,17 +606,14 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
         <LeavingRows :rows="peers" :row-key="peerId" :busy="[...removing]" v-slot="{ row: peer, leaving }"
           ><li v-leaving="leaving" class="machine-row">
             <div class="machine-line">
-              <span :class="['machine-dot', state(peer)]" aria-hidden="true" />
+              <span :class="['machine-dot', peerState(peer)]" aria-hidden="true" />
               <div class="machine-name">
                 <strong>{{ peer.name }}</strong>
-                <small :title="peer.url ?? undefined"
-                  >{{ address(peer) }}<template v-if="peer.version"> · {{ peer.version }}</template> ·
-                  {{ t(STATE_LABELS[state(peer)]) }}</small
-                >
+                <small :title="peer.url ?? undefined">{{ summary(peer) }}</small>
               </div>
               <div class="machine-buttons">
                 <button
-                  v-if="peer.url"
+                  v-if="peer.url || peer.online || open[peer.id]"
                   type="button"
                   class="small-button"
                   :aria-expanded="!!open[peer.id]"
@@ -598,7 +621,12 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
                 >
                   <Icon name="chevron" :size="12" :class="{ turned: open[peer.id] }" />{{ t("Sessions") }}
                 </button>
-                <button v-if="peer.granted === 'control'" type="button" class="small-button" @click="openWindow(peer)">
+                <button
+                  v-if="peer.granted === 'control' && peer.url"
+                  type="button"
+                  class="small-button"
+                  @click="openWindow(peer)"
+                >
                   <Icon name="arrow" :size="12" />{{ t("Open its window") }}
                 </button>
                 <button
@@ -614,7 +642,56 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
               </div>
             </div>
             <p v-for="note in routeNotes(peer)" :key="note" class="machine-hint machine-route">{{ t(note) }}</p>
-            <MachineProblem v-if="peer.problem" class="machine-problem" :problem="peer.problem" />
+            <p v-if="peer.link === 'waiting'" class="machine-hint machine-route" data-link="waiting">
+              {{
+                t("Waiting to be allowed on {machine}: press “Allow” in its Settings → Machines.", {
+                  machine: peer.name,
+                })
+              }}
+            </p>
+            <p v-else-if="peer.link === 'old'" class="machine-hint machine-route" data-link="old">
+              {{ t("This machine cannot reach it. Once Tendly on that computer is updated, both can use each other.") }}
+            </p>
+            <p
+              v-if="peer.online && peer.granted === 'control' && !opensWindow(peer)"
+              class="machine-hint machine-route"
+              data-no-window
+            >
+              {{ t("A browser cannot reach this computer. Open its sessions here.") }}
+            </p>
+            <div v-if="peer.link === 'confirm'" class="inline-notice machine-confirm" data-link="confirm">
+              <span>{{
+                t(
+                  peer.grant === "control"
+                    ? "{machine} can now use this computer too, over the connection this computer makes. You once gave it “{grant}”: it can start sessions here, use terminals and read the files in sessions."
+                    : "{machine} can now use this computer too, over the connection this computer makes. You once gave it “{grant}”: it can start sessions here, follow them, and run its tickets.",
+                  { machine: peer.name, grant: t(GRANT_LABELS[peer.grant]) },
+                )
+              }}</span>
+              <span class="machine-confirm-actions">
+                <button
+                  type="button"
+                  class="small-button"
+                  :disabled="busy.has(peer.id) || removing.has(peer.id)"
+                  @click="answerLink(peer, peer.grant, $event)"
+                >
+                  {{ t("Allow") }}
+                </button>
+                <button
+                  type="button"
+                  class="small-button"
+                  :disabled="busy.has(peer.id) || removing.has(peer.id)"
+                  @click="answerLink(peer, 'view', $event)"
+                >
+                  {{ t("Let it only look") }}
+                </button>
+              </span>
+            </div>
+            <MachineProblem
+              v-if="peer.problem && peer.link !== 'waiting'"
+              class="machine-problem"
+              :problem="peer.problem"
+            />
             <p v-for="line in unusedLines(peer)" :key="line" class="machine-hint machine-route" data-unused>
               {{ line }}
             </p>
@@ -636,7 +713,13 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
                 <select
                   :value="peer.grant"
                   :disabled="busy.has(peer.id) || removing.has(peer.id)"
-                  @change="regrant(peer, $event.target as HTMLSelectElement)"
+                  @change="
+                    regrant(
+                      peer,
+                      ($event.target as HTMLSelectElement).value as Grant,
+                      $event.target as HTMLSelectElement,
+                    )
+                  "
                 >
                   <option v-for="grant in GRANTS" :key="grant" :value="grant">{{ t(GRANT_LABELS[grant]) }}</option>
                 </select>
@@ -681,6 +764,13 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
                 <p v-if="!(open[peer.id] as RemoteSessions).sessions.length" class="machine-hint">
                   {{ t("No sessions there.") }}
                 </p>
+                <p v-else-if="peer.granted !== 'control'" class="machine-hint" data-view-only>
+                  {{
+                    t("To open these here, give this computer “Full control” in {machine}'s Settings → Machines.", {
+                      machine: peer.name,
+                    })
+                  }}
+                </p>
                 <div
                   v-for="workspace in (open[peer.id] as RemoteSessions).workspaces"
                   :key="workspace.id"
@@ -700,7 +790,11 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
                         v-if="peer.granted === 'control'"
                         type="button"
                         class="small-button"
-                        @click="openWindow(peer, session.id)"
+                        @click="
+                          peer.via === 'borrowed'
+                            ? emit('openSession', { id: peer.id, name: peer.name }, session)
+                            : openWindow(peer, session.id)
+                        "
                       >
                         {{ t("Open") }}
                       </button>
@@ -825,10 +919,9 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
         <p v-if="oneWay && !needsTailscale" class="machine-hint pair-one-way" role="status">
           {{
             t(
-              "The other machine has no address to reach this one at, so this pairing will go one way: only from here to there. For both ways, turn on Remote access here, or start Tendly with --lan on a shared network.",
+              "It does not matter that the other machine cannot reach this one: it will use the connection this one makes. Both need a version of Tendly that can do this.",
             )
           }}
-          <button type="button" class="link-button" @click="emit('remote')">{{ t("Remote access") }}</button>
         </p>
 
         <div v-if="needsTailscale" class="machine-guide" role="alert">
@@ -1145,6 +1238,22 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
   font-size: var(--text-xs);
   line-height: 1.5;
   color: var(--danger-ink);
+}
+.machine-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 0 0 0 19px;
+}
+.machine-confirm > span:first-child {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.machine-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 .machine-grants {
   display: flex;

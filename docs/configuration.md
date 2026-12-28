@@ -209,7 +209,8 @@ TENDLY_BROWSE_ROOTS        # optional directory-picker roots, OS path-list (`:` 
                            # default: working directory and home, or every drive on Windows
 TENDLY_WORKSPACE_ROOTS     # optional roots a new workspace may sit under; defaults to the browsing roots
 TENDLY_INSTANCE_LABEL      # optional UI label for isolated preview deployments; also this machine's name to paired machines
-TENDLY_PUBLIC_URL          # optional address other machines reach this one at (reverse proxy, LAN name), for pairing
+TENDLY_PUBLIC_URL          # optional address other machines reach this one at (reverse proxy, LAN name), for pairing;
+                           # not needed when this one reaches the other: see Paired machines in security.md
 ```
 
 In `config.toml` the two root lists may be written as TOML lists, and are joined the way the system splits them; use single quotes for Windows paths so backslashes stay literal:

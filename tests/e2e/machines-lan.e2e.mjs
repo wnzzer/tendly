@@ -167,7 +167,7 @@ test('with Tailscale off, a page open at localhost still pairs both ways over th
   } finally { await browser.close(); await plain.stop(); }
 });
 
-test('listening on this machine alone, it says pairing goes one way, and pairs all the same', { skip }, async () => {
+test('listening on this machine alone, it says the other uses the connection made here, and that works once paired', { skip }, async () => {
   const alone = await startGateway({ env: machine('mac-alone', '127.0.0.1', off) });
   const browser = await openBrowser(alone);
   try {
@@ -176,12 +176,13 @@ test('listening on this machine alone, it says pairing goes one way, and pairs a
     await page.locator('.pair-address input').fill(link);
     const note = page.locator('.pair-one-way');
     await note.waitFor();
-    assert.match(await note.innerText(), /单向[\s\S]*远程访问/);
+    assert.match(await note.innerText(), /连不到这台电脑也没关系[\s\S]*建立的连接/);
     await shoot(page, 'one-way-note');
     await page.locator('.pair-go').click();
     await page.locator('.machine-row').waitFor();
     const back = await machinesPage(theirs, there);
-    await rowSaying(back, 'mac-alone', /没有本机可以访问的地址.*仅能单向访问本机/);
+    const row = await rowSaying(back, 'mac-alone', /通过它建立的连接 · .*可访问/);
+    assert.equal(await row.getByRole('button', { name: '打开它的窗口' }).count(), 0, 'a browser has no way there');
   } finally { await browser.close(); await alone.stop(); }
 });
 
@@ -329,7 +330,7 @@ test('on Tailscale alone, the invite says why it has no LAN link, and the list t
     await page.locator('.pair-address input').fill(link);
     await page.locator('.pair-go').click();
     const row = await rowSaying(page, 'box-there', /可访问/);
-    assert.match(await row.innerText(), /对方要连回这台机器，只能经 Tailscale/);
+    assert.match(await row.innerText(), /对方会经 Tailscale 或这台电脑建立的连接使用它/);
     await page.evaluate(() => document.querySelector('.machine-row').scrollIntoView({ block: 'center' }));
     await shoot(page, 'list-back-by-tailscale');
   } finally { await browser.close(); await alone.stop(); }

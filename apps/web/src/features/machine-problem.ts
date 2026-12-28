@@ -9,6 +9,11 @@ import { pairReason } from "./peers";
 type Translate = (source: string, values?: Record<string, string>) => string;
 
 const REASONS: readonly (readonly [RegExp, string])[] = [
+  [
+    /connection it keeps to this machine is down/i,
+    "{machine} is out of reach. It connects again by itself once it is back.",
+  ],
+  [/which a browser cannot use/i, "A browser cannot reach {machine}. Open its sessions here instead."],
   // An address where something answered and did not prove to be the paired machine (peer_route.rs).
   [
     /does not hold this pairing/i,
@@ -59,6 +64,9 @@ const REASONS: readonly (readonly [RegExp, string])[] = [
   ],
 ];
 
+/** The server puts the machine's name in front of these. */
+const NAMED = /^(.+?) (?:cannot be reached: |is reached only by )/;
+
 /** `original` only where the words are not known here: there they are all there is. */
 export function machineProblem(problem: string | null | undefined, t: Translate): { text: string; original: string } {
   const said = problem?.trim() ?? "";
@@ -66,5 +74,5 @@ export function machineProblem(problem: string | null | undefined, t: Translate)
   const known = REASONS.find(([pattern]) => pattern.test(said))?.[1] ?? pairReason(said);
   return known === said
     ? { text: t("It gave a reason this page has no words for."), original: said }
-    : { text: t(known), original: "" };
+    : { text: t(known, { machine: NAMED.exec(said)?.[1] ?? t("Another machine") }), original: "" };
 }
