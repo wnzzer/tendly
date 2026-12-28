@@ -52,6 +52,11 @@ test('a trackpad pinch and Ctrl with the wheel leave the page as it is, and the 
 
   for (const [what, target] of Object.entries({ chat: timeline, terminal: shell, sidebar: page.locator('aside').first() })) {
     const { x, y } = await middle(target);
+    // It follows its end by small steps at first; what a pinch does is told only once it rests.
+    if (what === 'chat') {
+      let last;
+      await until(async () => { const now = await seen(timeline), rests = now === last; last = now; await page.waitForTimeout(rests ? 0 : 400); return rests; }, 10000, 'the conversation to rest');
+    }
     const held = what === 'chat' ? await seen(timeline) : undefined;
     // Looked at after each: one out and one in would end where they began.
     for (const gestureSourceType of ['mouse', 'touch']) for (const scaleFactor of [2, 0.5]) {
