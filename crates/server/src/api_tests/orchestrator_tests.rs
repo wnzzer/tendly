@@ -10,6 +10,12 @@ use tendly_domain::ReportState;
 use tendly_domain::TicketStage;
 use tendly_persistence::NewReport;
 
+/// How long to wait for something that is sure to come. A wait ends as soon as it
+/// comes, so this costs nothing when all is well. Passes of the scheduler take
+/// turns across the tests that run together, and one pass can wait for seconds:
+/// only a hang is given up on.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 pub(super) async fn brain_with_token(f: &Fixture) -> (Session, String) {
     let workspace = f
         .state
@@ -919,7 +925,7 @@ async fn the_scheduler_starts_workers_in_order_and_hands_their_reports_to_the_br
             })
             .count()
     };
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(PATIENCE, async {
         while told(&f) == 0 {
             crate::scheduler::pass(&f.state).await;
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1258,7 +1264,7 @@ async fn wait_checks_settled(f: &Fixture, requirement: &str, ticket_index: usize
             .iter()
             .any(|c| c["status"] == "running")
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(PATIENCE, async {
         loop {
             // A view can read a check as running from the store just before
             // the runner saves its result and lets go, and then show it as
@@ -1651,7 +1657,7 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
 
     // The brain receives the failure notice with which check failed and the output tail.
     crate::scheduler::pass(&f.state).await;
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(PATIENCE, async {
         loop {
             crate::scheduler::pass(&f.state).await;
             let events = f.state.store.conversation(brain).unwrap().events;
@@ -1741,7 +1747,7 @@ async fn ready_checks_run_in_worktree_notify_brain_on_failure_and_accept_wakes_d
     .await;
     assert_eq!(code, StatusCode::OK);
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(PATIENCE, async {
         loop {
             let view = view_of(&f, &requirement).await;
             if view["requirement"]["status"] == "done" {
@@ -1979,7 +1985,7 @@ async fn automatic_delivery_rechecks_when_a_new_ready_report_arrives_mid_command
     let wait_for_check = |name| {
         let marker = cwd.join(name);
         async move {
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(PATIENCE, async {
                 while !marker.exists() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -2165,7 +2171,7 @@ const PRINT_TARGET: &str = "printenv CARGO_TARGET_DIR || echo target-unset";
 /// cross-review a code ticket also gets is left running.
 #[cfg(unix)]
 async fn command_output(f: &Fixture, requirement: &str) -> String {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(PATIENCE, async {
         loop {
             let view = view_of(f, requirement).await;
             let condition = &view["tickets"][0]["acceptance"][0];
@@ -2871,10 +2877,9 @@ async fn tickets_can_add_and_update_branch_options_before_start() {
     assert_eq!(view["tickets"][1]["push_to"], json!([]));
 }
 
-/// The requirement's view once ticket `index` is held up. Its passes wait for
-/// those of the tests beside it, so only a hang is given up on.
+/// The requirement's view once ticket `index` is held up.
 async fn wait_stalled(f: &Fixture, requirement: &str, index: usize) -> Value {
-    tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(PATIENCE, async {
         loop {
             crate::scheduler::pass(&f.state).await;
             let view = view_of(f, requirement).await;
@@ -2899,7 +2904,7 @@ fn brain_told(f: &Fixture, brain: Uuid, words: &str) -> bool {
 }
 
 async fn wait_told(f: &Fixture, brain: Uuid, words: &str) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(PATIENCE, async {
         while !brain_told(f, brain, words) {
             crate::scheduler::pass(&f.state).await;
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2911,7 +2916,7 @@ async fn wait_told(f: &Fixture, brain: Uuid, words: &str) {
 
 pub(super) async fn wait_for_worker_idle(f: &Fixture, worker: Uuid) {
     // The terminal event is persisted before the runtime becomes idle.
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(PATIENCE, async {
         while crate::agent_sessions::activity(&f.state, worker) != "idle" {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2922,7 +2927,7 @@ pub(super) async fn wait_for_worker_idle(f: &Fixture, worker: Uuid) {
 
 pub(super) async fn wait_for_message_delivery(f: &Fixture, message: Uuid) {
     let reference = tendly_domain::Ref::uuid(tendly_domain::RefKind::Message, message);
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(PATIENCE, async {
         loop {
             let status = f.state.store.message_status(&reference).unwrap().unwrap();
             match status["delivery"].as_str() {
@@ -3929,7 +3934,7 @@ async fn a_global_brain_dispatches_to_two_repositories_and_checks_each_root() {
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{view}");
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(PATIENCE, async {
         loop {
             let view = view_of(&f, second).await;
             let checks = &view["requirement"]["acceptance"];
@@ -5240,7 +5245,7 @@ async fn watchdog_resumes_a_dangling_turn_once_then_marks_a_second_hang_blocked(
         .unwrap();
     std::fs::write(Path::new(&checkout).join("resume-wip.txt"), "wip").unwrap();
     for attempt in 0..2 {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(PATIENCE, async {
             while crate::conversations::stop_if_idle(&f.state, worker)
                 .await
                 .is_err()
@@ -5268,7 +5273,7 @@ async fn watchdog_resumes_a_dangling_turn_once_then_marks_a_second_hang_blocked(
         .unwrap();
         if attempt == 0 {
             crate::conversations::drain_agent_queue(&f.state).await;
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(PATIENCE, async {
                 while crate::agent_sessions::activity(&f.state, worker) != "idle" {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -5638,7 +5643,7 @@ pub(super) async fn set_paused(f: &Fixture, paused: bool) {
 }
 
 pub(super) async fn stop_idle(f: &Fixture, id: Uuid) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(PATIENCE, async {
         while crate::conversations::stop_if_idle(&f.state, id)
             .await
             .is_err()
@@ -5731,7 +5736,7 @@ async fn paused_dispatch_starts_no_worker_resume_or_implied_brain_start_until_re
     .await
     .unwrap();
     crate::scheduler::pass(&f.state).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(PATIENCE, async {
         while crate::agent_sessions::activity(&f.state, worker) != "idle" {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -6012,7 +6017,7 @@ async fn brain_attachment_is_stored_previewed_and_sent_from_the_client_directory
 }
 
 async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(PATIENCE, async {
         while !ready() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -7565,7 +7570,7 @@ async fn a_question_offers_replies_a_command_and_a_check_that_answers_it_when_do
                         .is_some_and(|text| text.contains(words))
             })
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(PATIENCE, async {
         while !told("Tendly detected it automatically") {
             crate::conversations::drain_agent_queue(&f.state).await;
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -8481,7 +8486,7 @@ async fn a_reported_rate_limit_replaces_the_worker_in_its_worktree_without_wakin
             .is_empty()
     );
     f.state.store.clear_endpoint_outcomes(spare_id).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(PATIENCE, async {
         loop {
             crate::scheduler::pass(&f.state).await;
             let view = view_of(&f, &requirement).await;
@@ -8956,7 +8961,7 @@ async fn automatic_check_succeeding_after_worker_exit_restarts_a_worker_or_wakes
     assert_eq!(t["checkout_path"], checkout_path);
     assert_eq!(t["restarts"][0]["by"], "scheduler");
     wait_event(&f, new_worker, "turn", Some("completed")).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(PATIENCE, async {
         loop {
             crate::conversations::drain_agent_queue(&f.state).await;
             let events = f.state.store.conversation(new_worker).unwrap().events;
@@ -9205,7 +9210,7 @@ async fn wait_worker_settled(f: &Fixture, worker: Uuid) {
     // The fixture worker's initial turn completes without calling tendly_report,
     // which triggers one REPORT-LOOP reminder turn. Waiting for two completed
     // turns and idle prevents that background reminder from racing with tests.
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(PATIENCE, async {
         loop {
             let completed = f
                 .state
@@ -9267,7 +9272,7 @@ async fn blocked_report_without_endpoint_failure_does_not_hold_or_switch_endpoin
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(PATIENCE, async {
         loop {
             let completed = f
                 .state
