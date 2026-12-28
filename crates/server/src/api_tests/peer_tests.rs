@@ -1752,6 +1752,61 @@ async fn when_the_time_for_all_addresses_is_over_what_is_known_of_each_is_kept()
     stop(server).await;
 }
 
+/// What is listed of a machine whose LAN address answered 403 a moment ago,
+/// when now none of its addresses says anything until the time for all is over.
+/// The LAN address is come to again by then, unless there is `one_more`.
+async fn silent_after_a_refusal(one_more: bool) -> (Value, String) {
+    let (there, address, server) = proving().await;
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (id, _) = paired(&here, &there, address, peers::Grant::View).await;
+    let id: uuid::Uuid = id.parse().unwrap();
+    let nowhere = || listen("127.0.0.1:0".parse().unwrap());
+    let free = nowhere().await;
+    let refusing = free.local_addr().unwrap();
+    drop(free);
+    let (_, refusal) = stranger(refusing, 403).await;
+    let lan = format!("http://{refusing}/");
+    let first = lan.clone();
+    here.state
+        .peers
+        .amend(id, move |peer| peer.lan = Some(first));
+    assert_eq!(listed(&here).await["online"], true);
+    stop(refusal).await;
+    stop(server).await;
+
+    let _silent = [listen(refusing).await, listen(address).await];
+    let (away, more) = (nowhere().await, nowhere().await);
+    let last = format!("https://{}/", away.local_addr().unwrap());
+    let set = one_more.then(|| format!("http://{}/", more.local_addr().unwrap()));
+    let first = lan.clone();
+    here.state.peers.amend(id, move |peer| {
+        peer.set = set;
+        peer.lan = Some(first);
+        peer.away = Some(last);
+    });
+    (listed(&here).await, lan)
+}
+
+#[tokio::test]
+async fn an_address_tried_again_when_the_time_is_over_is_not_told_as_it_failed_before() {
+    let ((again, lan), (not_again, other)) =
+        tokio::join!(silent_after_a_refusal(false), silent_after_a_refusal(true));
+    for (peer, lan, words, not) in [
+        (&again, lan, "ran out before", "(403)"),
+        (&not_again, other, "(403)", "ran out before"),
+    ] {
+        assert_eq!(
+            (&peer["online"], &peer["url"]),
+            (&json!(false), &json!(lan)),
+            "{peer}"
+        );
+        let problem = peer["problem"].as_str().unwrap();
+        assert!(problem.contains(words), "{words}: {peer}");
+        assert!(!problem.contains(not), "{not}: {peer}");
+    }
+    assert_eq!(again["unused"].as_array().unwrap().len(), 2, "{again}");
+}
+
 #[tokio::test]
 async fn a_window_opens_on_the_lan_and_over_tailscale_when_that_is_asked_for() {
     let (mut there, address, server) = proving().await;

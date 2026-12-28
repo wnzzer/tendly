@@ -1130,21 +1130,18 @@ impl<'a> Walk<'a> {
     }
 
     /// The time for all addresses together is over. What is known of them stays:
-    /// the one being tried did not get to answer, and those put off had failed
-    /// a moment ago. That says nothing new of any address, so nothing is kept.
+    /// those put off and not come to again had failed a moment ago, and the one
+    /// being tried did not get to answer, whatever it said before. That says
+    /// nothing new of any address, so nothing is kept.
     pub(crate) fn ran_out(&mut self) {
-        let trying = self.trying.take();
-        for base in self.put_off.drain(..).chain(trying.clone()) {
-            if self.misses.iter().any(|(known, _)| *known == base) {
-                continue;
-            }
+        for base in self.put_off.drain(..) {
             let line = self.state.peers.lines().get(self.peer.id, &base);
-            let miss = match line.map(|line| line.seen) {
-                Some(Seen::Bad(Some(miss))) => miss,
-                _ if trying.as_ref() == Some(&base) => Miss::from(RAN_OUT.to_owned()),
-                _ => continue,
-            };
-            self.misses.push((base, miss));
+            if let Some(Seen::Bad(Some(miss))) = line.map(|line| line.seen) {
+                self.misses.push((base, miss));
+            }
+        }
+        if let Some(base) = self.trying.take() {
+            self.misses.push((base, Miss::from(RAN_OUT.to_owned())));
         }
     }
 
