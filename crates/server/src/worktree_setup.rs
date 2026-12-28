@@ -317,7 +317,7 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 /// What the setup command inherits from the server, and where Cargo builds
 /// when the worktree is a worker's own: the rule its client and its checks
 /// follow too.
-async fn command_environment(
+pub(crate) async fn command_environment(
     state: &AppState,
     session: SessionId,
     worktree: &Path,
@@ -337,6 +337,8 @@ async fn command_environment(
             )
             .collect(),
     };
+    // Nothing the session has can set it again: a TENDLY_ name is refused.
+    crate::launch::withhold_state_dir(&mut spec.env, &mut spec.env_remove);
     let overrides = session
         .environment
         .iter()

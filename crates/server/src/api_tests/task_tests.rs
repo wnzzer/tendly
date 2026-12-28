@@ -445,6 +445,14 @@ async fn a_new_worktree_is_prepared_before_its_session_starts() {
         fs::read_to_string(tree.join("from-home.txt")).unwrap(),
         "one\n"
     );
+    // A Tendly the command starts does not open this one's state.
+    let environment = crate::worktree_setup::command_environment(&f.state, id, &tree).await;
+    let Ok(environment) = environment else {
+        panic!("no environment");
+    };
+    let state_dir = "TENDLY_STATE_DIR".to_owned();
+    assert!(environment.env_remove.contains(&state_dir));
+    assert!(!environment.env.contains_key(&state_dir));
     // Copied dependencies are ignored files: only what the command made shows.
     assert_eq!(git(&tree, &["status", "--porcelain"]), "?? from-home.txt");
     let events = f.state.store.conversation(id).unwrap().events;
