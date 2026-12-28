@@ -7124,15 +7124,22 @@ function keydown(event: KeyboardEvent) {
   color: var(--ink-soft);
   position: relative;
   isolation: isolate;
-  overflow: hidden;
-  background: var(--teal-soft);
+  /* Not `overflow`, which would keep the light from under the dashes; they lie over it. */
+  clip-path: inset(0 round var(--radius-md));
+  border: 1px solid transparent;
+}
+.chat-boot-chip::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
   border: 1px dashed var(--line);
+  border-radius: inherit;
 }
 /* The light is a strip two of its waves long that moves on by one of them. */
 .chat-boot-chip::before {
   content: "";
   position: absolute;
-  inset: 0 auto 0 -300%;
+  inset: -1px auto -1px calc(-200% - 1px);
   z-index: -1;
   width: 400%;
   background: linear-gradient(90deg, var(--teal-soft) 0%, var(--surface) 50%, var(--teal-soft) 100%) 0 0/50% 100%;
