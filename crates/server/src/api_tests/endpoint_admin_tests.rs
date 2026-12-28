@@ -652,6 +652,8 @@ async fn a_host_configuration_endpoint_is_paused_and_configured_without_touching
                 efforts: Vec::new(),
                 reports_efforts: false,
                 codex_fast: false,
+                codex_fast_unstated: false,
+                reports_tiers: false,
                 is_default: true,
                 context_window: None,
                 published_context: None,

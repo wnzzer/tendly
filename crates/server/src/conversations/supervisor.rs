@@ -86,15 +86,17 @@ pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<Cha
         return Ok(runtime);
     }
     let speed = crate::codex_chat::SharedSpeed::default();
+    let mut ask = None;
     if session.provider == ProviderKind::Codex {
         let fast = db(state, move |store| store.codex_fast(id)).await?;
         speed.lock().expect("Codex speed").fast = fast;
+        ask = super::speed::endpoint(state, session, &speed);
     }
     let adapter = match session.provider {
         ProviderKind::Pi => crate::pi_chat::adapter(&spec.env, &spec.env_remove),
         ProviderKind::Gemini => crate::gemini_chat::adapter(&spec.env, &spec.env_remove),
         ProviderKind::ClaudeCode => crate::claude_chat::adapter(&spec.env, &spec.env_remove),
-        _ => crate::codex_chat::with_speed(&spec.env, &spec.env_remove, speed.clone()),
+        _ => crate::codex_chat::with_speed(&spec.env, &spec.env_remove, speed.clone(), ask),
     };
     let runtime = supervise_adapter(state, session, adapter, init, speed).await?;
     *runtime.launch_window.lock().expect("launch window") = Some(window);

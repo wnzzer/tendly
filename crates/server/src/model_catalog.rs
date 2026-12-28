@@ -21,8 +21,15 @@ pub struct ModelEntry {
     pub efforts: Vec<String>,
     #[serde(skip)]
     pub reports_efforts: bool,
+    #[serde(skip)]
+    pub reports_tiers: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub codex_fast: bool,
+    /// A Codex endpoint that lists this model without saying anything of
+    /// service tiers, as a standard `/v1/models` does. Neither an offer of
+    /// Fast nor a refusal: the person may ask for it, and the endpoint decides.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub codex_fast_unstated: bool,
     /// The model this configuration resolves to when none is named. Reported so
     /// a session that has not started can offer that model's levels rather than
     /// guessing from the first row, or offering none at all.
@@ -122,13 +129,66 @@ pub fn list_url(profile: &EndpointProfile) -> Result<Url, ApiError> {
     url.set_path(&format!("{path}{suffix}"));
     Ok(url)
 }
+/// The tiers a row lists, none included, in either spelling.
+fn service_tiers(row: &Value) -> Option<&Vec<Value>> {
+    ["serviceTiers", "service_tiers"]
+        .iter()
+        .find_map(|key| row[*key].as_array())
+}
+
 /// An explicit Fast tier on this endpoint, never inferred from a model name.
 pub(crate) fn offers_fast(row: &Value) -> bool {
-    row["serviceTiers"].as_array().is_some_and(|tiers| {
+    service_tiers(row).is_some_and(|tiers| {
         tiers
             .iter()
             .any(|tier| tier["id"] == "priority" && tier["name"] == "Fast")
     })
+}
+
+/// Whether this Codex profile runs against an address or key of its own, whose
+/// model list is the endpoint's and not the client's. The client's own list
+/// always states the tiers; an endpoint's usually does not.
+pub(crate) fn codex_api(state: &crate::AppState, profile: &EndpointProfile) -> bool {
+    profile.provider == tendly_domain::ProviderKind::Codex
+        && profile.native_config.is_none()
+        && crate::endpoint_network::connection(&state.state_dir, profile).is_ok_and(|connection| {
+            connection.profile.endpoint_url.is_some() || connection.secret.is_some()
+        })
+}
+
+/// The row Codex takes a model's metadata from: the longest listed name it
+/// starts with, else the same without one leading `namespace/`. A model that
+/// matches none is run, but a tier asked for it is silently left out of the
+/// request (seen in 0.179, `find_model_from_candidates`).
+pub(crate) fn known_to_codex<'a, T>(
+    rows: &'a [T],
+    id: impl Fn(&T) -> Option<&str>,
+    model: &str,
+) -> Option<&'a T> {
+    let longest = |model: &str| {
+        rows.iter()
+            .filter_map(|row| Some((id(row)?.len(), row)))
+            .filter(|(_, row)| id(row).is_some_and(|id| model.starts_with(id)))
+            .max_by_key(|(length, _)| *length)
+            .map(|(_, row)| row)
+    };
+    longest(model).or_else(|| {
+        let (namespace, name) = model.split_once('/')?;
+        let plain = !namespace.is_empty()
+            && namespace
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        (plain && !name.contains('/')).then(|| longest(name))?
+    })
+}
+
+/// A Codex API endpoint's own list, whose rows may leave their tiers out.
+pub(crate) fn endpoint_models(value: Value, source: String) -> Result<ModelCatalog, ApiError> {
+    let mut catalog = parse_models(value, source)?;
+    for model in &mut catalog.models {
+        model.codex_fast_unstated = !model.reports_tiers;
+    }
+    Ok(catalog)
 }
 
 pub(crate) fn parse_models(value: Value, source_url: String) -> Result<ModelCatalog, ApiError> {
@@ -190,6 +250,9 @@ pub(crate) fn parse_models(value: Value, source_url: String) -> Result<ModelCata
             name: name.into(),
             efforts,
             codex_fast: offers_fast(row),
+            // Said only of an endpoint's own list (`fetch`).
+            codex_fast_unstated: false,
+            reports_tiers: service_tiers(row).is_some(),
             reports_efforts: row
                 .get("supportedReasoningEfforts")
                 .is_some_and(Value::is_array),
@@ -223,13 +286,25 @@ pub(crate) fn parse_models(value: Value, source_url: String) -> Result<ModelCata
 }
 /// A value read from somewhere slow, kept: a fresh one is returned as it is,
 /// a stale one as it is while one refresh runs in the background, and only
-/// the first read for a key waits. A failed refresh keeps what was there.
+/// the first read for a key waits. A failed refresh keeps what was there, and
+/// so does one that began before the read that is kept: answers may cross.
 pub struct Revalidating<T> {
-    entries: std::sync::Mutex<std::collections::HashMap<String, (tokio::time::Instant, T)>>,
+    entries: std::sync::Mutex<std::collections::HashMap<String, Kept<T>>>,
     refreshing: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Numbers the reads in the order they begin.
+    reads: std::sync::atomic::AtomicU64,
+    /// The key of each value as it is kept.
+    changes: tokio::sync::broadcast::Sender<String>,
     fresh: Duration,
     /// An entry not read for this long is forgotten (an edited profile's).
     keep: Duration,
+}
+
+struct Kept<T> {
+    at: tokio::time::Instant,
+    /// The read it came from; see [`Revalidating::begin`].
+    read: u64,
+    value: T,
 }
 
 impl<T: Clone + Send + 'static> Revalidating<T> {
@@ -237,6 +312,8 @@ impl<T: Clone + Send + 'static> Revalidating<T> {
         std::sync::Arc::new(Self {
             entries: Default::default(),
             refreshing: Default::default(),
+            reads: Default::default(),
+            changes: tokio::sync::broadcast::channel(64).0,
             fresh,
             keep,
         })
@@ -252,7 +329,7 @@ impl<T: Clone + Send + 'static> Revalidating<T> {
             .lock()
             .expect("revalidating cache")
             .get(&key)
-            .cloned();
+            .map(|kept| (kept.at, kept.value.clone()));
         if let Some((at, value)) = cached {
             if at.elapsed() >= self.fresh
                 && self
@@ -262,9 +339,10 @@ impl<T: Clone + Send + 'static> Revalidating<T> {
                     .insert(key.clone())
             {
                 let cache = self.clone();
+                let read = self.begin();
                 tokio::spawn(async move {
                     if let Ok(value) = fetch().await {
-                        cache.store(key.clone(), value);
+                        cache.store(key.clone(), read, value);
                     }
                     cache
                         .refreshing
@@ -275,9 +353,9 @@ impl<T: Clone + Send + 'static> Revalidating<T> {
             }
             return Ok(value);
         }
+        let read = self.begin();
         let value = fetch().await?;
-        self.store(key, value.clone());
-        Ok(value)
+        Ok(self.store(key, read, value))
     }
     /// What is kept for `key`, fresh or not, without reading anything.
     pub fn peek(&self, key: &str) -> Option<T> {
@@ -285,12 +363,33 @@ impl<T: Clone + Send + 'static> Revalidating<T> {
             .lock()
             .expect("revalidating cache")
             .get(key)
-            .map(|(_, value)| value.clone())
+            .map(|kept| kept.value.clone())
     }
-    fn store(&self, key: String, value: T) {
-        let mut entries = self.entries.lock().expect("revalidating cache");
-        entries.retain(|_, (at, _)| at.elapsed() < self.keep);
-        entries.insert(key, (tokio::time::Instant::now(), value));
+    /// The number of a read that begins now, to store its answer with.
+    pub(crate) fn begin(&self) -> u64 {
+        1 + self
+            .reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Keeps what read number `read` answered, unless a later one has answered
+    /// already. Returns what is kept now.
+    pub(crate) fn store(&self, key: String, read: u64, value: T) -> T {
+        {
+            let mut entries = self.entries.lock().expect("revalidating cache");
+            entries.retain(|_, kept| kept.at.elapsed() < self.keep);
+            if let Some(kept) = entries.get(&key).filter(|kept| kept.read > read) {
+                return kept.value.clone();
+            }
+            let at = tokio::time::Instant::now();
+            let value = value.clone();
+            entries.insert(key.clone(), Kept { at, read, value });
+        }
+        let _ = self.changes.send(key);
+        value
+    }
+    /// The keys whose value is stored from now on.
+    pub(crate) fn changes(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.changes.subscribe()
     }
 }
 
@@ -304,8 +403,13 @@ pub fn catalog_cache() -> std::sync::Arc<Revalidating<ModelCatalog>> {
     Revalidating::new(CATALOG_FRESH, Duration::from_secs(24 * 3600))
 }
 
-fn cache_key(state: &crate::AppState, profile: &EndpointProfile) -> String {
+pub(crate) fn cache_key(state: &crate::AppState, profile: &EndpointProfile) -> String {
     let connection = crate::endpoint_health::Key::new(state, profile);
+    // An API endpoint's list is the connection's: a session on another of its
+    // models reads the one the endpoint gave, and sees it refreshed.
+    if codex_api(state, profile) {
+        return format!("codex-api:{connection:?}");
+    }
     format!(
         "{connection:?}:{}",
         serde_json::to_string(profile).unwrap_or_default()
@@ -329,12 +433,78 @@ pub async fn discover_cached(
         .await
 }
 
+/// Whether the list kept under `key` is one that the Fast of a session on this
+/// profile is judged by.
+pub(crate) fn judges(state: &crate::AppState, profile: &EndpointProfile, key: &str) -> bool {
+    key == cache_key(state, profile) || (key == codex_list_key(state) && codex_api(state, profile))
+}
+
+fn codex_list_key(state: &crate::AppState) -> String {
+    let program = crate::clients::program(&state.state_dir, &tendly_domain::ProviderKind::Codex);
+    format!("codex-own-list:{program}")
+}
+
+/// The models the installed Codex knows by itself, which is also what it goes
+/// by on an API endpoint. None when it cannot say, which is not asked again
+/// until the answer is due anyway.
+#[cfg(not(test))]
+pub(crate) async fn codex_list(
+    state: &crate::AppState,
+    profile: &EndpointProfile,
+) -> Option<ModelCatalog> {
+    let network = Network::of(&state.state_dir, profile).ok()?;
+    let directory = state.state_dir.clone();
+    let key = codex_list_key(state);
+    let read = state
+        .model_catalog
+        .clone()
+        .get(key.clone(), move || async move {
+            let client = crate::adapters::agent(tendly_domain::ProviderKind::Codex)?;
+            unconfigured_models(&directory, client, &network).await
+        })
+        .await;
+    let list = read.unwrap_or_else(|_| {
+        let none = ModelCatalog {
+            models: Vec::new(),
+            source_url: String::new(),
+            has_more: false,
+            fetched_at: chrono::Utc::now(),
+        };
+        // Numbered before any read: an answer that is there stays.
+        state.model_catalog.store(key, 0, none)
+    });
+    (!list.models.is_empty()).then_some(list)
+}
+
+/// A test says what its Codex knows; the one installed here is not asked.
+#[cfg(test)]
+pub(crate) async fn codex_list(
+    state: &crate::AppState,
+    _profile: &EndpointProfile,
+) -> Option<ModelCatalog> {
+    state.model_catalog.peek(&codex_list_key(state))
+}
+
+#[cfg(test)]
+pub(crate) fn remember_codex_list(state: &crate::AppState, rows: Option<Value>) {
+    let key = codex_list_key(state);
+    match rows {
+        Some(rows) => {
+            let list = parse_models(rows, "fixture".into()).unwrap();
+            let read = state.model_catalog.begin();
+            state.model_catalog.store(key, read, list);
+        }
+        None => drop(state.model_catalog.entries.lock().unwrap().remove(&key)),
+    }
+}
+
 /// Keep `catalog` as this profile's list, as a read would.
 #[cfg(test)]
 pub(crate) fn remember(state: &crate::AppState, profile: &EndpointProfile, catalog: ModelCatalog) {
+    let read = state.model_catalog.begin();
     state
         .model_catalog
-        .store(cache_key(state, profile), catalog);
+        .store(cache_key(state, profile), read, catalog);
 }
 
 /// The list last read for this profile, if any, without asking again.
@@ -347,9 +517,9 @@ pub async fn refresh(
     profile: &EndpointProfile,
 ) -> Result<ModelCatalog, ApiError> {
     let key = cache_key(state, profile);
+    let read = state.model_catalog.begin();
     let catalog = discover_inner(state, profile, true).await?;
-    state.model_catalog.store(key, catalog.clone());
-    Ok(catalog)
+    Ok(state.model_catalog.store(key, read, catalog))
 }
 
 /// Reads every profile's model list in the background as the server starts,
@@ -610,7 +780,11 @@ async fn fetch(
         .shown_as
         .clone()
         .unwrap_or_else(|| url.to_string());
-    let catalog = parse_models(value, source)?;
+    let catalog = if connection.profile.provider == tendly_domain::ProviderKind::Codex {
+        endpoint_models(value, source)?
+    } else {
+        parse_models(value, source)?
+    };
     if let Some((health, key, started)) = evidence {
         health.catalog(key, started, false);
     }
@@ -735,6 +909,8 @@ pub(crate) fn parse_claude_models(value: Value) -> Result<ModelCatalog, ApiError
             efforts,
             reports_efforts: true,
             codex_fast: false,
+            codex_fast_unstated: false,
+            reports_tiers: false,
             // Codex marks the row its configuration resolves to; a catalog that
             // marks none leaves the field false rather than electing one.
             is_default: row
@@ -810,6 +986,25 @@ mod revalidating_tests {
             cache.get("p".into(), counted(&calls, "v4")).await,
             Ok("v2".into())
         );
+    }
+
+    #[tokio::test]
+    async fn an_answer_counts_from_when_it_was_asked_for_and_only_a_kept_one_is_told() {
+        let cache = Revalidating::new(Duration::from_secs(300), Duration::from_secs(3600));
+        let mut changes = cache.changes();
+        let keep = |read, value: &str| cache.store("p".into(), read, value.to_owned());
+        // What stands in for a failed read gives way to any answer, never the reverse.
+        let (early, late) = (cache.begin(), cache.begin());
+        assert_eq!(keep(0, "none"), "none");
+        assert_eq!(keep(late, "new"), "new");
+        assert_eq!(keep(early, "old"), "new");
+        assert_eq!(keep(0, "none"), "new");
+        assert_eq!(cache.peek("p").as_deref(), Some("new"));
+        assert_eq!(keep(cache.begin(), "newer"), "newer");
+        for _ in ["none", "new", "newer"] {
+            assert_eq!(changes.try_recv().unwrap(), "p");
+        }
+        assert!(changes.try_recv().is_err());
     }
 
     #[tokio::test(start_paused = true)]
@@ -956,6 +1151,59 @@ mod tests {
         assert_eq!(result.models.len(), 2);
         assert_eq!(result.models[0].id, "actual-model-a");
         server.await.unwrap();
+    }
+    /// An endpoint that offers Fast, one that lists tiers without it, and one
+    /// that says nothing are three answers; only a Codex endpoint gives the last.
+    #[tokio::test]
+    async fn an_endpoint_silent_on_fast_is_told_from_one_without_it() {
+        for (provider, silent) in [(ProviderKind::Codex, true), (ProviderKind::Pi, false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 8192];
+                assert!(socket.read(&mut buf).await.unwrap() > 0);
+                let body = r#"{"data":[
+                    {"id":"a-fast","serviceTiers":[{"id":"priority","name":"Fast"}]},
+                    {"id":"b-none","serviceTiers":[]},
+                    {"id":"c-other","serviceTiers":[{"id":"flex","name":"Flex"}]},
+                    {"id":"d-silent","object":"model"}]}"#;
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            });
+            let mut profile = profile(format!("http://{address}/v1"));
+            profile.provider = provider;
+            let result = fetch(&connection(profile, None), &direct(), None)
+                .await
+                .unwrap();
+            let said: Vec<_> = result
+                .models
+                .iter()
+                .map(|m| (m.codex_fast, m.codex_fast_unstated))
+                .collect();
+            assert_eq!(
+                said,
+                [
+                    (true, false),
+                    (false, false),
+                    (false, false),
+                    (false, silent)
+                ]
+            );
+            // Another version reads the old field alone, as it was.
+            let row = serde_json::to_value(&result.models[1]).unwrap();
+            assert_eq!(row, serde_json::json!({"id":"b-none","name":"b-none"}));
+            server.await.unwrap();
+        }
+        // The client's own list, as an account signed in to ChatGPT has it.
+        let packet = serde_json::json!({"id":2,"result":{"data":[{"id":"gpt-old"}]}});
+        let crate::adapters::CatalogStep::Done(Ok(own)) =
+            crate::adapters::agent(ProviderKind::Codex)
+                .unwrap()
+                .catalog_step(&packet, &mut 1)
+        else {
+            panic!("no list")
+        };
+        assert!(!own.models[0].codex_fast && !own.models[0].codex_fast_unstated);
     }
     #[test]
     fn url_and_alias_rules() {

@@ -62,6 +62,7 @@ async fn greeting(state: &AppState, id: SessionId, after: Option<u64>) -> Result
 }
 async fn stream(state: AppState, id: SessionId, socket: WebSocket, after: Option<u64>) {
     let mut events = state.chats.channel(id).subscribe();
+    let mut lists = state.model_catalog.changes();
     let (mut sender, mut receiver) = socket.split();
     let Ok((initial, mut last_seq)) = greeting(&state, id, after).await else {
         return;
@@ -79,6 +80,11 @@ async fn stream(state: AppState, id: SessionId, socket: WebSocket, after: Option
                 if let Some(seq)=value["seq"].as_u64(){if seq<=last_seq{continue;}last_seq=seq;}
                 if value["type"]=="snapshot" && let Some(seq)=value["events"].as_array().and_then(|v|v.last()).and_then(|v|v["seq"].as_u64()){last_seq=seq;}
                 if crate::send_frame(&mut sender,Message::Text(value.to_string().into())).await.is_err(){break;}
+            }
+            // A list read again may say something else of Fast.
+            list=lists.recv()=> {
+                let judged=match list {Ok(key)=>super::speed::judged_by(&state,id,&key).await,Err(broadcast::error::RecvError::Lagged(_))=>true,Err(_)=>break};
+                if judged && crate::send_frame(&mut sender,Message::Text(json!({"type":"codex_speed_changed"}).to_string().into())).await.is_err(){break;}
             }
             incoming=receiver.next()=>match incoming {
                 Some(Ok(Message::Ping(bytes)))=>{if crate::send_frame(&mut sender,Message::Pong(bytes)).await.is_err(){break;}},

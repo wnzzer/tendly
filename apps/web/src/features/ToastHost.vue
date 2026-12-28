@@ -41,8 +41,9 @@ let within: HTMLDialogElement | undefined;
 // After this component's own patch: only then has the host moved.
 function settle() {
   const element = host.value;
-  if (dialog.value && element?.isConnected && element.showPopover && !element.matches(":popover-open"))
-    element.showPopover();
+  // A dialog opened since the last render is only in the next one.
+  const ready = element?.isConnected && element.hasAttribute("popover") && element.showPopover;
+  if (dialog.value && ready && !element.matches(":popover-open")) element.showPopover();
   if (dialog.value !== within) {
     within = dialog.value;
     letGo();

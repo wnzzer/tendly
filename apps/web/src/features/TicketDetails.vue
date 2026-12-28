@@ -94,7 +94,12 @@ const endpoint = ref(
   props.destinations.some(profile => profile.id === props.ticket.endpoint_id) ? (props.ticket.endpoint_id ?? "") : "",
 );
 const model = ref(endpoint.value ? (props.ticket.model ?? "") : "");
-const fast = ref(!!endpoint.value && !!props.ticket.codex_fast);
+/** The speed the person chose here. Without one the ticket's own goes on, with its endpoint only, and is not sent. */
+const chosenFast = ref<boolean>();
+const fast = computed(
+  () =>
+    chosenFast.value ?? (!!endpoint.value && endpoint.value === props.ticket.endpoint_id && !!props.ticket.codex_fast),
+);
 const effort = ref(endpoint.value ? (props.ticket.effort ?? "") : "");
 const profile = computed(() => props.destinations.find(profile => profile.id === endpoint.value));
 const selected = computed(() => props.profiles.find(profile => profile.id === props.ticket.endpoint_id));
@@ -103,6 +108,10 @@ const options = ref<{
   default_model?: string | null;
   efforts: string[];
   catalog_error?: string;
+  /** For a model the list does not name. */
+  codex_fast_unstated?: boolean;
+  /** Its list could not be read, so Fast would not be sent. */
+  codex_fast_unread?: boolean;
 }>();
 const catalogError = ref("");
 const loading = ref(false);
@@ -121,9 +130,18 @@ const efforts = computed(
     options.value?.efforts ??
     [],
 );
-const offersFast = computed(
-  () => options.value?.models.find(entry => entry.id === (model.value || defaultModel.value))?.codex_fast === true,
+const fastModel = computed(
+  () => options.value?.models.find(entry => entry.id === (model.value || defaultModel.value)) ?? options.value,
 );
+const fastUnstated = computed(() => fastModel.value?.codex_fast_unstated === true);
+const fastUnknown = computed(
+  () => !!fastModel.value && "codex_fast_unknown" in fastModel.value && !!fastModel.value.codex_fast_unknown,
+);
+const offersFast = computed(
+  () => fastUnstated.value || (!!fastModel.value && "codex_fast" in fastModel.value && !!fastModel.value.codex_fast),
+);
+/** Fast was on, and the model just picked is without it. */
+const fastDropped = ref(false);
 const speedRefresh = ref(0);
 watch(
   () => props.ticket,
@@ -145,7 +163,8 @@ watch(
     if (previous) {
       model.value = "";
       effort.value = "";
-      fast.value = false;
+      chosenFast.value = undefined;
+      fastDropped.value = false;
     }
     if (!id) return;
     try {
@@ -163,7 +182,9 @@ watch(
 function pickModel(id: string) {
   if (model.value !== id) effort.value = "";
   model.value = id;
-  if (!offersFast.value) fast.value = false;
+  fastDropped.value = (fast.value || fastDropped.value) && !offersFast.value;
+  // The form says so, and picking the first model again does not bring it back.
+  if (fast.value && !offersFast.value) chosenFast.value = false;
   modelChip.value?.close(true);
 }
 
@@ -174,7 +195,7 @@ function save() {
     endpointId: profile.value.id,
     model: model.value,
     effort: effort.value,
-    codex_fast: fast.value && offersFast.value,
+    codex_fast: chosenFast.value && offersFast.value,
   });
 }
 
@@ -411,10 +432,19 @@ function cancel() {
 const scrolled = ref(false);
 
 useModalDialog(dialog, () => `[data-menu-row][data-ticket="${props.ticket.id}"]`);
+/** What the next turn will use also depends on the endpoint's list, which changes without the ticket. */
+const SPEED_EVERY = 3000;
+let speedTimer: ReturnType<typeof setInterval> | undefined;
 onMounted(() => {
   document.addEventListener("pointerdown", outside, true);
+  speedTimer = setInterval(() => {
+    if (!document.hidden) speedRefresh.value++;
+  }, SPEED_EVERY);
 });
-onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true));
+onBeforeUnmount(() => {
+  document.removeEventListener("pointerdown", outside, true);
+  clearInterval(speedTimer);
+});
 </script>
 
 <template>
@@ -697,10 +727,19 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
               :ticket-id="ticket.id"
               :draft="fast"
               :supported="loading ? undefined : offersFast"
+              :unstated="fastUnstated"
+              :unknown-model="fastUnknown"
+              :unread="options?.codex_fast_unread"
               :disabled="busy || loading"
-              @pick="fast = $event"
+              @pick="
+                chosenFast = $event;
+                fastDropped = false;
+              "
             />
           </template>
+          <p v-if="fastDropped" class="td-hint" role="status">
+            {{ t("Fast was turned off: this model cannot use it.") }}
+          </p>
           <p v-if="profile && options && !efforts.length" class="td-hint">
             {{ t("Thinking depth is unavailable for this model.") }}
           </p>

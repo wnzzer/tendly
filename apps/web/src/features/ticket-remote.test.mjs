@@ -26,7 +26,7 @@ import {
   workspaceChoice,
 } from "./ticket-remote.ts";
 import { machineProblem } from "./machine-problem.ts";
-import { goingOn, restarting } from "./action-outcomes.ts";
+import { configuring, goingOn, restarting } from "./action-outcomes.ts";
 import { zhCN } from "../i18n/index.ts";
 
 const fill = (text, values = {}) => text.replace(/\{(\w+)\}/g, (_, key) => values[key] ?? `{${key}}`);
@@ -369,4 +369,12 @@ test("a paired machine says whether it takes tickets and why not", () => {
     said("It lets this machine only look. In its Settings → Machines, let this machine start sessions too."),
     /只允许查看/,
   );
+});
+
+test("a configuration sent without a speed is done whichever the ticket has", () => {
+  const to = { provider: "codex", endpointId: "theirs", model: "", effort: "" };
+  const done = (codex_fast, more) =>
+    configuring(ticket(), { ...to, ...more }).done({ tickets: [ticket(undefined, { codex_fast })] });
+  assert.ok(done(true) && done(false));
+  assert.ok(done(true, { codex_fast: true }) && !done(false, { codex_fast: true }));
 });

@@ -561,7 +561,9 @@ async function actOn<T extends RequirementView | void>(
   const { [target.id]: _, ...rest } = ticks.value;
   ticks.value = rest;
   try {
-    return await runAction(target, action);
+    const answer = await runAction(target, action);
+    if (answer?.codex_fast_note) showToast(serverText(answer.codex_fast_note, t), { tone: "warn", duration: 10000 });
+    return answer;
   } catch (error) {
     const reason = errorMessage(error);
     if (shown() && !tell?.(reason))

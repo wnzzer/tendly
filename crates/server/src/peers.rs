@@ -1496,19 +1496,6 @@ impl TicketHost {
                     .map_or_else(String::new, |error| format!(". {error}")),
             )));
         }
-        let model = ticket
-            .model
-            .as_deref()
-            .or(endpoint["default_model"].as_str());
-        if ticket.codex_fast
-            && !model
-                .and_then(find)
-                .is_some_and(|entry| entry["codex_fast"] == true)
-        {
-            return Err(ApiError::bad(
-                "This endpoint and model do not advertise Codex Fast. Choose Standard.",
-            ));
-        }
         Ok(None)
     }
 }
@@ -2864,20 +2851,12 @@ mod tests {
             endpoints: Ok(vec![json!({
                 "id": id, "name": "work", "provider": "codex", "usable": true,
                 "default_model": "plain",
-                "models": [{ "id": "plain" }, { "id": "quick", "codex_fast": true }],
+                "models": [{ "id": "plain" }],
             })]),
         };
         let check = |changes: Value| host.check(&ticket(changes));
         assert_eq!(check(json!({})).unwrap(), None);
-        assert_eq!(
-            check(json!({ "model": "quick", "codex_fast": true })).unwrap(),
-            None
-        );
-        assert!(
-            check(json!({ "codex_fast": true })).is_err(),
-            "the default has none"
-        );
-        assert!(check(json!({ "model": "plain", "codex_fast": true })).is_err());
+        assert_eq!(check(json!({ "model": "plain" })).unwrap(), None);
         assert!(check(json!({ "model": "other" })).is_err());
         assert!(check(json!({ "provider": "pi" })).is_err());
         assert!(check(json!({ "endpoint_id": Uuid::new_v4() })).is_err());

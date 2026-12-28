@@ -25,6 +25,8 @@ pub enum Input {
     Interrupt,
     Model(Option<String>, Option<Depth>),
     Permission(String),
+    /// The endpoint was asked for its model list, for this turn.
+    Speed(usize),
     Shutdown,
     /// A message the client wrote, parsed.
     Native(Value),

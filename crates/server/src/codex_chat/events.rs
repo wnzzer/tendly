@@ -90,7 +90,11 @@ impl Codex {
                     _ => "completed",
                 };
                 if status == "failed" {
-                    self.failed_speed();
+                    let said = p
+                        .pointer("/turn/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    self.failed_speed(said);
                 }
                 if let Some(spent) = self.core.turns[turn].extra.turn_usage.take() {
                     self.core

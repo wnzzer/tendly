@@ -24,7 +24,7 @@ mod approvals;
 mod events;
 mod launch;
 mod speed;
-pub(crate) use speed::{SharedSpeed, Speed};
+pub(crate) use speed::{Ask, SharedSpeed, Speed, Unsent};
 #[cfg(test)]
 mod tests;
 mod values;
@@ -104,6 +104,11 @@ struct Codex {
     output_emits: HashMap<String, (Instant, usize)>,
     speed: SharedSpeed,
     per_turn_speed: bool,
+    /// The running client's own version.
+    version: Option<String>,
+    ask: Option<Ask>,
+    /// The turn the endpoint's list was asked for, and whether it still waits.
+    asking: Option<(usize, bool)>,
     listing: bool,
     /// Requests for Codex's own configuration still to be answered.
     reading: usize,
@@ -409,6 +414,7 @@ impl Codex {
             && self.launch.as_ref().is_some_and(|l| l.resume.is_some());
         if self.listing && self.core.turns[turn].extra.fast
             || (self.listing || self.reading > 0) && unsettled
+            || self.waits_for_endpoint(turn)
         {
             self.awaiting_models = Some((turn, content));
             return;
@@ -537,6 +543,12 @@ impl Codex {
         self.deferred.clear();
         self.cancel_approvals();
         self.send_interrupt(turn);
+        // One still waiting for the endpoint's list has nothing to interrupt.
+        if self.asking == Some((turn, true))
+            && let Some((turn, content)) = self.awaiting_models.take()
+        {
+            self.start_turn(turn, content);
+        }
     }
 
     /// What follows the answer to a request Tendly made of app-server: after
@@ -548,6 +560,7 @@ impl Codex {
             Then::Initialize => match result {
                 Ok(result) => {
                     self.per_turn_speed = speed::per_turn_speed(&result);
+                    self.version = speed::client_version(&result).map(str::to_owned);
                     self.listing = true;
                     if let Err(message) =
                         self.core.send(json!({"method":"initialized","params":{}}))
@@ -718,7 +731,7 @@ impl Codex {
                 }
                 Err(message) => {
                     if self.core.active == Some(turn) {
-                        self.failed_speed();
+                        self.failed_speed(&message);
                     }
                     self.turn_failed(turn, &message);
                 }
@@ -755,13 +768,14 @@ impl Codex {
 /// Codex, run in this process (see the module documentation).
 #[cfg(test)]
 pub fn adapter(env: &BTreeMap<String, String>, env_remove: &[String]) -> NativeAdapter {
-    with_speed(env, env_remove, SharedSpeed::default())
+    with_speed(env, env_remove, SharedSpeed::default(), None)
 }
 
 pub(crate) fn with_speed(
     env: &BTreeMap<String, String>,
     env_remove: &[String],
     speed: SharedSpeed,
+    ask: Option<Ask>,
 ) -> NativeAdapter {
     NativeAdapter::new(
         env,
@@ -776,6 +790,7 @@ pub(crate) fn with_speed(
         },
         |core| Codex {
             speed,
+            ask,
             ..client(core)
         },
     )
@@ -792,6 +807,9 @@ fn client(core: Core<Then, Responder, TurnExtra>) -> Codex {
         output_emits: HashMap::new(),
         speed: SharedSpeed::default(),
         per_turn_speed: false,
+        version: None,
+        ask: None,
+        asking: None,
         listing: false,
         reading: 0,
         awaiting_models: None,
@@ -860,6 +878,9 @@ impl NativeClient for Codex {
     }
     fn notification(&mut self, message: Value) {
         self.on_notification(message);
+    }
+    fn endpoint_read(&mut self, turn: usize) {
+        self.endpoint_answered(turn);
     }
     fn settle(&mut self, then: Then, result: Result<Value, String>) {
         self.after(then, result);

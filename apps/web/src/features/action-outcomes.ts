@@ -114,7 +114,7 @@ export const configuring = (before: Ticket, to: TicketConfiguration): LedgerActi
       now.endpoint_id === to.endpointId &&
       (now.model ?? "") === to.model &&
       (now.effort ?? "") === to.effort &&
-      !!now.codex_fast === !!to.codex_fast,
+      (to.codex_fast === undefined || !!now.codex_fast === to.codex_fast),
   ),
 });
 export const adopting = (before: Ticket): LedgerActionTarget => ({

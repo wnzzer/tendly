@@ -1932,7 +1932,42 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Fast unavailable": "Fast 不可用",
   "Next turn · Fast": "下一轮 · Fast",
   "Next turn · Standard": "下一轮 · Standard",
-  "Fast unavailable for this client or model. Using Standard.": "当前客户端或模型未提供 Fast，使用 Standard。",
+  "Fast unavailable for this client or model.": "当前客户端或模型未提供 Fast。",
+  "Codex does not know this model, so Fast would not be sent.": "Codex 不认识这个模型，Fast 不会发出。",
+  "This endpoint's model list could not be read, so Fast would not be sent.":
+    "读不到这个接口的模型列表，Fast 不会发出。",
+  "Using Standard.": "使用 Standard。",
+  "The next turn uses Standard.": "下一轮使用 Standard。",
+  "The last turn used Standard; Fast was not sent.": "上轮使用 Standard，Fast 没有发出。",
+  "Fast was turned off: this model cannot use it.": "已从 Fast 切回 Standard：这个模型不能用 Fast。",
+  "Tickets on a paired machine do not support Fast yet. Choose Standard.":
+    "配对机器上的工单暂不支持 Fast，请选择 Standard。",
+  "Fast was turned off: tickets on a paired machine do not support Fast yet. The ticket now uses Standard.":
+    "配对机器上的工单暂不支持 Fast，已切回 Standard。",
+  "Fast was turned off: it would not be sent for this model, which has no Fast on this endpoint or is unknown to Codex. The ticket now uses Standard.":
+    "这个模型在当前接口上没有 Fast，或 Codex 不认识它，工单已从 Fast 切回 Standard。",
+  "Fast was turned off: it does not carry over to another endpoint. The ticket now uses Standard; set codex_fast to true to choose it there.":
+    "换到另一个接口时不沿用 Fast，工单已切回 Standard；需要的话可在新接口上重新选择 Fast。",
+  "This model does not offer Fast, so Fast was turned off. The next turn uses Standard.":
+    "这个模型未提供 Fast，已切回 Standard，下一轮使用 Standard。",
+  "Codex does not know this model, so Fast was turned off. The next turn uses Standard.":
+    "Codex 不认识这个模型，已从 Fast 切回 Standard，下一轮使用 Standard。",
+  "Codex has no Fast for this model, so Fast was not sent. This turn uses Standard.":
+    "Codex 对这个模型没有 Fast，Fast 没有发出，本轮使用 Standard。",
+  "The endpoint does not offer Fast for this model, so Fast was not sent. This turn uses Standard.":
+    "接口对这个模型未提供 Fast，Fast 没有发出，本轮使用 Standard。",
+  "The endpoint's model list could not be read, so Fast was not sent. This turn uses Standard.":
+    "读不到接口的模型列表，Fast 没有发出，本轮使用 Standard。",
+  "The endpoint's model list could not be read, so Fast would not be sent. Choose Standard, or try again.":
+    "读不到接口的模型列表，Fast 不会发出。请选择 Standard，或稍后重试。",
+  "Codex does not know this model, so Fast would not be sent. Choose Standard.":
+    "Codex 不认识这个模型，Fast 不会发出，请选择 Standard。",
+  "Codex does not know this model, so Fast was not sent. This turn uses Standard.":
+    "Codex 不认识这个模型，Fast 没有发出，本轮使用 Standard。",
+  "This endpoint does not say whether it supports Fast. It decides whether Fast takes effect.":
+    "这个接口没有说明是否支持 Fast，由接口决定是否生效。",
+  "The endpoint refused Fast. Choose Standard, then send the message again.":
+    "接口拒绝了 Fast，请切回 Standard 后重新发送。",
   "Checking Fast support…": "正在检查 Fast 支持情况…",
   "Fast request failed. Choose Standard or check access before retrying.":
     "Fast 请求失败，请改用 Standard 或检查权限后重试。",

@@ -4387,6 +4387,444 @@ async fn ticket_model_and_effort_follow_the_endpoint_through_dispatch_and_restar
     catalog.abort();
 }
 
+/// Every way to ask for Fast on an API endpoint takes the same three answers:
+/// offered, not stated (allowed, and marked), and listed without it (refused).
+#[tokio::test]
+async fn fast_on_an_api_endpoint_is_the_persons_to_choose_when_it_says_nothing() {
+    let (f, _, token, first, second) = stall_fixture().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let catalog = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(json!({ "object": "list", "data": [
+                    { "id": "offers", "serviceTiers": [{ "id": "priority", "name": "Fast" }] },
+                    { "id": "silent", "object": "model" },
+                    { "id": "without", "serviceTiers": [{ "id": "flex", "name": "Flex" }] },
+                    { "id": "stranger", "serviceTiers": [{ "id": "priority", "name": "Fast" }] },
+                    { "id": "quiet-stranger", "object": "model" },
+                ] }))
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let [first, spare]: [Uuid; 2] =
+        [first, second].map(|profile| profile["id"].as_str().unwrap().parse().unwrap());
+    for id in [first, spare] {
+        let mut profile = f.state.store.get_endpoint_profile(id).unwrap().unwrap();
+        profile.endpoint_url = Some(endpoint_url.clone());
+        profile.model = Some("silent".into());
+        profile
+            .model_aliases
+            .insert("nickname".into(), "silent-2".into());
+        profile
+            .model_aliases
+            .insert("disguise".into(), "private".into());
+        f.state.store.update_endpoint_profile(&profile).unwrap();
+    }
+    // What Codex sends Fast for, whatever the endpoint has.
+    let priority = json!([{ "id": "priority", "name": "Fast" }]);
+    crate::model_catalog::remember_codex_list(
+        &f.state,
+        Some(json!({ "data": [
+            { "id": "offers", "serviceTiers": priority },
+            { "id": "silent", "serviceTiers": priority },
+            { "id": "without", "serviceTiers": priority },
+            { "id": "tierless", "serviceTiers": [] },
+        ] })),
+    );
+
+    let (status, options) = call(
+        f.app(),
+        "GET",
+        &format!("/api/endpoint-profiles/{first}/ticket-options"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    for (id, offered, unstated, unknown) in [
+        ("offers", true, false, false),
+        ("silent", false, true, false),
+        ("without", false, false, false),
+        ("stranger", false, false, true),
+        ("quiet-stranger", false, false, true),
+    ] {
+        let rows = options["models"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(row["codex_fast"], offered, "{row}");
+        assert_eq!(row["codex_fast_unstated"] == true, unstated, "{row}");
+        assert_eq!(row["codex_fast_unknown"] == true, unknown, "{row}");
+    }
+
+    let spec = |key: &str, changes: Value| {
+        let mut spec = json!({
+            "key": key, "title": key, "task": "Do it", "provider": "codex",
+            "endpoint_id": first, "deliverable": "conclusion",
+        });
+        for (name, value) in changes.as_object().unwrap() {
+            spec[name] = value.clone();
+        }
+        spec
+    };
+    let refused = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "plan", "title": "Without",
+            "tickets": [spec("W", json!({ "model": "without", "codex_fast": true }))] }),
+    )
+    .await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(refused.to_string().contains("do not advertise Codex Fast"));
+    for model in ["stranger", "quiet-stranger"] {
+        let refused = agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({ "action": "plan", "title": "Unknown",
+                "tickets": [spec("U", json!({ "model": model, "codex_fast": true }))] }),
+        )
+        .await;
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains("Codex does not know this model")
+        );
+    }
+
+    let (requirement, ids) = approved(
+        &f,
+        &token,
+        json!([
+            spec("QUIET", json!({ "codex_fast": true })),
+            spec("OFFERS", json!({ "model": "offers", "codex_fast": true })),
+            spec("PLAIN", json!({})),
+        ]),
+    )
+    .await;
+    let fast = |key: &str| {
+        let id = ids[key].parse().unwrap();
+        f.state.store.ticket(id).unwrap().unwrap().codex_fast
+    };
+    assert!(fast("QUIET") && fast("OFFERS"));
+    assert!(!fast("PLAIN"), "Standard unless asked");
+
+    let plain = &ids["PLAIN"];
+    let update = async |changes: Value| {
+        let arguments = json!({ "action": "update", "ticket_id": plain, "changes": changes });
+        agent_call(&f, &token, "tendly_ticket", arguments).await["isError"] == false
+    };
+    assert!(update(json!({ "codex_fast": true })).await && fast("PLAIN"));
+    assert!(update(json!({ "codex_fast": false })).await && !fast("PLAIN"));
+    assert!(!update(json!({ "model": "without", "codex_fast": true })).await);
+    assert!(!update(json!({ "model": "stranger", "codex_fast": true })).await);
+    // Fast is not kept for a model it would not be sent for.
+    assert!(update(json!({ "codex_fast": true })).await && fast("PLAIN"));
+    assert!(update(json!({ "model": "stranger" })).await && !fast("PLAIN"));
+    // Nor for one listed without it, and the answer says so.
+    assert!(update(json!({ "model": "silent", "codex_fast": true })).await && fast("PLAIN"));
+    let changes =
+        json!({ "action": "update", "ticket_id": plain, "changes": { "model": "without" } });
+    let answer = agent_call(&f, &token, "tendly_ticket", changes).await;
+    assert!(answer.to_string().contains("codex_fast_note") && !fast("PLAIN"));
+    assert!(update(json!({ "model": "silent" })).await && !fast("PLAIN"));
+    // The ticket's own form.
+    let (status, body) = call(
+        f.app(),
+        "PUT",
+        &format!("/api/orchestrator/tickets/{plain}/executor"),
+        json!({ "provider": "codex", "endpoint_id": first, "codex_fast": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(fast("PLAIN"));
+    // Another endpoint starts at Standard again.
+    let (status, body) = call(
+        f.app(),
+        "PUT",
+        &format!("/api/orchestrator/tickets/{plain}/executor"),
+        json!({ "provider": "codex", "endpoint_id": spare }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!fast("PLAIN"));
+
+    crate::scheduler::pass(&f.state).await;
+    let quiet = &ids["QUIET"];
+    for (wanted, arguments) in [
+        (false, json!({ "codex_fast": false })),
+        (true, json!({ "codex_fast": true })),
+    ] {
+        let mut arguments = arguments;
+        arguments["action"] = json!("restart");
+        arguments["ticket_id"] = json!(quiet);
+        let restarted = agent_call(&f, &token, "tendly_ticket", arguments).await;
+        assert_eq!(restarted["isError"], false, "{restarted}");
+        assert_eq!(fast("QUIET"), wanted);
+    }
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["codex_fast"], true);
+    // The coordinator sees no chat: a turn that was not Fast says why here.
+    let worker: SessionId = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let unsent = async || {
+        let mut found = Vec::new();
+        for (tool, arguments) in [
+            ("tendly_ticket", json!({ "action": "list" })),
+            (
+                "tendly_ticket",
+                json!({ "action": "get", "ticket_id": quiet }),
+            ),
+            (
+                "tendly_ticket",
+                json!({ "action": "get", "ticket_id": quiet, "fields": ["details"] }),
+            ),
+            (
+                "tendly_session",
+                json!({ "action": "result", "id": worker }),
+            ),
+        ] {
+            let answer = agent_call(&f, &token, tool, arguments).await;
+            assert_eq!(answer["isError"], false, "{answer}");
+            let text = answer.to_string();
+            found.push(
+                text.contains("codex_fast_unsent")
+                    && text.contains("Codex does not know this model"),
+            );
+        }
+        found
+    };
+    let note = |event: Value| {
+        f.state
+            .store
+            .append_conversation_event(worker, event)
+            .unwrap()
+    };
+    note(json!({ "type": "turn", "id": "a", "status": "running" }));
+    assert_eq!(unsent().await, [false; 4]);
+    note(json!({ "type": "error", "message": "Not sent",
+        "codex_speed": { "sent": "standard", "reason": "unknown_model" } }));
+    note(json!({ "type": "turn", "id": "a", "status": "completed" }));
+    assert_eq!(unsent().await, [true; 4]);
+    // Standard by choice needs no reason, and the next turn answers for itself.
+    f.state.store.set_codex_fast(worker, false).unwrap();
+    assert_eq!(unsent().await, [false; 4]);
+    f.state.store.set_codex_fast(worker, true).unwrap();
+    note(json!({ "type": "turn", "id": "b", "status": "running" }));
+    assert_eq!(unsent().await, [false; 4]);
+    f.state.chats.shutdown().await;
+
+    // A chat that is not running, by its own control.
+    for (model, supported, unstated, unknown) in [
+        ("silent", true, true, false),
+        ("offers", true, false, false),
+        ("without", false, false, false),
+        ("stranger", false, false, true),
+        ("typed-by-hand", false, false, true),
+        ("silent-typed-by-hand", true, true, false),
+        ("tierless", false, false, false),
+        // An alias goes by the model it stands for.
+        ("nickname", true, true, false),
+        ("disguise", false, false, true),
+        // Codex's own list could not be had: it is said once the turn is sent.
+        ("unjudged", true, true, false),
+    ] {
+        if model == "unjudged" {
+            crate::model_catalog::remember_codex_list(&f.state, None);
+        }
+        let workspace = &f.state.store.list_workspaces().unwrap()[0];
+        let (status, chat) = call(
+            f.app(),
+            "POST",
+            &format!("/api/workspaces/{}/sessions", workspace.id),
+            json!({ "title": "Chat", "provider": "codex", "endpoint_profile_id": first,
+                "model": model, "interaction_mode": "structured" }),
+        )
+        .await;
+        assert!(status.is_success(), "{chat}");
+        let path = format!(
+            "/api/sessions/{}/conversation/speed",
+            chat["id"].as_str().unwrap()
+        );
+        let (_, speed) = call(f.app(), "GET", &path, json!(null)).await;
+        assert_eq!(speed["supported"], supported, "{model}: {speed}");
+        assert_eq!(speed["unstated"], unstated, "{model}: {speed}");
+        assert_eq!(speed["unknown_model"], unknown, "{model}: {speed}");
+        assert_eq!(speed["fast"], false, "{model}: {speed}");
+        let choice = json!({ "fast": true,
+            "configuration_revision": speed["configuration_revision"] });
+        let (status, speed) = call(f.app(), "PUT", &path, choice).await;
+        assert_eq!(status.is_success(), supported, "{model}: {speed}");
+        let named = speed.to_string().contains("Codex does not know this model");
+        assert_eq!(named, unknown, "{model}: {speed}");
+    }
+    catalog.abort();
+}
+
+/// An endpoint of one's own whose first answer waits for `held`, which runs
+/// before it is given; the requests after it are answered at once.
+async fn holding_list(
+    held: impl FnOnce() -> futures_util::future::BoxFuture<'static, ()> + Send + 'static,
+    early: Value,
+    late: Value,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let held = Arc::new(std::sync::Mutex::new(Some(held)));
+    let answer = move || {
+        let (held, early, late) = (held.lock().unwrap().take(), early.clone(), late.clone());
+        async move {
+            let Some(held) = held else {
+                return axum::Json(json!({ "data": [late] }));
+            };
+            held().await;
+            axum::Json(json!({ "data": [early] }))
+        }
+    };
+    let app = Router::new().route("/v1/models", axum::routing::get(answer));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, server)
+}
+
+/// The list a restart reads is held until another speed is saved with the
+/// worker that is being replaced, so the order is always the same.
+#[tokio::test]
+async fn a_restart_keeps_the_fast_or_standard_saved_while_it_is_on_its_way() {
+    // Whether it waits for quota, what the ticket had, what the restart asks
+    // for, what is saved meanwhile, and what the ticket has in the end.
+    for (queued, had, asked, saved, kept) in [
+        (false, true, None, false, false),
+        (true, true, None, false, false),
+        (false, true, Some(true), false, false),
+        (false, false, None, true, true),
+        (true, false, None, true, true),
+        (false, false, Some(false), true, false),
+        (false, false, Some(true), true, true),
+    ] {
+        let case = format!("queued {queued}, had {had}, asked {asked:?}, saved {saved}");
+        let (f, _, token, first, _) = stall_fixture().await;
+        let row = json!({ "id": "silent", "object": "model" });
+        let (url, plain) = holding_list(|| Box::pin(async {}), row.clone(), row.clone()).await;
+        let endpoint: Uuid = first["id"].as_str().unwrap().parse().unwrap();
+        let point_at = |url: String| {
+            let store = &f.state.store;
+            let mut profile = store.get_endpoint_profile(endpoint).unwrap().unwrap();
+            profile.endpoint_url = Some(url);
+            profile.model = Some("silent".into());
+            store.update_endpoint_profile(&profile).unwrap();
+        };
+        point_at(url);
+        let spec = json!({
+            "key": "A", "title": "A", "task": "Do it", "provider": "codex",
+            "endpoint_id": endpoint, "deliverable": "conclusion", "codex_fast": had,
+        });
+        let (_, ids) = approved(&f, &token, json!([spec])).await;
+        crate::scheduler::pass(&f.state).await;
+        let id = &ids["A"];
+        let ticket = || f.state.store.ticket(id.parse().unwrap()).unwrap().unwrap();
+        assert_eq!(ticket().codex_fast, had, "{case}");
+        let worker = ticket().session_id.expect("a worker");
+        let path = format!("/api/sessions/{worker}/conversation/speed");
+        let (_, speed) = call(f.app(), "GET", &path, Value::Null).await;
+
+        // The same endpoint at an address whose list is not read yet.
+        let answered = Arc::new(std::sync::Mutex::new(None));
+        let (app, state, seen) = (f.app(), f.state.clone(), answered.clone());
+        let save = move || -> futures_util::future::BoxFuture<'static, ()> {
+            Box::pin(async move {
+                let code = if saved {
+                    // The fixture's client has no Fast to choose by the route.
+                    state.store.set_codex_fast(worker, true).unwrap();
+                    StatusCode::OK
+                } else {
+                    let ticket = state.store.ticket_of_session(worker).unwrap().unwrap();
+                    let choice = json!({ "fast": false, "ticket_id": ticket.id,
+                        "configuration_revision": speed["configuration_revision"] });
+                    call(app, "PUT", &path, choice).await.0
+                };
+                *seen.lock().unwrap() = Some(code);
+            })
+        };
+        let (url, held) = holding_list(save, row.clone(), row).await;
+        point_at(url);
+        if queued {
+            reserve_balance(&f, endpoint, 5.0, 0);
+        }
+        let restart = format!("/api/orchestrator/tickets/{id}/restart");
+        let mut change = json!({});
+        if let Some(asked) = asked {
+            change["codex_fast"] = json!(asked);
+        }
+        let (code, view) = call(f.app(), "POST", &restart, change).await;
+        assert_eq!(code, StatusCode::OK, "{case}: {view}");
+        assert_eq!(*answered.lock().unwrap(), Some(StatusCode::OK), "{case}");
+        assert_eq!(ticket().stage == TicketStage::Queued, queued, "{case}");
+        assert_eq!(ticket().codex_fast, kept, "{case}");
+        if queued {
+            reserve_balance(&f, endpoint, 90.0, 0);
+            crate::scheduler::pass(&f.state).await;
+        }
+        let next = ticket().session_id.unwrap();
+        assert_ne!(next, worker, "{case}");
+        assert_eq!(ticket().codex_fast, kept, "{case}");
+        assert_eq!(f.state.store.codex_fast(next).unwrap(), kept, "{case}");
+        f.state.chats.shutdown().await;
+        plain.abort();
+        held.abort();
+    }
+}
+
+/// The first read of an endpoint's list is held until a later one has been
+/// answered: what it says then is old, wherever it is used.
+#[tokio::test]
+async fn model_catalog_read_earlier_and_answered_later_does_not_replace_a_newer_one() {
+    let (f, _, _, first, _) = stall_fixture().await;
+    let (begun, begins) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let hold = move || -> futures_util::future::BoxFuture<'static, ()> {
+        Box::pin(async move {
+            begun.send(()).unwrap();
+            released.await.unwrap();
+        })
+    };
+    let (url, server) = holding_list(
+        hold,
+        json!({ "id": "one", "object": "model" }),
+        json!({ "id": "one", "serviceTiers": [] }),
+    )
+    .await;
+    let endpoint: Uuid = first["id"].as_str().unwrap().parse().unwrap();
+    let mut profile = f
+        .state
+        .store
+        .get_endpoint_profile(endpoint)
+        .unwrap()
+        .unwrap();
+    profile.endpoint_url = Some(url);
+    let early = tokio::spawn({
+        let (state, profile) = (f.state.clone(), profile.clone());
+        async move { crate::model_catalog::discover_cached(&state, &profile).await }
+    });
+    begins.await.unwrap();
+    let silent = |list: &crate::model_catalog::ModelCatalog| list.models[0].codex_fast_unstated;
+    let refreshed = crate::model_catalog::refresh(&f.state, &profile)
+        .await
+        .unwrap();
+    assert!(!silent(&refreshed));
+    release.send(()).unwrap();
+    let early = early.await.unwrap().unwrap();
+    let kept = crate::model_catalog::cached(&f.state, &profile).unwrap();
+    assert!(!silent(&kept), "the older answer replaced the newer");
+    assert!(!silent(&early), "whoever waited for it was given the older");
+    f.state.chats.shutdown().await;
+    server.abort();
+}
+
 pub(super) fn reserve_balance(f: &Fixture, id: Uuid, remaining: f64, age_seconds: i64) {
     let checked_at = chrono::Utc::now() - chrono::Duration::seconds(age_seconds);
     let balance = json!({

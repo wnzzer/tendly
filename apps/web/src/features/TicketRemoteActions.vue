@@ -160,7 +160,6 @@ function send() {
       endpointId: to.id,
       model: same ? (props.ticket.model ?? "") : "",
       effort: same ? (props.ticket.effort ?? "") : "",
-      ...(same ? { codex_fast: !!props.ticket.codex_fast } : {}),
     },
     target.value,
   );
