@@ -63,7 +63,8 @@ async function load() {
   try {
     const found = await request<Session>(sessionPath(sessionId.value));
     if (disposed) return;
-    rememberRemote(machine.value.id, [found.workspace_id]);
+    // Its endpoint too: the pane asks for its models before the list of them is here.
+    rememberRemote(machine.value.id, [found.workspace_id, found.endpoint_profile_id ?? []].flat());
     const back = !!session.value && !!problem.value;
     session.value = found;
     problem.value = "";
