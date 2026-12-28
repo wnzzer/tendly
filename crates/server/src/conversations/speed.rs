@@ -24,23 +24,41 @@ fn codex_chat(session: &Session) -> bool {
         && session.interaction_mode == InteractionMode::Structured
 }
 
-/// Tells a session on an API endpoint what that endpoint says of Fast. Once a
-/// launch: a list that cannot be read is not waited for again.
-pub(super) async fn ask_endpoint(state: &AppState, session: &Session, speed: &SharedSpeed) {
-    let Some(profile) = session
+fn api_profile<'a>(
+    state: &AppState,
+    session: &'a Session,
+) -> Option<&'a tendly_domain::EndpointProfile> {
+    session
         .endpoint_snapshot
         .as_ref()
         .filter(|profile| crate::model_catalog::codex_api(state, profile))
-    else {
+}
+
+/// What is remembered of a session's API endpoint, for a turn that may start
+/// before the control is read. A launch holds the operations lock, so nothing
+/// is asked here.
+pub(super) fn recall_endpoint(state: &AppState, session: &Session, speed: &SharedSpeed) {
+    if let Some(profile) = api_profile(state, session) {
+        let endpoint = crate::ticket_models::known_options(state, profile).endpoint_fast(profile);
+        speed.lock().expect("Codex speed").set_endpoint(endpoint);
+    }
+}
+
+/// Asks a session's API endpoint what it says of Fast. Once a run: a list that
+/// cannot be read is not waited for again.
+async fn ask_endpoint(state: &AppState, session: &Session, speed: &SharedSpeed) {
+    let Some(profile) = api_profile(state, session) else {
         return;
     };
-    if speed.lock().expect("Codex speed").endpoint.is_some() {
+    if speed.lock().expect("Codex speed").endpoint_asked {
         return;
     }
     let endpoint = crate::ticket_models::options(state, profile)
         .await
         .endpoint_fast(profile);
-    speed.lock().expect("Codex speed").set_endpoint(endpoint);
+    let mut speed = speed.lock().expect("Codex speed");
+    speed.endpoint_asked = true;
+    speed.set_endpoint(endpoint);
 }
 
 fn live(runtime: &ChatRuntime, configuration_revision: u64) -> Status {

@@ -119,6 +119,21 @@ pub(crate) async fn options(state: &AppState, profile: &EndpointProfile) -> Opti
         Ok(catalog) => (Some(catalog), None),
         Err(error) => (None, Some(error.message)),
     };
+    choices(state, profile, catalog, catalog_error)
+}
+
+/// The same from the list last read, without asking the endpoint: before one
+/// was read, nothing is known of any model.
+pub(crate) fn known_options(state: &AppState, profile: &EndpointProfile) -> Options {
+    choices(state, profile, model_catalog::cached(state, profile), None)
+}
+
+fn choices(
+    state: &AppState,
+    profile: &EndpointProfile,
+    catalog: Option<model_catalog::ModelCatalog>,
+    catalog_error: Option<String>,
+) -> Options {
     let levels = |levels: &[&str]| {
         levels
             .iter()

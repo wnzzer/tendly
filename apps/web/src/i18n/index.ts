@@ -1941,6 +1941,8 @@ export const zhCN: Readonly<Record<string, string>> = {
     "Codex 不认识这个模型，发请求时会去掉 Fast，本轮使用 Standard。",
   "This endpoint does not say whether it supports Fast. It decides whether Fast takes effect.":
     "这个接口没有说明是否支持 Fast，由接口决定是否生效。",
+  "Codex reported a native turn error. Check its account, endpoint and permission settings.":
+    "Codex 报告本轮出错，请检查账号、端点和权限设置。",
   "The endpoint refused Fast. Choose Standard, then send the message again.":
     "接口拒绝了 Fast，请切回 Standard 后重新发送。",
   "Checking Fast support…": "正在检查 Fast 支持情况…",

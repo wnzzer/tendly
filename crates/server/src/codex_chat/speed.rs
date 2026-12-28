@@ -24,6 +24,9 @@ pub(crate) struct Speed {
     /// where the client's list is the endpoint's.
     #[serde(skip)]
     pub endpoint: Option<EndpointFast>,
+    /// That was asked of it in this run, and not only remembered.
+    #[serde(skip)]
+    pub endpoint_asked: bool,
     #[serde(skip)]
     pub client: Option<Client>,
 }

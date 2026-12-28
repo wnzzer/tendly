@@ -2,12 +2,13 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { openBrowser, paneFor, setLayout, startGateway, until } from './harness.mjs';
 
 async function setup(t) {
-  const gateway = await startGateway();
+  const gateway = await startGateway({ env: () => ({ TENDLY_SECRET_OWN: 'fixture-only' }) });
   t.after(() => gateway.stop());
   const browser = await openBrowser(gateway);
   t.after(() => browser.close());
@@ -70,6 +71,7 @@ test('Codex brain snapshots speed per turn, handles refusal and resets on endpoi
   await say(id, 'slowfail');
   await until(async () => (await speed(id)).failed);
   await control.getByText(/Fast 请求失败/).last().waitFor();
+  await page.locator('.orch-chat .chat-failure').getByText('Codex Fast 请求失败，请检查权限或切回 Standard 后重试。').waitFor();
   await choice(control, false).click();
   await selected(control, false);
   await say(id, 'standard-turn');
@@ -182,5 +184,80 @@ test('ticket plan, editor and worker share a choice, isolated from other tickets
   const moved = (await tickets())[0];
   assert.equal(moved.codex_fast,false);
   await until(async () => (await speed(moved.session_id)).sent_fast === false);
+  assert.deepEqual(browser.errors, []);
+});
+
+/** A Codex profile with an address and key of its own, and a standard list: `gpt-fixture` without a word on tiers, `gpt-plain` with tiers but no Fast. */
+async function ownEndpoint(t, api) {
+  const list = { object: 'list', data: [{ id: 'gpt-fixture', object: 'model' }, { id: 'gpt-plain', serviceTiers: [{ id: 'flex', name: 'Flex' }] }, { id: 'private-model', object: 'model' }] };
+  const endpoint = createServer((_, response) => response.setHeader('content-type', 'application/json').end(JSON.stringify(list)));
+  await new Promise(done => endpoint.listen(0, '127.0.0.1', done));
+  t.after(() => endpoint.close());
+  return api('/endpoint-profiles', { provider: 'codex', name: 'Own endpoint', endpoint_url: `http://127.0.0.1:${endpoint.address().port}/v1`, secret_ref: 'env:TENDLY_SECRET_OWN', model: 'gpt-fixture' });
+}
+
+test('a ticket on an API endpoint silent on Fast can be given it, and starts with it', async t => {
+  const { api, profile, say, speed, board, browser } = await setup(t);
+  const own = await ownEndpoint(t, api);
+  const claude = await profile('claude_code', 'Planner');
+  await browser.context.route('**/api/endpoint-profiles/' + claude.id + '/models', route => route.fulfill({ json: { models: [] } }));
+  const brain = await api('/orchestrator/brains', { provider: 'claude_code', endpoint_profile_id: claude.id });
+  await say(brain.id, 'tendly-call ' + JSON.stringify({ name: 'tendly_ticket', arguments: { action: 'plan', title: 'Own plan', tickets: [{ key: 'A', title: 'Speed A', task: 'Check speed', provider: 'codex', endpoint_id: own.id, deliverable: 'conclusion', workspace: 'E2E' }] } }));
+  let requirement;
+  await until(async () => (requirement = (await api('/orchestrator/requirements?brain_session_id=' + brain.id)).requirements?.[0]), 15000, 'plan');
+  const path = '/orchestrator/requirements/' + (requirement.requirement?.id ?? requirement.id);
+  const ticket = async () => (await api(path)).tickets[0];
+  assert.equal((await ticket()).codex_fast, false);
+  const page = await board(brain.id);
+  await page.locator('.plan-row:visible').filter({ hasText: 'Speed A' }).first().click();
+  const editor = page.locator('.ticket-speed');
+  await selected(editor, false);
+  await editor.getByText('这个接口没有说明是否支持 Fast，由接口决定是否生效。').waitFor();
+  await choice(editor, true).click();
+  await selected(editor, true);
+  await shot(page, 'own-ticket');
+  await page.locator('[form=td-configuration]').click();
+  await until(async () => (await ticket()).codex_fast);
+  await api(path + '/approve', null);
+  await until(async () => (await ticket()).session_id, 30000, 'worker');
+  await until(async () => (await speed((await ticket()).session_id)).sent_fast === true, 20000, 'Fast turn');
+  assert.deepEqual(browser.errors, []);
+});
+
+test('an API endpoint silent on Fast leaves it to the person, and one that rules it out does not', async t => {
+  const { api, workspace, say, speed, pageFor, log, browser } = await setup(t);
+  const profile = await ownEndpoint(t, api);
+  const chat = await api('/workspaces/' + workspace.id + '/sessions', { provider: 'codex', interaction_mode: 'structured', title: 'Own', endpoint_profile_id: profile.id });
+  const page = await pageFor(paneFor('own', chat));
+  const control = page.locator('.chat-speed');
+  const unstated = control.getByText('这个接口没有说明是否支持 Fast，由接口决定是否生效。');
+  // Not running yet: Standard, with Fast there to choose.
+  await control.locator('summary').click();
+  await selected(control, false);
+  await unstated.waitFor();
+  await choice(control, true).click();
+  await selected(control, true);
+  await say(chat.id, 'fast-turn');
+  await until(async () => (await speed(chat.id)).sent_fast && !(await speed(chat.id)).busy);
+  // Running: the same answer, and the same words.
+  assert.equal((await speed(chat.id)).unstated, true);
+  await unstated.waitFor();
+  await choice(control, false).click();
+  await selected(control, false);
+  await say(chat.id, 'standard-turn');
+  await until(async () => (await speed(chat.id)).sent_fast === false && !(await speed(chat.id)).busy);
+  const tiers = async () => (await log()).filter(f => f.method === 'turn/start').map(f => f.params.serviceTierForTurn);
+  assert.deepEqual(await tiers(), ['priority', 'default']);
+  // Codex would drop the tier of a model it does not know: said, not shown as on.
+  const model = async (id, text) => {
+    await api('/sessions/' + chat.id + '/conversation/model', { model: id });
+    await until(async () => (await speed(chat.id)).supported === false);
+    await control.getByText(text).waitFor();
+    assert.ok(await choice(control, true).isDisabled());
+    assert.equal(await unstated.count(), 0);
+  };
+  await model('private-model', /Codex 不认识这个模型/);
+  await model('gpt-plain', /未提供 Fast/);
+  assert.deepEqual(await page.locator('.chat-failure').allInnerTexts(), []);
   assert.deepEqual(browser.errors, []);
 });

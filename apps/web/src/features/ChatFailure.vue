@@ -12,7 +12,8 @@ const emit = defineEmits<{ retry: []; endpoint: [] }>();
 const { t } = useI18n();
 const status = computed(() => endpointStatus(props.text));
 const summary = computed(() => {
-  if (!status.value) return props.text;
+  // Tendly's own sentences have a translation; a client's words are shown as said.
+  if (!status.value) return t(props.text);
   const reason = endpointReason(props.text);
   return reason
     ? t("Request failed: the endpoint returned {status} ({reason})", { status: status.value, reason })
