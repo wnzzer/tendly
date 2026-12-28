@@ -9,7 +9,7 @@ import Skeleton from "./Skeleton.vue";
 import SessionPane from "./SessionPane.vue";
 import { errorMessage, rememberRemote, request, sessionPath } from "./api";
 import { paneString } from "./pane-context";
-import { openPeerWindow } from "./peers";
+import { openPeerWindow, opensWindow, readPeers } from "./peers";
 import { IS_REMOTE_PANE, REMOTE_RETURNS } from "./remote-session";
 import { useI18n } from "../i18n";
 
@@ -20,7 +20,14 @@ import { useI18n } from "../i18n";
  * SessionPane as here: `api.ts` sends what it asks to the right machine.
  */
 const props = defineProps<{ pane: PaneNode }>();
-const emit = defineEmits<{ openSession: [machine: { id: string; name: string }, session: Session] }>();
+const emit = defineEmits<{
+  openSession: [machine: { id: string; name: string }, session: Session];
+  openFile: [
+    machine: { id: string; name: string },
+    workspaceId: string,
+    reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string },
+  ];
+}>();
 const { t } = useI18n();
 provide(IS_REMOTE_PANE, true);
 const returns = ref(0);
@@ -56,14 +63,17 @@ async function load() {
   try {
     const found = await request<Session>(sessionPath(sessionId.value));
     if (disposed) return;
-    rememberRemote(machine.value.id, [found.workspace_id]);
+    // Its endpoint too: the pane asks for its models before the list of them is here.
+    rememberRemote(machine.value.id, [found.workspace_id, found.endpoint_profile_id ?? []].flat());
     const back = !!session.value && !!problem.value;
     session.value = found;
     problem.value = "";
     if (back) returns.value++;
     if (!profiles.value.length) void loadProfiles();
   } catch (cause) {
-    if (!disposed) problem.value = errorMessage(cause);
+    if (disposed) return;
+    problem.value = errorMessage(cause);
+    if (!session.value) void askWindow();
   } finally {
     checking.value = false;
   }
@@ -99,6 +109,13 @@ onBeforeUnmount(() => {
   clearTimeout(timer);
 });
 
+/** Whether a browser gets to its window at all; offered only once that is known. */
+const windowOpens = ref(false);
+async function askWindow() {
+  const listed = await readPeers().catch(() => undefined);
+  const peer = listed?.peers.find(({ id }) => id === machine.value.id);
+  windowOpens.value = !!peer && peer.granted === "control" && opensWindow(peer);
+}
 /** The other way there, for a machine too old to be used from here. */
 function openWindow() {
   openPeerWindow(machine.value.id, sessionId.value).catch(cause => {
@@ -130,6 +147,7 @@ function openWindow() {
       :profiles="profiles"
       @changed="load"
       @select="emit('openSession', machine, $event)"
+      @open-file="emit('openFile', machine, session.workspace_id, { checkout: session.checkout_path, ...$event })"
     />
     <div v-else-if="problem" class="pane-empty">
       <Icon name="info" :size="26" />
@@ -137,6 +155,7 @@ function openWindow() {
       <MachineProblem :problem="problem" />
       <div class="remote-pane-actions">
         <button type="button" class="small-button" @click="load">{{ t("Check again") }}</button><button
+          v-if="windowOpens"
           type="button"
           class="small-button"
           @click="openWindow"

@@ -77,9 +77,11 @@ fn permitted(method: &Method, rest: &str) -> bool {
     match parts.as_slice() {
         ["sessions", _, ..] => true,
         ["workspaces", _, "attachments" | "asset" | "sessions"] => true,
-        ["workspaces", _] | ["workspaces", _, "files", "search"] => reading,
+        ["workspaces", _] | ["workspaces", _, "file"] | ["workspaces", _, "files", "search"] => {
+            reading
+        }
         ["workspaces", _, "git", "branches" | "status"] => reading,
-        ["host", "raw"] | ["models", "context"] => reading,
+        ["host", "raw" | "file"] | ["models", "context"] => reading,
         ["endpoint-profiles"] | ["endpoint-profiles", _, "models"] => reading,
         _ => false,
     }
@@ -102,7 +104,13 @@ async fn forward(
         .peers
         .get(id)
         .ok_or_else(|| ApiError::missing("Machine"))?;
-    if peer.addresses().is_empty() || peer.token.is_none() {
+    if !state.peers.has_way(&peer) {
+        if state.peers.standing().was_borrowed(id) {
+            return Err(ApiError {
+                status: StatusCode::BAD_GATEWAY,
+                message: format!("{} cannot be reached", peer.name),
+            });
+        }
         return Err(ApiError::conflict(format!(
             "{} has no address this machine can reach.",
             peer.name
@@ -146,11 +154,15 @@ async fn forward(
         if let Some(body) = body.take() {
             outgoing = outgoing.body(reqwest::Body::wrap_stream(body.into_data_stream()));
         }
+        // A failure says as well whether the call may have arrived.
         let sent = match route.channel.take() {
-            None => outgoing.send().await.map_err(|error| error.to_string()),
+            None => outgoing
+                .send()
+                .await
+                .map_err(|error| (error.to_string(), !error.is_connect())),
             Some(channel) => match outgoing.build() {
-                Ok(outgoing) => channel.send(outgoing).await,
-                Err(error) => Err(error.to_string()),
+                Ok(outgoing) => channel.send(outgoing).await.map_err(|why| (why, true)),
+                Err(error) => Err((error.to_string(), false)),
             },
         };
         match sent {
@@ -158,10 +170,14 @@ async fn forward(
                 walk.answered(&route.base);
                 break answer;
             }
-            Err(why) => {
+            Err((why, arrived)) => {
                 walk.failed(&route.base, why);
                 if once {
-                    return Err(unreachable());
+                    return Err(if arrived {
+                        peers::unconfirmed(&peer.name)
+                    } else {
+                        unreachable()
+                    });
                 }
             }
         }
@@ -205,7 +221,8 @@ async fn tunnel(
         match connect(&mut route, rest).await.ok_or_else(refused)? {
             Ok(there) => {
                 walk.answered(&route.base);
-                let lan = route.proved.then_some((route.base, from));
+                // A link sees to itself (`peer_link`).
+                let lan = (route.proved && !route.borrowed()).then_some((route.base, from));
                 return Ok(socket.on_upgrade(move |here| relay(here, there, lan)));
             }
             Err(why) => walk.failed(&route.base, why),
@@ -240,7 +257,8 @@ async fn connect(route: &mut Route, rest: &str) -> Option<std::result::Result<Th
     outgoing
         .headers_mut()
         .insert("x-tendly-client", HeaderValue::from_static("peer"));
-    let limit = Duration::from_secs(if route.proved { 3 } else { 15 });
+    let near = route.proved && !route.borrowed();
+    let limit = Duration::from_secs(if near { 3 } else { 15 });
     let channel = route.channel.take();
     let connecting = async {
         Ok(match channel {
@@ -361,6 +379,9 @@ async fn serve(State(state): State<AppState>, mut request: Request) -> Result<Re
     if let Some(via) = parts.extensions.remove::<crate::security::ViaTailnet>() {
         extensions.insert(via);
     }
+    if let Some(over) = parts.extensions.remove::<crate::peer_link::OverLink>() {
+        extensions.insert(over);
+    }
     if let Some(from) = parts.extensions.remove::<ConnectInfo<SocketAddr>>() {
         extensions.insert(from);
     }
@@ -389,6 +410,8 @@ mod tests {
         }
         assert!(permitted(&Method::GET, "endpoint-profiles"));
         assert!(permitted(&Method::GET, "host/raw"));
+        assert!(permitted(&Method::GET, "host/file"));
+        assert!(permitted(&Method::GET, "workspaces/w/file"));
         for (method, rest) in [
             (Method::POST, "endpoint-profiles"),
             (Method::PUT, "host/raw"),
@@ -400,7 +423,12 @@ mod tests {
             (Method::GET, "preferences"),
             (Method::GET, "secrets"),
             (Method::POST, "update/apply"),
-            (Method::GET, "workspaces/w/file"),
+            (Method::PUT, "workspaces/w/file"),
+            (Method::DELETE, "workspaces/w/file"),
+            (Method::GET, "workspaces/w/files"),
+            (Method::GET, "workspaces/w/file/create"),
+            (Method::POST, "host/file"),
+            (Method::GET, "host/roots"),
             (Method::GET, "sessions/../peers"),
             (Method::GET, "sessions/a/%2e%2e/%2e%2e/peers"),
             (Method::GET, "sessions/a%2F..%2Fpeers"),

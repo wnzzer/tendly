@@ -5,8 +5,9 @@
 // says; whatever else happens is the two gateways' own doing.
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
+import { connect, createServer as createTcpServer } from 'node:net';
 import { join } from 'node:path';
 import { modelCatalog, openBrowser, setLayout, startGateway, until } from './harness.mjs';
 
@@ -70,23 +71,68 @@ async function wire() {
   });
 }
 
-/** `old` is another build to run there. */
-export async function startRig({ old } = {}) {
+/**
+ * The line for a machine that only calls: what passes is sealed, so this one
+ * knows connections and no calls. It can be cut, or go silent with every
+ * connection still open, as one does whose far end lost its network.
+ */
+export async function cable() {
+  let to, silent = false, cut = false;
+  const pairs = new Set();
+  const server = createTcpServer(near => {
+    if (cut) return near.resetAndDestroy();
+    const far = connect(to, '127.0.0.1'), pair = [near, far];
+    pairs.add(pair);
+    const end = () => { near.destroy(); far.destroy(); pairs.delete(pair); };
+    for (const [from, onto] of [[near, far], [far, near]]) {
+      from.on('data', part => { if (!silent && !onto.write(part)) { from.pause(); onto.once('drain', () => from.resume()); } });
+      from.on('close', end); from.on('error', end);
+    }
+  });
+  await new Promise(done => server.listen(0, '127.0.0.1', done));
+  server.unref();
+  const drop = () => { for (const pair of pairs) for (const socket of pair) socket.resetAndDestroy(); };
+  return {
+    base: `http://localhost:${server.address().port}`,
+    lead: port => { to = port; },
+    /** Every connection ends, and none is taken. */
+    cut() { cut = true; drop(); },
+    silence() { silent = true; },
+    /** As before; what was silent has lost its place and ends. */
+    mend() { if (silent) drop(); silent = cut = false; },
+    close: () => new Promise(done => { server.close(done); drop(); }),
+  };
+}
+
+/** Its page and clients aside, nothing leads to a machine started with this. */
+export const ALONE = { TENDLY_PUBLIC_URL: '', TENDLY_TAILSCALE: '', TENDLY_TAILSCALE_BIN: '/nonexistent/tailscale' };
+
+/**
+ * `old` is another build to run there. With `borrowed`, the machine there
+ * listens on itself only and has no address to give: it is the one that pairs,
+ * over a `cable`, and what is asked of it goes over the connection it keeps.
+ */
+export async function startRig({ old, borrowed = false } = {}) {
   if (SHOTS) await mkdir(SHOTS, { recursive: true });
-  const line = await wire();
+  const line = await (borrowed ? cable() : wire()), name = borrowed ? 'mac' : 'studio';
   const label = (name, address) => base => ({ TENDLY_INSTANCE_LABEL: name, TENDLY_PUBLIC_URL: `${address ?? base}/`, ...(address && { TENDLY_ALLOWED_ORIGINS: address }) });
   const [here, there] = await Promise.all([
-    startGateway({ env: label('mac-here') }),
-    startGateway({ host: 'localhost', ...(old && { server: old }), env: label('studio', line.base) }),
+    startGateway({ env: borrowed ? base => ({ ...ALONE, ...label('box', line.base)(base) }) : label('mac-here') }),
+    startGateway({ host: 'localhost', ...(old && { server: old }), env: borrowed ? () => ({ ...ALONE, TENDLY_INSTANCE_LABEL: name }) : label(name, line.base) }),
   ]);
-  line.lead(new URL(there.base).port);
+  line.lead(new URL(borrowed ? here.base : there.base).port);
   const [mine, theirs] = await Promise.all([openBrowser(here), openBrowser(there)]);
   await mine.api('/workspaces', { name: 'Shop', root_path: here.workspace });
   const clone = join(there.home, 'shop');
   execFileSync('git', ['clone', '-q', here.workspace, clone]);
   await theirs.api('/workspaces', { name: 'shop', root_path: clone });
-  const { link } = await theirs.api('/peers/invite', { grant: 'spawn', origin: line.base });
-  await mine.api('/peers', { invite: link, grant: 'spawn' });
+  if (borrowed) {
+    const { link } = await mine.api('/peers/invite', { grant: 'spawn', origin: line.base });
+    await theirs.api('/peers', { invite: link, grant: 'control' });
+  } else {
+    const { link } = await theirs.api('/peers/invite', { grant: 'spawn', origin: line.base });
+    await mine.api('/peers', { invite: link, grant: 'spawn' });
+  }
   const machine = (await mine.api('/peers')).peers[0].id;
 
   // The super agent's own does not stay in its turn: it passes on tasks that say so.
@@ -112,7 +158,7 @@ export async function startRig({ old } = {}) {
       const before = (await events(mine.api, brain.id)).length;
       await tool(mine.api, brain.id, 'tendly_ticket', { action: 'plan', title, tickets: [{
         key: 'T', title, task: 'Look into it', provider: 'claude_code', deliverable: 'code', review: false, workspace: 'Shop',
-        endpoint_id: remote.id, machine: 'studio', acceptance: [{ label: 'total.txt is there', kind: 'command', run: 'test -f total.txt' }], ...more,
+        endpoint_id: remote.id, machine: name, acceptance: [{ label: 'total.txt is there', kind: 'command', run: 'test -f total.txt' }], ...more,
       }] });
       let answer;
       await until(async () => (answer = (await events(mine.api, brain.id)).slice(before).find(event => event.role === 'assistant' && event.text?.startsWith('tendly-call:'))), 20000, 'the answer to the plan');
@@ -172,4 +218,53 @@ export async function shoot(page, name) {
   if (!SHOTS) return;
   await page.waitForTimeout(500);
   await page.screenshot({ path: join(SHOTS, `${name}.png`) });
+}
+
+/** What `gateway` asks of the machine it knows as `id`, as its page does: `call` says how it went, `json` takes only a yes. */
+export function over(gateway, id) {
+  const base = `${gateway.base}/api/machines/${id}`, headers = { 'X-Tendly-Client': 'web', Authorization: `Bearer ${gateway.token}` };
+  async function call(method, path, data) {
+    const raw = Buffer.isBuffer(data);
+    const answer = await fetch(base + path, { method, headers: { ...headers, ...(data !== undefined && { 'content-type': raw ? 'application/octet-stream' : 'application/json' }) }, body: raw || data === undefined ? data : JSON.stringify(data) });
+    const text = await answer.text();
+    let body = text;
+    try { body = JSON.parse(text); } catch {}
+    return { status: answer.status, body };
+  }
+  return {
+    base, headers, call,
+    async json(...asked) {
+      const { status, body } = await call(...asked);
+      if (status >= 300) throw Error(`${asked[0]} ${asked[1]}: ${status} ${JSON.stringify(body)}`);
+      return body;
+    },
+  };
+}
+
+/** A terminal of the machine `gateway` knows as `id`, by the socket a pane opens. */
+export function terminal(gateway, id, session) {
+  const { base, headers } = over(gateway, id), reader = new TextDecoder();
+  const it = { text: '', closed: false, socket: new WebSocket(`${base.replace('http', 'ws')}/sessions/${session}/pty/ws?cols=100&rows=30`, { headers }) };
+  it.socket.binaryType = 'arraybuffer';
+  it.socket.onmessage = ({ data }) => { it.text += typeof data === 'string' ? data : reader.decode(data, { stream: true }); };
+  it.socket.onclose = () => { it.closed = true; };
+  it.open = new Promise((done, fail) => { it.socket.onopen = done; it.socket.onerror = () => fail(Error('no terminal')); });
+  it.open.catch(() => {});
+  it.type = data => it.socket.send(JSON.stringify({ type: 'input', data }));
+  /** Typed before its prompt, words come out twice. */
+  it.ready = () => until(() => /[%$#] /.test(it.text), 15000, 'a prompt');
+  return it;
+}
+
+/** The machine `id` is used over the connection it keeps. */
+export const linked = (api, id) => until(async () => {
+  const peer = (await api('/peers')).peers.find(peer => peer.id === id);
+  return peer?.online && peer.via === 'borrowed';
+}, 60000, 'the connection it keeps');
+
+/** While it is down: its pairings are as a version wrote them that knew of one way only. */
+export async function forgetBothWays(gateway) {
+  const file = join(gateway.home, 'state/peers.json'), kept = await readFile(file, 'utf8');
+  if (!/"both_ways":\s*true/.test(kept)) throw Error('it does not say so');
+  await writeFile(file, kept.replace(/,\s*"both_ways":\s*true|"both_ways":\s*true,\s*/g, ''));
 }

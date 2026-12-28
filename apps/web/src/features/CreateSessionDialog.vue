@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import type { EndpointProfile, ModelCatalog, ProviderKind, Session, Workspace } from "@tendly/protocol";
-import { errorMessage, json, providerLabel, request, workspacePath } from "./api";
+import { errorMessage, json, providerLabel, rememberRemote, request, workspacePath } from "./api";
+import { explainError, type Explained } from "./explain-error";
+import InlineError from "./InlineError.vue";
 import { sessionEffortOverride, sessionModelOverride } from "./native-profiles";
 import { effortLabel, modelEfforts } from "./reasoning-effort";
 import {
@@ -32,6 +34,9 @@ const { t } = useI18n();
  * over it, for a draft tab a layout saved before the dialog still holds.
  * `hidden` keeps the dialog, and what was typed into it, through a detour to
  * the settings page.
+ * `machine` is the paired one the session is for: the workspace and the
+ * endpoints are that machine's, and so is everything asked here (`api.ts`
+ * sends it there). What is set up in that machine's own settings is not offered.
  */
 const props = defineProps<{
   workspace: Workspace;
@@ -39,6 +44,7 @@ const props = defineProps<{
   initialProvider?: ProviderKind;
   inline?: boolean;
   hidden?: boolean;
+  machine?: { id: string; name: string };
 }>();
 const emit = defineEmits<{ close: []; created: [session: Session]; profiles: []; workspace: [workspace: Workspace] }>();
 const provider = ref<ProviderKind>(props.initialProvider ?? DEFAULT_CLIENT);
@@ -47,8 +53,8 @@ const provider = ref<ProviderKind>(props.initialProvider ?? DEFAULT_CLIENT);
  * used while it is still usable, and otherwise waits for a choice.
  */
 const preferredProfileSelection = (value: ProviderKind, profiles: typeof props.profiles) =>
-  lastUsedSelection(value, profiles, preferenceFor(value)?.last_endpoint_profile_id);
-const preferredEffort = () => preferenceFor(provider.value)?.effort ?? "";
+  lastUsedSelection(value, profiles, props.machine ? undefined : preferenceFor(value)?.last_endpoint_profile_id);
+const preferredEffort = () => (props.machine ? "" : (preferenceFor(provider.value)?.effort ?? ""));
 const title = ref(t("{provider} session", { provider: providerLabel(provider.value) }));
 const profileId = ref(preferredProfileSelection(provider.value, props.profiles)),
   profileTouched = ref(false),
@@ -56,6 +62,8 @@ const profileId = ref(preferredProfileSelection(provider.value, props.profiles))
   effort = ref(""),
   busy = ref(false),
   error = ref(""),
+  /** The other machine may have made it all the same: that is said, not only what failed. */
+  remoteError = ref<Explained>(),
   discovering = ref(false),
   modelError = ref("");
 const catalog = ref<ModelCatalog>();
@@ -221,20 +229,23 @@ async function discover() {
   modelError.value = "";
   const own = ++revision;
   try {
-    const result = await request<ModelCatalog>(
-      "/endpoint-profiles/discover-models",
-      json("POST", {
-        name: p.name,
-        provider: p.provider,
-        endpoint_url: p.endpoint_url,
-        model: p.model,
-        permission_mode: p.permission_mode,
-        secret_ref: p.secret_ref,
-        proxy_url: p.proxy_url ?? null,
-        effort: p.effort ?? null,
-        model_aliases: p.model_aliases ?? {},
-      }),
-    );
+    // Of another machine a stored endpoint can be asked, and nothing sent for it to try.
+    const result = props.machine
+      ? await request<ModelCatalog>(`/endpoint-profiles/${encodeURIComponent(selectedProfile.value!.id)}/models`)
+      : await request<ModelCatalog>(
+          "/endpoint-profiles/discover-models",
+          json("POST", {
+            name: p.name,
+            provider: p.provider,
+            endpoint_url: p.endpoint_url,
+            model: p.model,
+            permission_mode: p.permission_mode,
+            secret_ref: p.secret_ref,
+            proxy_url: p.proxy_url ?? null,
+            effort: p.effort ?? null,
+            model_aliases: p.model_aliases ?? {},
+          }),
+        );
     if (own === revision) catalog.value = result;
   } catch (cause) {
     if (own === revision) modelError.value = errorMessage(cause);
@@ -255,6 +266,7 @@ async function create() {
     selectedProfileId = profileId.value;
   busy.value = true;
   error.value = "";
+  remoteError.value = undefined;
   try {
     let session = await request<Session>(
       `${workspacePath(props.workspace.id)}/sessions`,
@@ -278,6 +290,7 @@ async function create() {
         ...(ephemeralSupported.value && ephemeral.value ? { ephemeral: true } : {}),
       }),
     );
+    if (props.machine) rememberRemote(props.machine.id, [session.id]);
     if (place.value === "isolated") {
       const branch = worktreeBranch.value.trim();
       session = await request<Session>(
@@ -286,10 +299,12 @@ async function create() {
       );
     }
     // The server remembered this endpoint as the client's last used.
-    void loadPreferences(true);
+    if (!props.machine) void loadPreferences(true);
     emit("created", session);
   } catch (cause) {
-    error.value = errorMessage(cause);
+    if (props.machine)
+      remoteError.value = explainError(t("create the session on {machine}", { machine: props.machine.name }), cause);
+    else error.value = errorMessage(cause);
   } finally {
     busy.value = false;
   }
@@ -312,7 +327,7 @@ const dirty = computed(
 <template>
   <component
     :is="inline ? SessionDraftShell : ModalDialog"
-    :title="t('New session')"
+    :title="machine ? t('New session on {machine}', { machine: machine.name }) : t('New session')"
     :closable="!busy"
     :dirty="dirty"
     :hidden="hidden"
@@ -320,6 +335,14 @@ const dirty = computed(
   >
     <!-- The four choices most sessions differ by, and the rest folded under "More settings". -->
     <form class="form-stack" @submit.prevent="create">
+      <p v-if="machine" class="form-help">
+        {{
+          t("It runs on {machine}, in its workspace {workspace}, with the endpoints set up there.", {
+            machine: machine.name,
+            workspace: workspace.name,
+          })
+        }}
+      </p>
       <div class="session-kinds" role="radiogroup" :aria-label="t('Provider')">
         <label v-for="kind in PROVIDER_KINDS" :key="kind" :class="{ selected: provider === kind }"
           ><input v-model="provider" type="radio" name="session-provider" :value="kind" :disabled="busy" /><Icon
@@ -347,6 +370,7 @@ const dirty = computed(
             :model-value="profileId"
             :profiles="available"
             :client="clientLabel(provider)"
+            :machine="machine?.name"
             :disabled="busy"
             @update:model-value="
               id => {
@@ -420,7 +444,7 @@ const dirty = computed(
                   v-if="prepared.command"
                   >{{ prepared.command }}</code
                 ></small
-              ><button type="button" class="text-button" :disabled="busy" @click="editingSetup = true">
+              ><button v-if="!machine" type="button" class="text-button" :disabled="busy" @click="editingSetup = true">
                 {{ t(prepared.kind === "none" ? "Set up…" : "Change…") }}
               </button>
             </div>
@@ -439,7 +463,7 @@ const dirty = computed(
                   :models="choices"
                   :placeholder="selectedProfile?.model || t('Use profile or native default')" /></label
               ><button
-                v-if="selectedProfile || agentClient(provider)?.nativeCatalog"
+                v-if="selectedProfile || (!machine && agentClient(provider)?.nativeCatalog)"
                 type="button"
                 class="small-button"
                 :disabled="discovering || !backendCapabilities.models"
@@ -483,7 +507,7 @@ const dirty = computed(
             :disabled="busy || !validProfile"
           />
           <button
-            v-if="provider !== 'terminal'"
+            v-if="provider !== 'terminal' && !machine"
             type="button"
             class="text-button"
             :disabled="busy"
@@ -508,6 +532,7 @@ const dirty = computed(
         </button>
       </div>
       <div v-if="error" class="inline-error" role="alert">{{ error }}</div>
+      <InlineError v-if="remoteError" :error="remoteError" />
       <div class="dialog-actions">
         <button type="button" class="secondary-button" :disabled="busy" @click="emit('close')">
           {{ t("Cancel") }}</button><ActionButton

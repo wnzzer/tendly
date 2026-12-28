@@ -148,13 +148,19 @@ struct FolderInput {
 }
 
 /// A browser on this machine, not one reaching it over the network: the
-/// tailnet forwards from loopback too, and says so.
+/// tailnet forwards from loopback too, and says so. Nor another machine's call,
+/// whichever way it came.
 pub(crate) fn from_this_machine(request: &Request) -> bool {
-    request
-        .extensions()
+    let known = request.extensions();
+    if known.get::<crate::peer_proxy::Proxied>().is_some()
+        || known.get::<crate::peer_link::OverLink>().is_some()
+    {
+        return false;
+    }
+    known
         .get::<ConnectInfo<SocketAddr>>()
         .is_some_and(|peer| peer.0.ip().is_loopback())
-        && request.extensions().get::<security::ViaTailnet>().is_none()
+        && known.get::<security::ViaTailnet>().is_none()
 }
 
 /// The folder `path` names, if it may become one.

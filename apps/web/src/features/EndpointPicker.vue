@@ -24,6 +24,8 @@ const props = defineProps<{
   disabled?: boolean;
   /** The client, for the no-endpoint notice. */
   client: string;
+  /** The paired machine these are on: they are set up there, not here. */
+  machine?: string;
 }>();
 const emit = defineEmits<{ "update:modelValue": [id: string]; manage: [] }>();
 const { t } = useI18n();
@@ -55,14 +57,23 @@ function note(profile: EndpointProfile): string {
 <template>
   <div class="endpoint-picker">
     <div v-if="!usable.length" class="inline-notice endpoint-picker-none">
-      <span>{{
+      <span v-if="machine">{{
+        t(
+          "{provider} has no endpoint that can be used on {machine}. Set one up there, in Settings → Endpoint profiles.",
+          {
+            provider: client,
+            machine,
+          },
+        )
+      }}</span>
+      <span v-else>{{
         t(
           profiles.length
             ? "None of {provider}'s endpoints can be used now. Fix one, or add another, in Endpoint profiles."
             : "{provider} has no configuration yet. Link the account already signed in on this host, or add an endpoint, in Endpoint profiles.",
           { provider: client },
         )
-      }}</span><button type="button" class="text-button" :disabled="disabled" @click="emit('manage')">
+      }}</span><button v-if="!machine" type="button" class="text-button" :disabled="disabled" @click="emit('manage')">
         {{ t("Open endpoint profiles") }}
       </button>
     </div>
@@ -94,7 +105,13 @@ function note(profile: EndpointProfile): string {
       </div>
     </component>
     <p v-if="usable.length && !profiles.some(p => p.id === modelValue)" class="endpoint-picker-hint">
-      {{ t("Choose an endpoint. There is no default; the one you used last is chosen next time.") }}
+      {{
+        t(
+          machine
+            ? "Choose an endpoint"
+            : "Choose an endpoint. There is no default; the one you used last is chosen next time.",
+        )
+      }}
     </p>
   </div>
 </template>

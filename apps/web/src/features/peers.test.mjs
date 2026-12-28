@@ -10,8 +10,10 @@ import {
   lacksLan,
   looksLikeAddress,
   looksLikeInvite,
+  opensWindow,
   pairProblem,
   pairReason,
+  peerState,
   reachedAt,
   readyToPair,
   remoteState,
@@ -283,7 +285,9 @@ test("an invite shows every link it came with, and says why there is no LAN one"
 test("why a machine is reached over Tailscale is said only when it is known", () => {
   const said = peer => routeNotes(peer).map(note => zhCN[note]);
   assert.deepEqual(said({ loopback_only: true, back_by_tailnet: false }), ["它只监听本机，内网连不到。"]);
-  assert.deepEqual(said({ back_by_tailnet: true }), ["这台机器没有监听内网，对方要连回这台机器，只能经 Tailscale。"]);
+  assert.deepEqual(said({ back_by_tailnet: true }), [
+    "这台电脑没有监听内网，对方会经 Tailscale 或这台电脑建立的连接使用它。",
+  ]);
   assert.deepEqual(said({}), []);
 });
 
@@ -314,4 +318,20 @@ test("a machine that did not prove itself has that said once, not again for its 
     t => t,
   );
   assert.deepEqual(line, { ok: false, text: "Takes no tickets now: it is out of reach" });
+});
+
+test("a machine that waits to be allowed or updated is not shown as away", () => {
+  assert.equal(peerState({ online: true, link: "confirm" }), "online");
+  assert.equal(peerState({ online: false, link: "waiting" }), "one-way");
+  assert.equal(peerState({ online: null, link: "old" }), "one-way");
+  assert.equal(peerState({ online: false, link: null }), "offline");
+  // An older server says nothing of it.
+  assert.equal(peerState({ online: false }), "offline");
+  assert.equal(peerState({ online: null }), "one-way");
+});
+
+test("its window is offered only where a browser has an address to go to", () => {
+  assert.equal(opensWindow({ url: null }), false);
+  assert.equal(opensWindow({ url: null, tailnet_url: "https://mac.tail1.ts.net/" }), true);
+  assert.equal(opensWindow({ url: "http://192.168.0.5:28789/" }), true);
 });

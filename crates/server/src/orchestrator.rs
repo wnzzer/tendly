@@ -5461,7 +5461,7 @@ fn build_check_env(
     cwd: &FsPath,
 ) -> Result<CheckContext, ApiError> {
     let mut env = BTreeMap::new();
-    let env_remove: Vec<String> = crate::bridge::tendly_secrets()
+    let mut env_remove: Vec<String> = crate::bridge::tendly_secrets()
         .chain(crate::bridge::host_client_session())
         .chain(
             std::env::vars()
@@ -5469,6 +5469,8 @@ fn build_check_env(
                 .filter(|key| key.starts_with("GIT_")),
         )
         .collect();
+    // No session can set it again: its environment takes no TENDLY_ name.
+    crate::launch::withhold_state_dir(&mut env, &mut env_remove);
     if let Some(session) = session {
         if let Some(proxy) = session
             .endpoint_snapshot

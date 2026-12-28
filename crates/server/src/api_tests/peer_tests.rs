@@ -1938,3 +1938,727 @@ async fn an_address_that_answers_a_pane_is_not_put_off_any_more() {
         assert_eq!(before, [1, 1], "the second goes straight to what answered");
     }
 }
+
+// ---- A machine that only the other one gets to: `peer_link`.
+
+/// A machine that listens on itself only, without a token, paired with one it
+/// gets to, which may do `grant` here. What the other calls it comes last.
+struct Lent {
+    mac: Fixture,
+    there: Fixture,
+    at: SocketAddr,
+    server: tokio::task::JoinHandle<()>,
+    id: String,
+}
+
+impl Lent {
+    async fn new(grant: &str) -> Self {
+        let (there, at, server) = proving().await;
+        let mac = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+        let (here, _) = paired(&mac, &there, at, peers::Grant::Control).await;
+        let (status, _) = call(
+            mac.app(),
+            "PUT",
+            &format!("/api/peers/{here}"),
+            json!({ "grant": grant }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let id = only(&there).id.to_string();
+        assert!(only(&there).addresses().is_empty(), "no way back");
+        Self {
+            mac,
+            there,
+            at,
+            server,
+            id,
+        }
+    }
+    /// As a file of an older version has it: nothing is said of both ways.
+    fn as_before(&mut self) {
+        let file = self.mac.state.peers.file().to_owned();
+        let mut saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        saved[0].as_object_mut().unwrap().remove("both_ways");
+        fs::write(&file, saved.to_string()).unwrap();
+        self.mac.state.peers = peers::Peers::new(&self.mac.state.state_dir);
+    }
+    fn keep(&self) {
+        crate::peer_link::spawn(self.mac.state.clone());
+    }
+    fn link(&self) -> Option<Arc<crate::peer_link::Borrowed>> {
+        let id = self.id.parse().unwrap();
+        self.there.state.peers.standing().borrowed(id)
+    }
+    async fn up(&self) {
+        until("a link", || self.link().is_some()).await;
+    }
+    async fn ask(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        call_on(&self.there, self.at, method, path, body).await
+    }
+    /// The other machine as this one's list has it.
+    async fn seen(&self) -> Value {
+        self.ask("GET", "/api/peers", Value::Null).await.1["peers"][0].clone()
+    }
+    async fn regrant(&self, grant: &str) {
+        let id = only(&self.mac).id;
+        let path = format!("/api/peers/{id}");
+        let (status, _) = call(self.mac.app(), "PUT", &path, json!({ "grant": grant })).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    /// A session of this machine, by the path the other uses it at.
+    fn session(&self) -> String {
+        let repo = self.mac.path.join("repo");
+        let store = &self.mac.state.store;
+        let workspace = store
+            .create_workspace("shared", repo.to_str().unwrap())
+            .unwrap();
+        let session = store
+            .create_session(workspace.id, ProviderKind::ClaudeCode, "work on the mac")
+            .unwrap();
+        format!("/api/machines/{}/sessions/{}", self.id, session.id)
+    }
+    /// A call of the other machine's on its link, with `key`.
+    async fn over_link(&self, key: &str, method: &str, path: &str) -> StatusCode {
+        let mut walk = crate::peer_route::Walk::new(&self.there.state, &only(&self.there));
+        let route = walk.next().await.unwrap();
+        assert!(route.borrowed());
+        let request = reqwest::Client::new()
+            .request(method.parse().unwrap(), format!("{}{path}", route.base))
+            .bearer_auth(key)
+            .header("x-tendly-client", "web")
+            .build()
+            .unwrap();
+        route.channel.unwrap().send(request).await.unwrap().status()
+    }
+}
+
+async fn until(what: &str, is: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if is() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{what} did not come");
+}
+
+/// Let time pass for all that waits, and go on by the real clock.
+async fn pass(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+/// The key the machine paired with `f` presents to it is kept there.
+fn key_of(f: &Fixture) -> String {
+    only(f).token.unwrap()
+}
+
+#[tokio::test]
+async fn a_machine_that_only_dials_out_is_used_over_the_connection_it_keeps() {
+    let lent = Lent::new("control").await;
+    let path = lent.session();
+    assert_eq!(lent.seen().await["online"], Value::Null, "one way so far");
+    lent.keep();
+    lent.up().await;
+
+    let seen = lent.seen().await;
+    assert_eq!(
+        (&seen["online"], &seen["via"], &seen["url"], &seen["link"]),
+        (&json!(true), &json!("borrowed"), &Value::Null, &Value::Null),
+        "{seen}"
+    );
+    let (_, all) = lent.ask("GET", "/api/peers/sessions", Value::Null).await;
+    assert_eq!(
+        all["machines"][0]["sessions"][0]["title"],
+        "work on the mac"
+    );
+    let (status, session) = lent.ask("GET", &path, Value::Null).await;
+    assert_eq!(
+        (status, &session["title"]),
+        (StatusCode::OK, &json!("work on the mac"))
+    );
+    // A file a session names, read only; one that holds credentials stays shut.
+    fs::write(lent.mac.path.join("repo/notes.md"), "read me").unwrap();
+    fs::create_dir(lent.mac.path.join("repo/.ssh")).unwrap();
+    fs::write(lent.mac.path.join("repo/.ssh/id"), "key").unwrap();
+    let workspace = session["workspace_id"].as_str().unwrap();
+    let file = |name: &str| {
+        let id = &lent.id;
+        format!("/api/machines/{id}/workspaces/{workspace}/file?path={name}")
+    };
+    let (status, read) = lent.ask("GET", &file("notes.md"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    let (status, _) = lent.ask("GET", &file(".ssh/id"), Value::Null).await;
+    assert!(status.is_client_error(), "{status}");
+    // A browser has no way there.
+    let (status, open) = lent
+        .ask("POST", &format!("/api/peers/{}/open", lent.id), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{open}");
+
+    // Away, it is told as away, and comes back by itself.
+    let Lent { server, .. } = lent;
+    stop(server).await;
+    let lent = Lent {
+        server: tokio::spawn(async {}),
+        ..lent
+    };
+    lent.there
+        .state
+        .peers
+        .standing()
+        .cut_borrowed(lent.id.parse().unwrap());
+    let seen = lent.seen().await;
+    assert_eq!(seen["online"], false, "{seen}");
+    assert!(seen["problem"].as_str().unwrap().contains("comes back"));
+    let app = crate::peer_route::listening(lent.there.app());
+    let listener = listen(lent.at).await;
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    lent.up().await;
+    assert_eq!(lent.seen().await["online"], true);
+
+    // Removed on the other machine, it hears of it on the link.
+    let (status, _) = lent
+        .ask("DELETE", &format!("/api/peers/{}", lent.id), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    until("the word of it", || lent.mac.state.peers.list().is_empty()).await;
+    assert!(lent.link().is_none());
+    stop(server).await;
+}
+
+#[tokio::test]
+async fn what_comes_over_a_link_is_never_this_machine_itself() {
+    use crate::{peer_link::OverLink, peer_proxy::Proxied};
+    let lent = Lent::new("control").await;
+    let path = lent.session();
+    lent.keep();
+    lent.up().await;
+    // What answers with this machine's keys, or changes what it may read.
+    let (status, plan) = lent
+        .ask("POST", &format!("{path}/launch-plan"), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{plan}");
+    assert!(plan.get("env").is_none());
+    for method in ["GET", "POST", "DELETE"] {
+        let roots = format!("/api/machines/{}/host/roots", lent.id);
+        let (status, _) = lent.ask(method, &roots, json!({ "path": "/tmp" })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} host/roots");
+    }
+
+    let key = key_of(&lent.there);
+    let hello = "api/peer/hello";
+    assert_eq!(lent.over_link(&key, "GET", hello).await, StatusCode::OK);
+    // This server has no token, so on itself it asks for none.
+    let (status, _) = call(lent.mac.app(), "GET", "/api/workspaces", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    for path in [
+        "api/workspaces",
+        "api/auth",
+        "api/peer/pair",
+        "api/peer/link",
+    ] {
+        let status = lent.over_link(&key, "GET", path).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(
+        lent.over_link("tdp_none", "GET", hello).await,
+        StatusCode::UNAUTHORIZED
+    );
+    // Another machine's key, good as it is, on this machine's link.
+    let (second, at, server) = proving().await;
+    let code = second.state.peers.invite(peers::Grant::View);
+    let (status, _) = call(
+        lent.mac.app(),
+        "POST",
+        "/api/peers",
+        json!({ "address": at.to_string(), "code": code, "grant": "control" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let theirs = key_of(&second);
+    assert_eq!(
+        lent.over_link(&theirs, "GET", hello).await,
+        StatusCode::UNAUTHORIZED
+    );
+    stop(server).await;
+
+    // The guard and the check itself, each alone.
+    let marked = |path: &str, mark: fn(&mut Request<Body>)| {
+        let mut request = Request::builder()
+            .method(if path.ends_with("plan") {
+                "POST"
+            } else {
+                "GET"
+            })
+            .uri(path)
+            .header("host", "127.0.0.1:8787")
+            .header("x-tendly-client", "web")
+            .body(Body::empty())
+            .unwrap();
+        let from: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(from));
+        mark(&mut request);
+        lent.mac.app().oneshot(request)
+    };
+    let over = |request: &mut Request<Body>| {
+        request.extensions_mut().insert(OverLink);
+    };
+    let proxied = |request: &mut Request<Body>| {
+        request.extensions_mut().insert(Proxied);
+    };
+    let status = marked("/api/workspaces", over).await.unwrap().status();
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "no token is not an open door"
+    );
+    let plan = path.replace(&format!("machines/{}/", lent.id), "") + "/launch-plan";
+    let status = marked(&plan, proxied).await.unwrap().status();
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "from loopback, and not from here"
+    );
+    stop(lent.server).await;
+}
+
+#[tokio::test]
+async fn a_link_carries_what_was_granted_and_a_lower_grant_ends_what_is_open() {
+    let lent = Lent::new("view").await;
+    let path = lent.session();
+    lent.keep();
+    lent.up().await;
+    let spawn = || async {
+        let arguments = json!({ "provider": "codex", "prompt": "hi", "workspace": "none" });
+        let machine = only(&lent.there);
+        let mut walk = crate::peer_route::Walk::new(&lent.there.state, &machine);
+        let route = walk.next().await.unwrap();
+        let request = reqwest::Client::new()
+            .post(format!("{}api/peer/call", route.base))
+            .bearer_auth(&route.secret)
+            .header("x-tendly-client", "peer")
+            .json(&json!({ "name": "tendly_spawn", "arguments": arguments }))
+            .build()
+            .unwrap();
+        let answer = route.channel.unwrap().send(request).await.unwrap();
+        let answer: Value = answer.json().await.unwrap();
+        answer["error"].as_str().unwrap().to_owned()
+    };
+    // Looking.
+    assert_eq!(lent.seen().await["granted"], "view");
+    assert!(spawn().await.contains("does not let"));
+    let (status, _) = lent.ask("GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Starting: refused now only for the workspace that is not there.
+    lent.regrant("spawn").await;
+    assert!(spawn().await.contains("no workspace"));
+    let (status, _) = lent.ask("GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // All of it.
+    lent.regrant("control").await;
+    let mut request = format!("ws://{}{path}/chat/ws", lent.at)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert(header::AUTHORIZATION, "Bearer there-token".parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let greeting = tokio::time::timeout(Duration::from_secs(5), socket.next()).await;
+    assert!(greeting.unwrap().unwrap().unwrap().is_text());
+
+    let before = lent.link().unwrap();
+    lent.regrant("spawn").await;
+    let ended = async { while let Some(Ok(_)) = socket.next().await {} };
+    tokio::time::timeout(Duration::from_secs(5), ended)
+        .await
+        .expect("what was open ends with the grant");
+    until("another link", || {
+        lent.link().is_some_and(|link| !Arc::ptr_eq(&link, &before))
+    })
+    .await;
+    let (status, _) = lent.ask("GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    stop(lent.server).await;
+}
+
+#[tokio::test]
+async fn what_an_older_version_granted_one_way_waits_for_the_person() {
+    // Only to look: nobody has to be asked.
+    let mut lent = Lent::new("view").await;
+    lent.as_before();
+    lent.keep();
+    lent.up().await;
+    stop(lent.server).await;
+
+    for grant in ["spawn", "control"] {
+        let mut lent = Lent::new(grant).await;
+        lent.as_before();
+        lent.keep();
+        let waiting = || {
+            let id = lent.id.parse().unwrap();
+            lent.there.state.peers.standing().waiting(id)
+        };
+        until("the word that it waits", waiting).await;
+        assert!(lent.link().is_none(), "{grant}");
+        let seen = lent.seen().await;
+        assert_eq!(
+            (&seen["online"], &seen["link"]),
+            (&Value::Null, &json!("waiting"))
+        );
+        assert_eq!(listed(&lent.mac).await["link"], "confirm", "{grant}");
+        assert_eq!(only(&lent.mac).both_ways, None);
+
+        // The same grant saved again is the yes.
+        lent.regrant(grant).await;
+        lent.up().await;
+        assert_eq!(lent.seen().await["link"], Value::Null);
+        assert_eq!(listed(&lent.mac).await["link"], Value::Null);
+        stop(lent.server).await;
+    }
+
+    // One that got here by itself has had the use of it.
+    let mut lent = Lent::new("control").await;
+    lent.as_before();
+    assert!(lent.mac.state.peers.must_confirm(&only(&lent.mac)));
+    let request = Request::builder()
+        .uri("/api/peer/hello")
+        .header("host", "127.0.0.1:8787")
+        .header("x-tendly-channel", "1")
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", key_of(&lent.there)),
+        )
+        .body(Body::empty())
+        .unwrap();
+    let hello = lent.mac.app().oneshot(request).await.unwrap();
+    assert_eq!(hello.status(), StatusCode::OK);
+    assert!(!lent.mac.state.peers.must_confirm(&only(&lent.mac)));
+    lent.keep();
+    lent.up().await;
+    stop(lent.server).await;
+}
+
+#[tokio::test]
+async fn an_open_stream_nobody_reads_holds_up_no_other_and_nothing_is_done_twice() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let lent = Lent::new("control").await;
+    let acts = Arc::new(AtomicUsize::new(0));
+    let count = acts.clone();
+    let app = axum::Router::new()
+        .route(
+            "/api/peer/big",
+            axum::routing::get(|| async { vec![7u8; 4 << 20] }),
+        )
+        .route(
+            "/api/peer/proxy/sessions/x/act",
+            axum::routing::post(move || async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await
+            }),
+        );
+    lent.mac.state.peers.serve_with(app);
+    lent.keep();
+    lent.up().await;
+
+    let big = || async {
+        let mut walk = crate::peer_route::Walk::new(&lent.there.state, &only(&lent.there));
+        let route = walk.next().await.unwrap();
+        let request = reqwest::Client::new()
+            .get(format!("{}api/peer/big", route.base))
+            .bearer_auth(&route.secret)
+            .build()
+            .unwrap();
+        route.channel.unwrap().send(request).await.unwrap()
+    };
+    let mut unread = Vec::new();
+    for _ in 0..12 {
+        unread.push(big().await);
+    }
+    let whole = tokio::time::timeout(Duration::from_secs(10), async {
+        big().await.bytes().await.unwrap()
+    });
+    assert_eq!(whole.await.expect("not held up").len(), 4 << 20);
+    drop(unread);
+
+    // Cut while it is being done, it is told as failed and not sent again.
+    let path = format!("/api/machines/{}/sessions/x/act", lent.id);
+    let cut = async {
+        until("the act", || acts.load(Ordering::SeqCst) == 1).await;
+        let standing = lent.there.state.peers.standing();
+        standing.cut_borrowed(lent.id.parse().unwrap());
+    };
+    let ((status, said), ()) = tokio::join!(lent.ask("POST", &path, json!({})), cut);
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    let said = said["error"].as_str().unwrap();
+    assert!(said.contains("may have been done"), "{said}");
+    // With no link to open a stream on, nothing was sent, and it says no such thing.
+    assert!(lent.link().is_none());
+    let (status, said) = lent.ask("POST", &path, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        said["error"],
+        format!("{} cannot be reached", only(&lent.there).name)
+    );
+    lent.up().await;
+    assert_eq!(big().await.status(), 200, "the next link works");
+    assert_eq!(acts.load(Ordering::SeqCst), 1);
+    stop(lent.server).await;
+}
+
+#[tokio::test]
+async fn an_agent_is_told_when_what_it_asked_for_may_be_done_already() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let lent = Lent::new("control").await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    lent.mac.state.peers.serve_with(axum::Router::new().route(
+        "/api/peer/call",
+        axum::routing::post(move || async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await
+        }),
+    ));
+    lent.keep();
+    let there = &lent.there.state;
+    let store = &there.store;
+    let repo = lent.there.path.join("repo");
+    let workspace = store.create_workspace("w", repo.to_str().unwrap()).unwrap();
+    let session = store
+        .create_session(workspace.id, ProviderKind::ClaudeCode, "asks")
+        .unwrap();
+    let mac = lent.id.parse().unwrap();
+    there.peers.started(session.id, mac, "theirs");
+    let ask = |action: &str| {
+        let arguments =
+            json!({ "machine": lent.id, "action": action, "id": "theirs", "text": "go on" });
+        async move {
+            let caller = crate::agent::Caller::Session(session.id);
+            let asked = crate::peers::forward(there, caller, "tendly_session", &arguments).await;
+            asked.unwrap_err().message
+        }
+    };
+    for (n, action, unsure) in [(1, "message", true), (2, "result", false)] {
+        lent.up().await;
+        let cut = async {
+            until("the call", || calls.load(Ordering::SeqCst) == n).await;
+            there.peers.standing().cut_borrowed(mac);
+        };
+        let (said, ()) = tokio::join!(ask(action), cut);
+        assert_eq!(said.contains("may have been done"), unsure, "{said}");
+        // Never sent, it is only away.
+        let said = ask(action).await;
+        assert!(said.contains("cannot be reached"), "{said}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "nothing is sent again");
+    stop(lent.server).await;
+}
+
+#[tokio::test]
+async fn a_page_that_answers_for_a_machine_is_not_the_machine() {
+    use axum::{response::Html, routing::get};
+    let lent = Lent::new("view").await;
+    lent.keep();
+    lent.up().await;
+    let serve = |app: axum::Router| async {
+        let listener = listen("127.0.0.1:0".parse().unwrap()).await;
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{at}/")
+    };
+    // Called without a channel, as an address with a certificate is: what a
+    // proxy there says to everyone comes back as an answer.
+    let id = lent.id.parse().unwrap();
+    let there = &lent.there.state;
+    let point_at = |url: String| {
+        there.peers.amend(id, |peer| {
+            peer.url = Some(url);
+            peer.old = Some(true);
+        });
+    };
+    let reaches = || async { Box::pin(peers::reaches(there, &only(&lent.there))).await };
+    for said in ["<html>Sign in</html>", "{}", r#"{"peer_api":1}"#] {
+        let hello = get(move || async move { Html(said) });
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        let hello = hello.layer(axum::middleware::from_fn(
+            move |request: Request<Body>, next: axum::middleware::Next| {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                next.run(request)
+            },
+        ));
+        point_at(serve(axum::Router::new().route("/api/peer/hello", hello)).await);
+        assert!(!reaches().await, "{said}");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "{said}");
+    }
+    // The link is not given up for it.
+    pass(60).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(lent.link().is_some_and(|link| !link.retired()));
+    assert_eq!(lent.seen().await["via"], "borrowed");
+
+    // An address after it that is the machine's own is still come to.
+    let (at, server) = serve_at(&lent.mac, 0).await;
+    there
+        .peers
+        .amend(id, |peer| peer.away = Some(format!("http://{at}/")));
+    assert!(reaches().await);
+    stop(server).await;
+    stop(lent.server).await;
+}
+
+#[tokio::test]
+async fn one_link_is_kept_for_a_pairing_and_not_many_are_made() {
+    use crate::peer_link::{Asked, ask};
+    let lent = Lent::new("view").await;
+    let ask = || async { Box::pin(ask(&lent.mac.state, &only(&lent.mac))).await };
+    let mut last: Option<Arc<crate::peer_link::Borrowed>> = None;
+    let mut lines = Vec::new();
+    for _ in 0..3 {
+        let asked = ask().await;
+        assert!(matches!(asked, Asked::Lent { .. }));
+        lines.push(asked);
+        until("the new link", || {
+            lent.link()
+                .is_some_and(|link| last.as_ref().is_none_or(|last| !Arc::ptr_eq(&link, last)))
+        })
+        .await;
+        if let Some(last) = last.replace(lent.link().unwrap()) {
+            assert!(last.open().await.is_err(), "the one before is cut");
+        }
+    }
+    assert!(matches!(ask().await, Asked::Failed), "too many at once");
+    pass(10).await;
+    assert!(matches!(ask().await, Asked::Lent { .. }));
+    // Offered outside a channel it is not taken, whoever asks.
+    let outside = reqwest::Client::new()
+        .get(format!("http://{}/api/peer/link", lent.at))
+        .bearer_auth(key_of(&lent.mac))
+        .header("connection", "upgrade")
+        .header("upgrade", "tendly-link")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(outside.status(), 400);
+    stop(lent.server).await;
+}
+
+#[tokio::test]
+async fn a_machine_reached_directly_needs_no_link_and_gives_up_the_one_it_has() {
+    use crate::peer_link::{Asked, ask};
+    let lent = Lent::new("view").await;
+    lent.keep();
+    lent.up().await;
+    // It serves where the other gets to as well, from now on.
+    let (at, server) = serve_at(&lent.mac, 0).await;
+    let id = lent.id.parse().unwrap();
+    let there = &lent.there.state.peers;
+    there.amend(id, |peer| peer.url = Some(format!("http://{at}/")));
+    assert_eq!(lent.seen().await["via"], "borrowed", "nobody waits for it");
+    let link = lent.link().unwrap();
+    let open = link.open().await.unwrap();
+    pass(60).await;
+    until("the direct way", || link.retired()).await;
+    let seen = lent.seen().await;
+    assert_eq!(
+        (&seen["online"], &seen["via"]),
+        (&json!(true), &json!("other"))
+    );
+    pass(6).await;
+    assert!(lent.link().is_some(), "what is open goes on");
+    drop(open);
+    pass(6).await;
+    until("its end", || lent.link().is_none()).await;
+    let asked = Box::pin(ask(&lent.mac.state, &only(&lent.mac))).await;
+    assert!(matches!(asked, Asked::NotNeeded));
+    assert!(lent.link().is_none());
+
+    // Gone again, the next time it asks there is a link.
+    stop(server).await;
+    pass(60).await;
+    lent.up().await;
+    stop(lent.server).await;
+}
+
+#[tokio::test]
+async fn an_older_version_is_asked_again_after_ten_minutes_or_once_it_was_updated() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let mut lent = Lent::new("control").await;
+    lent.as_before();
+    let there = lent.there.app();
+    stop(std::mem::replace(&mut lent.server, tokio::spawn(async {}))).await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let updated = Arc::new(AtomicBool::new(false));
+    let is_new = updated.clone();
+    let app = there.layer(axum::middleware::from_fn(
+        move |request: Request<Body>, next: axum::middleware::Next| {
+            let (count, is_new) = (count.clone(), is_new.clone());
+            async move {
+                if request.uri().path() == "/api/peer/link" {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    return axum::response::IntoResponse::into_response(StatusCode::NOT_FOUND);
+                }
+                let hello = request.uri().path() == "/api/peer/hello";
+                let answer = next.run(request).await;
+                if !hello || is_new.load(Ordering::SeqCst) {
+                    return answer;
+                }
+                // An older one does not say what it speaks.
+                let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await;
+                let mut said: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+                said.as_object_mut().unwrap().remove("channel").unwrap();
+                axum::response::IntoResponse::into_response(axum::Json(said))
+            }
+        },
+    ));
+    let listener = listen(lent.at).await;
+    let app = crate::peer_route::listening(app);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    lent.keep();
+    let times = |n: usize| {
+        let asked = asked.clone();
+        move || asked.load(Ordering::SeqCst) == n
+    };
+    until("the question", times(1)).await;
+    let id = only(&lent.mac).id;
+    let standing = lent.mac.state.peers.standing();
+    until("the answer", || standing.lacks(id)).await;
+    let seen = listed(&lent.mac).await;
+    assert_eq!(seen["online"], true, "all else is as before");
+    assert_eq!(seen["link"], Value::Null, "nothing to allow yet");
+    pass(9 * 60).await;
+    assert!(times(1)());
+    pass(61).await;
+    until("the next question", times(2)).await;
+    until("the answer", || standing.lacks(id)).await;
+
+    // Updated, it is asked as soon as it is heard from.
+    listed(&lent.mac).await;
+    assert!(times(2)());
+    updated.store(true, Ordering::SeqCst);
+    listed(&lent.mac).await;
+    until("the question to the new one", times(3)).await;
+
+    // And one that calls here without keeping links is said to be older.
+    let hello = |speaks: &'static str| {
+        reqwest::Client::new()
+            .get(format!("http://{}/api/peer/hello", lent.at))
+            .bearer_auth(key_of(&lent.mac))
+            .header("x-tendly-channel", speaks)
+            .send()
+    };
+    assert_eq!(hello("1").await.unwrap().status(), 200);
+    let seen = lent.seen().await;
+    assert_eq!(
+        (&seen["online"], &seen["link"]),
+        (&Value::Null, &json!("old"))
+    );
+    assert_eq!(hello("2").await.unwrap().status(), 200);
+    assert_eq!(lent.seen().await["link"], Value::Null);
+    stop(server).await;
+}

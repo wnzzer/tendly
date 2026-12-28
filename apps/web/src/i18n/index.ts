@@ -3614,10 +3614,43 @@ export const zhCN: Readonly<Record<string, string>> = {
   "{host}": "{host}",
   "LAN {host}": "内网 {host}",
   "Tailscale {host}": "Tailscale {host}",
-  "The other machine has no address to reach this one at, so this pairing will go one way: only from here to there. For both ways, turn on Remote access here, or start Tendly with --lan on a shared network.":
-    "对方没有可以访问本机的地址，这次配对会是单向的：只能从本机访问对方。想要双向，请在本机开启远程访问；两台机器在同一内网时，也可以用 --lan 启动 Tendly。",
   Reachable: "可访问",
   Unreachable: "无法访问",
+  "It does not matter that the other machine cannot reach this one: it will use the connection this one makes. Both need a version of Tendly that can do this.":
+    "它连不到这台电脑也没关系，会使用这台电脑建立的连接。两台都要更新到支持这项功能的 Tendly。",
+  "This machine does not listen on the LAN, so that one uses it over Tailscale, or over the connection this machine makes.":
+    "这台电脑没有监听内网，对方会经 Tailscale 或这台电脑建立的连接使用它。",
+  "Over the connection it made": "通过它建立的连接",
+  "Cannot be used from here yet": "暂时不能从本机使用",
+  "Cannot be used from here yet. See why in Settings → Machines": "暂时不能从本机使用，到「设置 → 机器」看原因",
+  "Unreachable. It connects again by itself once it is back.": "联系不上，恢复后会自动重连。",
+  "Waiting to be allowed on {machine}: press “Allow” in its Settings → Machines.":
+    "等 {machine} 上允许：请在它的「设置 → 机器」里点“允许”。",
+  "This machine cannot reach it. Once Tendly on that computer is updated, both can use each other.":
+    "本机连不到它。更新那台电脑上的 Tendly 后，两边就都能用。",
+  "A browser cannot reach this computer. Open its sessions here.": "浏览器连不到这台电脑，请在这里打开它的会话。",
+  "A browser cannot reach {machine}. Open its sessions here instead.": "浏览器连不到 {machine}，请在这里打开它的会话。",
+  "{machine} is out of reach. It connects again by itself once it is back.": "联系不上 {machine}，恢复后会自动重连。",
+  "{machine} can use this computer over the connection this computer makes, once you allow it. You once gave it “{grant}”: it can start sessions here, use terminals and read the files in sessions.":
+    "{machine} 可以通过这台电脑建立的连接使用本机，你允许后才会生效。你当初给它的权限是「{grant}」：它可以在这里启动会话、使用终端和读取会话里的文件。",
+  "{machine} can use this computer over the connection this computer makes, once you allow it. You once gave it “{grant}”: it can start sessions here, follow them, and run its tickets.":
+    "{machine} 可以通过这台电脑建立的连接使用本机，你允许后才会生效。你当初给它的权限是「{grant}」：它可以在这里启动会话并跟进，也可以把工单派到这里执行。",
+  "Let it only look": "改为仅查看",
+  "To open these here, give this computer “Full control” in {machine}'s Settings → Machines.":
+    "想在这里打开，请在 {machine} 的「设置 → 机器」里给本机「完全控制」。",
+  "To open sessions there or start new ones here, set this machine to Full control in {name}'s Settings → Machines.":
+    "想在这里打开或新建它的会话，请在 {name} 的「设置 → 机器」里给本机「完全控制」。",
+  "New session on {machine}": "在 {machine} 上新建会话",
+  "create the session on {machine}": "在 {machine} 上新建会话",
+  "It runs on {machine}, in its workspace {workspace}, with the endpoints set up there.":
+    "会话在 {machine} 的工作区「{workspace}」里运行，使用那台电脑上的端点。",
+  "{provider} has no endpoint that can be used on {machine}. Set one up there, in Settings → Endpoint profiles.":
+    "{machine} 上没有可用的 {provider} 端点。请在那台电脑的「设置 → 端点配置」里添加。",
+  "Read-only · on {machine}": "只读 · 在 {machine} 上",
+  "Tendly on {machine} is too old to show its files here. Update it there, then try again.":
+    "{machine} 上的 Tendly 版本太旧，还不能在这里查看它的文件。请先更新那台电脑上的 Tendly，再试一次。",
+  "{machine} does not let this file be read from here. Open it on that computer.":
+    "{machine} 不允许从这里读取这个文件，请在那台电脑上打开。",
   "Calls here only": "仅能单向访问本机",
   "Open its window": "打开它的窗口",
   "It may, here": "它在本机可以",
@@ -3691,8 +3724,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   "There is no LAN link, as this machine listens on itself only. To have one, put lan = true in config.toml in the state directory (~/.tendly unless set otherwise), then run tendly restart in a terminal of that machine itself, not in one opened in Tendly; where it is not installed as a service, stopping it and starting it there with tendly --lan does as well. A restart stops the sessions that are running.":
     "这台机器只监听本机，所以没有内网链接。要开启，请在状态目录（默认 ~/.tendly）的 config.toml 里写 lan = true，然后在这台机器的系统终端（不是在 Tendly 里打开的终端）运行 tendly restart；没有安装成系统服务的，也可以停止后在那里用 tendly --lan 启动。重启会停掉正在运行的会话。",
   "It listens on itself only, so the LAN does not reach it.": "它只监听本机，内网连不到。",
-  "This machine does not listen on the LAN, so for that one to connect back to it, Tailscale is the only way.":
-    "这台机器没有监听内网，对方要连回这台机器，只能经 Tailscale。",
   "{address} is not used: {why}": "没有走{address}：{why}",
   "Also tried {address}: {why}": "也试过{address}：{why}",
   "Also tried {address}: the same": "也试过{address}：情况相同",
@@ -3757,8 +3788,6 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Open here": "在这里打开",
   "This session cannot be reached": "无法连接到这个会话",
   "It lets this machine see its sessions only": "它只允许本机查看会话",
-  "To open these, set this machine to Full control in {name}'s Settings → Machines.":
-    "要打开这些会话，请在 {name} 的「设置 → 机器」中把本机改为「完全控制」。",
   "{count} more in Settings → Machines": "还有 {count} 个，在「设置 → 机器」中查看",
   "Start a {client} session on {machine}": "在 {machine} 上启动 {client} 会话",
   "It runs on that machine, in its own copy of the workspace. This session may then start more there without asking, read their replies and message them.":

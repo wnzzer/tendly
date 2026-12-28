@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from "vue";
 import ModalDialog from "./ModalDialog.vue";
-import { ApiError, errorMessage, json, request } from "./api";
+import { ApiError, assetUrl, errorMessage, inCheckout, json, request, workspacePath } from "./api";
+import { remoteFileProblem } from "./remote-session";
 import Icon from "./Icon.vue";
 import Skeleton from "./Skeleton.vue";
 import MediaPreview from "./MediaPreview.vue";
@@ -11,11 +12,21 @@ import { useI18n } from "../i18n";
 
 /**
  * A file an agent mentioned that lives outside every workspace: shown
- * read-only, at the line it named. Editing belongs to a workspace; the way
+ * read-only, at the line it named. So is any file of a paired machine. Editing belongs to a workspace; the way
  * there is adding the folder as one.
  */
-/** `session`: the conversation that named it, which lets it be read without a grant. */
-const props = defineProps<{ path: string; line?: number; session?: string }>();
+/**
+ * `session`: the conversation that named it, which lets it be read without a grant.
+ * `machine`: the paired machine it is on, when it is not on this one. There a
+ * file of a workspace is shown here too, as `place` says, the path being in it.
+ */
+const props = defineProps<{
+  path: string;
+  line?: number;
+  session?: string;
+  machine?: { id: string; name: string };
+  place?: { workspaceId: string; checkout: string | null };
+}>();
 const emit = defineEmits<{ close: []; addWorkspace: [folder: string] }>();
 const { t } = useI18n();
 const content = ref<string>(),
@@ -34,7 +45,20 @@ const kind = ref<MediaKind>(mediaKind(props.path));
 const query = computed(
   () => new URLSearchParams({ path: props.path, ...(props.session && { session: props.session }) }),
 );
-const rawUrl = computed(() => `/api/host/raw?${query.value}`);
+const host = computed(() => (props.machine ? `/machines/${encodeURIComponent(props.machine.id)}/host` : "/host"));
+const rawUrl = computed(() =>
+  props.place
+    ? assetUrl(props.place.workspaceId, props.path, props.place.checkout)
+    : `/api${host.value}/raw?${query.value}`,
+);
+const fileUrl = computed(() =>
+  props.place
+    ? inCheckout(
+        `${workspacePath(props.place.workspaceId)}/file?${new URLSearchParams({ path: props.path })}`,
+        props.place.checkout,
+      )
+    : `${host.value}/file?${query.value}`,
+);
 const media = ref(false);
 
 async function load() {
@@ -53,7 +77,7 @@ async function load() {
       media.value = true;
       return;
     }
-    const file = await request<{ content: string }>(`/host/file?${query.value}`);
+    const file = await request<{ content: string }>(fileUrl.value);
     content.value = file.content;
     const language = languageFor(props.path);
     if (language && file.content.length <= MAX_HIGHLIGHT_BYTES) {
@@ -67,6 +91,10 @@ async function load() {
     if (cause instanceof ApiError && cause.status === 415) {
       kind.value = "binary";
       media.value = true;
+      return;
+    }
+    if (props.machine) {
+      error.value = remoteFileProblem(errorMessage(cause), props.machine.name, t);
       return;
     }
     grantable.value = cause instanceof ApiError && cause.status === 403 && /outside the folders/.test(cause.message);
@@ -105,9 +133,11 @@ async function copyPath() {
     <div class="host-file">
       <header>
         <code :title="path">{{ path }}</code>
-        <span class="host-file-badge">{{ t("Read-only · outside every workspace") }}</span>
+        <span class="host-file-badge">{{
+          machine ? t("Read-only · on {machine}", { machine: machine.name }) : t("Read-only · outside every workspace")
+        }}</span>
         <button type="button" class="small-button" @click="copyPath">{{ t(copied ? "Copied" : "Copy path") }}</button>
-        <button type="button" class="small-button" @click="emit('addWorkspace', folder)">
+        <button v-if="!machine" type="button" class="small-button" @click="emit('addWorkspace', folder)">
           {{ t("Add folder as workspace") }}
         </button>
       </header>

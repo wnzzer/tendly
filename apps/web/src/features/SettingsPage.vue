@@ -40,6 +40,7 @@ const emit = defineEmits<{
   navigate: [section: SettingsSection];
   changed: [profile?: EndpointProfile];
   openSession: [session: Session];
+  openRemoteSession: [machine: { id: string; name: string }, session: { id: string; title: string; provider: string }];
 }>();
 const { t } = useI18n();
 
@@ -196,7 +197,11 @@ function select(next: SettingsSection) {
         />
         <UpdatePanel v-else-if="section === 'updates'" />
         <RemoteAccessPanel v-else-if="section === 'remote'" />
-        <MachinesPanel v-else-if="section === 'machines'" @remote="select('remote')" />
+        <MachinesPanel
+          v-else-if="section === 'machines'"
+          @remote="select('remote')"
+          @open-session="(machine, session) => emit('openRemoteSession', machine, session)"
+        />
         <AccountsDialog v-else embedded @close="emit('back')" @changed="emit('changed', $event)" />
       </div>
     </div>

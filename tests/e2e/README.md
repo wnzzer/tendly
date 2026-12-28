@@ -122,3 +122,10 @@ lose an answer. `TENDLY_E2E_OLD_SERVER` names a build from before tickets ran
 elsewhere for the last case of the first. `remote-ticket.e2e.mjs` checks how
 such tickets look; its lost pairing, unconfirmed message, long absence and failed
 fetch are put into the server's answer. All save pictures to `TENDLY_E2E_SHOTS`.
+
+`borrowed-link.e2e.mjs` uses a machine that only calls, over the connection it
+keeps: what can be done there, six conversations at once, the line cut or
+silent, either side started again, a ticket, and a grant made smaller.
+`borrowed-link-versions.mjs` pairs that machine as 0.1.177 did and updates one
+or both in place. It is not run with the others, for `TENDLY_E2E_OLD_SERVER`
+has to name that program; its first lines say how to get it.

@@ -61,6 +61,7 @@ mod open_files;
 mod orchestrator;
 mod packages;
 mod paths;
+mod peer_link;
 mod peer_proxy;
 mod peer_route;
 mod peers;
@@ -459,6 +460,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| e.message)?;
     scheduler::spawn(state.clone());
     remote_dispatch::spawn(state.clone());
+    peer_link::spawn(state.clone());
     worker_watchdog::spawn(state.clone());
     report_asks::spawn(state.clone());
     worktree_cleanup::spawn(state.clone());

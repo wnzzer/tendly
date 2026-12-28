@@ -36,9 +36,11 @@ const emit = defineEmits<{
   /** `place`: the workspace and checkout (`placeKey`) a Git or file pane shows. */
   gitChanged: [place: string, status: GitStatus];
   openFile: [id: string, path: string, checkout: string | null];
+  /** `machine`: the paired one the workspace is on, when it is not this one. */
   openReference: [
     id: string | undefined,
     reference: { path: string; line?: number; checkout?: string | null; cwd?: string; session?: string },
+    machine?: { id: string; name: string },
   ];
   filesSaved: [place: string];
   browse: [id: string | undefined];
@@ -117,6 +119,7 @@ function renameSession(id: string) {
     :key="`remote:${paneString(pane, 'remote_session_id')}`"
     :pane="pane"
     @open-session="(machine, session) => emit('openRemoteSession', machine, session)"
+    @open-file="(machine, workspace, reference) => emit('openReference', workspace, reference, machine)"
   />
   <OrchestratorPane
     v-else-if="pane.kind === 'orchestrator'"

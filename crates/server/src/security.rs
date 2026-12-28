@@ -382,6 +382,13 @@ pub async fn guard(State(state): State<AppState>, request: Request, next: Next) 
         .extensions()
         .get::<crate::peer_proxy::Proxied>()
         .is_some();
+    // Another machine's, over the connection this one keeps to it: its key, or
+    // what peer_proxy let through, and nothing else. Not even a server without
+    // a token, open to everything here, is open to it.
+    let over_link = request
+        .extensions()
+        .get::<crate::peer_link::OverLink>()
+        .is_some();
     let headers = request.headers();
     if !headers
         .get(header::HOST)
@@ -439,7 +446,7 @@ pub async fn guard(State(state): State<AppState>, request: Request, next: Next) 
             && !agent
             && !peer
             && !proxied
-            && !state.security.authenticated(headers, via_tailnet)
+            && (over_link || !state.security.authenticated(headers, via_tailnet))
         {
             return error(StatusCode::UNAUTHORIZED, "Authentication required");
         }
