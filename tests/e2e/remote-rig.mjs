@@ -19,8 +19,12 @@ export const SIZES = {
 /** In a ticket's task: its worker stays in its turn instead of answering at once. */
 export const BUSY = 'KEEP WORKING';
 
-/** The line between the machines. Everything passes until told otherwise. */
-async function wire() {
+/**
+ * The line to a machine. Everything passes until told otherwise. The way
+ * `back` is a line as well, unplugged with the other: a machine that got to
+ * the first by itself would keep a connection there, and be called over that.
+ */
+async function wire(other) {
   let to;
   const line = {
     /** Nothing gets through. */
@@ -34,7 +38,7 @@ async function wire() {
   };
   const server = createServer((request, response) => {
     const path = new URL(request.url, 'http://x').pathname;
-    if (line.unplugged) return request.socket.destroy();
+    if (line.unplugged || other?.unplugged) return request.socket.destroy();
     // Without a channel the calls are plain HTTP, which is what can be told apart here.
     if (path === '/api/peer/channel') return response.writeHead(404).end();
     const named = `${request.method} ${path}`;
@@ -46,7 +50,7 @@ async function wire() {
       answer.on('data', part => parts.push(part));
       answer.on('error', () => response.destroy());
       answer.on('end', () => {
-        if (lost || line.unplugged) return request.socket.destroy();
+        if (lost || line.unplugged || other?.unplugged) return request.socket.destroy();
         let body = Buffer.concat(parts);
         if (/^\/api\/peer\/(pair|hello)$/.test(path) && answer.statusCode === 200) {
           let said = JSON.parse(body);
@@ -114,13 +118,14 @@ export const ALONE = { TENDLY_PUBLIC_URL: '', TENDLY_TAILSCALE: '', TENDLY_TAILS
  */
 export async function startRig({ old, borrowed = false } = {}) {
   if (SHOTS) await mkdir(SHOTS, { recursive: true });
-  const line = await (borrowed ? cable() : wire()), name = borrowed ? 'mac' : 'studio';
+  const line = await (borrowed ? cable() : wire()), back = borrowed ? undefined : await wire(line), name = borrowed ? 'mac' : 'studio';
   const label = (name, address) => base => ({ TENDLY_INSTANCE_LABEL: name, TENDLY_PUBLIC_URL: `${address ?? base}/`, ...(address && { TENDLY_ALLOWED_ORIGINS: address }) });
   const [here, there] = await Promise.all([
-    startGateway({ env: borrowed ? base => ({ ...ALONE, ...label('box', line.base)(base) }) : label('mac-here') }),
+    startGateway({ env: borrowed ? base => ({ ...ALONE, ...label('box', line.base)(base) }) : label('mac-here', back.base) }),
     startGateway({ host: 'localhost', ...(old && { server: old }), env: borrowed ? () => ({ ...ALONE, TENDLY_INSTANCE_LABEL: name }) : label(name, line.base) }),
   ]);
   line.lead(new URL(borrowed ? here.base : there.base).port);
+  back?.lead(new URL(here.base).port);
   const [mine, theirs] = await Promise.all([openBrowser(here), openBrowser(there)]);
   await mine.api('/workspaces', { name: 'Shop', root_path: here.workspace });
   const clone = join(there.home, 'shop');
@@ -185,7 +190,7 @@ export async function startRig({ old, borrowed = false } = {}) {
     async close() {
       await mine.close(); await theirs.close();
       await here.stop(); await there.stop();
-      await line.close();
+      await line.close(); await back?.close();
     },
   };
 }
