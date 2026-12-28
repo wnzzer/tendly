@@ -411,6 +411,38 @@ pub async fn peers() -> std::result::Result<Vec<TailnetPeer>, Problem> {
     peers_from_status(&tailscale(&["status", "--json"], Duration::from_secs(10)).await?)
 }
 
+/// Where a machine on the tailnet is, as this one's Tailscale sees it.
+#[derive(Debug, PartialEq)]
+pub enum Whereabouts {
+    /// It is this machine.
+    Here,
+    /// The address packets go to it at directly, with no relay in between.
+    At(std::net::IpAddr),
+}
+
+/// Where the machine with this tailnet address is, when that is known.
+pub async fn whereabouts(ip: std::net::IpAddr) -> Option<Whereabouts> {
+    let status = tailscale(&["status", "--json"], Duration::from_secs(2)).await;
+    whereabouts_from_status(&status.ok()?, ip)
+}
+
+fn whereabouts_from_status(status: &str, ip: std::net::IpAddr) -> Option<Whereabouts> {
+    let status: Value = serde_json::from_str(status).ok()?;
+    let is = |machine: &Value| {
+        machine["TailscaleIPs"].as_array().is_some_and(|all| {
+            all.iter()
+                .filter_map(|one| one.as_str()?.parse::<std::net::IpAddr>().ok())
+                .any(|one| one == ip)
+        })
+    };
+    if is(&status["Self"]) {
+        return Some(Whereabouts::Here);
+    }
+    let peer = status["Peer"].as_object()?.values().find(|peer| is(peer))?;
+    let at: std::net::SocketAddr = peer["CurAddr"].as_str()?.parse().ok()?;
+    Some(Whereabouts::At(at.ip()))
+}
+
 /// The URL the tailnet reaches this gateway at.
 pub fn url(name: &str) -> String {
     format!("https://{name}/")
@@ -1056,6 +1088,26 @@ mod tests {
         assert!(
             peers[0].mine && !peers[1].mine,
             "only the same account's machines are mine"
+        );
+    }
+
+    #[test]
+    fn where_a_machine_is_comes_only_from_a_direct_connection() {
+        let status = r#"{ "Self": { "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"] }, "Peer": {
+            "a": { "TailscaleIPs": ["100.64.0.2"], "CurAddr": "192.168.0.83:41641" },
+            "b": { "TailscaleIPs": ["100.64.0.3"], "CurAddr": "", "Relay": "hkg" },
+            "c": { "TailscaleIPs": ["100.64.0.4"], "CurAddr": "[fd12::5]:41641" } } }"#;
+        let at = |ip: &str| whereabouts_from_status(status, ip.parse().unwrap());
+        let direct = |ip: &str| Some(Whereabouts::At(ip.parse().unwrap()));
+        assert_eq!(at("100.64.0.1"), Some(Whereabouts::Here));
+        assert_eq!(at("fd7a:115c:a1e0::1"), Some(Whereabouts::Here));
+        assert_eq!(at("100.64.0.2"), direct("192.168.0.83"));
+        assert_eq!(at("100.64.0.3"), None, "by a relay");
+        assert_eq!(at("100.64.0.4"), direct("fd12::5"));
+        assert_eq!(at("100.64.0.9"), None, "unknown");
+        assert_eq!(
+            whereabouts_from_status("", "100.64.0.1".parse().unwrap()),
+            None
         );
     }
 

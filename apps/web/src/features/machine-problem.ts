@@ -9,6 +9,36 @@ import { pairReason } from "./peers";
 type Translate = (source: string, values?: Record<string, string>) => string;
 
 const REASONS: readonly (readonly [RegExp, string])[] = [
+  // An address where something answered and did not prove to be the paired machine (peer_route.rs).
+  [
+    /does not hold this pairing/i,
+    "This address answers, but does not accept this pairing. Either the pairing was removed or made anew there, or another machine has this address now. If the address is right, remove it here and pair again.",
+  ],
+  [
+    // Which of the two it is cannot be told from here.
+    /hung up before it proved/i,
+    "This address took the connection, then hung up before it showed which machine it is. Either the connection was cut, or the pairing was removed there. Check again first. If it stays so, look in Settings → Machines on that machine: only if this one is not listed there, remove it here and pair again.",
+  ],
+  [
+    /connection broke while the two machines were checking/i,
+    "The connection broke while the two machines were checking each other. Check again. If it stays so, check the network between them, and that Tendly keeps running there.",
+  ],
+  [
+    /time for trying this machine's addresses ran out/i,
+    "The time for trying its addresses ran out before this one answered. Check again. If it stays so, check the network between the two machines, and that Tendly is running there.",
+  ],
+  [
+    /refused the connection \(403\)/i,
+    "This address refused the connection (403). Tendly there may not be set to answer for this address (TENDLY_ALLOWED_ORIGINS), or a proxy in front of it refuses. Check both there.",
+  ],
+  [
+    /takes no secure channel/i,
+    "What answers at this address cannot make a secure connection. It is an older Tendly, or not Tendly at all. Update Tendly there, and check the address.",
+  ],
+  [
+    /not as Tendly does, so no key/i,
+    "Something else answers at this address, not Tendly. Check the address and port, and what uses that port there.",
+  ],
   [
     /paired anew|does not know this run/i,
     "It was paired anew or its data was replaced, so it no longer knows this work.",

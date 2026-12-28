@@ -241,6 +241,25 @@ test("sending it out anew says first what stays there", () => {
   assert.match(said(all.uncertain), /不会转给新的 worker/);
 });
 
+/** What crates/server/src/peer_route.rs says of an address that did not do, each to be told apart here. */
+const REFUSED = [
+  "studio cannot be reached: what answers at its address does not hold this pairing, so no key was sent. The pairing was removed or made anew there, or another machine has this address now. If the address is right, remove it here and pair again.",
+  "studio cannot be reached: what answers at its address refused the connection (403), so no key was sent. Tendly there may not be set to answer for this address (TENDLY_ALLOWED_ORIGINS), or a proxy in front of it refuses.",
+  "studio cannot be reached: what answers at its address takes no secure channel (404), so no key was sent. It is an older Tendly, or something else. Update Tendly there, and check the address.",
+  "studio cannot be reached: something answered at its address, but not as Tendly does, so no key was sent. Check the address, and what uses that port there.",
+  "studio cannot be reached: something at its address answered 502, so Tendly is likely not running behind it. Start Tendly there.",
+  "studio could not be verified: what answers at its address hung up before it proved to be the paired machine, so no key was sent. Either the connection was cut, or the pairing was removed there. Try again first. If it stays so, look on that machine, in Settings → Machines, whether this one is listed. Only if it is not, remove it here and pair again.",
+  "studio cannot be reached: the connection broke while the two machines were checking each other, so no key was sent. Try again. If it stays so, check the network between them, and that Tendly keeps running there.",
+  "studio cannot be reached: the time for trying this machine's addresses ran out before this one answered. Try again. If it stays so, check the network between the two machines, and that Tendly is running there.",
+];
+test("each way an address can fail is said in its own words", () => {
+  assert.equal(new Set(REFUSED.map(why => machineProblem(why, zh).text)).size, REFUSED.length);
+  for (const why of REFUSED) assert.equal(machineProblem(why, zh).original, "", why);
+  // Two things it may be, and removing it comes last.
+  const cut = machineProblem(REFUSED[5], zh).text;
+  assert.match(cut, /连接中断.*已移除.*先重新检查.*有没有本机.*再在这里移除/);
+});
+
 test("why a machine did not do it is said in the page's language, and unknown words are only folded away", () => {
   for (const known of [
     "connection refused",
@@ -255,6 +274,7 @@ test("why a machine did not do it is said in the page's language, and unknown wo
     "it could not be reached for the code",
     "no space left on device",
     "It runs a different version of Tendly. Update both.",
+    ...REFUSED,
   ]) {
     const { text, original } = machineProblem(known, zh);
     assert.match(text, /[一-龥]/, known);

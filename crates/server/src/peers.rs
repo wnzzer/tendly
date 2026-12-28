@@ -747,6 +747,43 @@ enum Failure {
     Refused(StatusCode, String),
 }
 
+/// A failure, and where: for the page to show the address a reason is about.
+struct Missed {
+    failure: Failure,
+    /// The address the failure is told of; `None` when none was called.
+    at: Option<String>,
+    /// The other addresses that did not do, each with why.
+    others: Vec<(String, String)>,
+}
+
+impl From<Failure> for Missed {
+    fn from(failure: Failure) -> Self {
+        Missed {
+            failure,
+            at: None,
+            others: Vec::new(),
+        }
+    }
+}
+
+impl From<Missed> for Failure {
+    fn from(missed: Missed) -> Self {
+        missed.failure
+    }
+}
+
+impl AsRef<Failure> for Missed {
+    fn as_ref(&self) -> &Failure {
+        &self.failure
+    }
+}
+
+impl AsRef<Failure> for Failure {
+    fn as_ref(&self) -> &Failure {
+        self
+    }
+}
+
 impl Failure {
     /// Why it may only be away for now. `None` when it answered with a refusal,
     /// or cannot be asked at all. A proxy in front of a Tendly that is not
@@ -841,7 +878,13 @@ async fn answered(
         let message = value["error"]
             .as_str()
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("it answered {status}; is that Tendly, and up to date?"));
+            .unwrap_or_else(|| {
+                if status.is_server_error() {
+                    peer_route::down(status)
+                } else {
+                    format!("it answered {status}; is that Tendly, and up to date?")
+                }
+            });
         return Err(Failure::Refused(status, message));
     }
     Ok(value)
@@ -957,14 +1000,28 @@ async fn try_call(
     body: Option<&Value>,
     limit: Duration,
 ) -> std::result::Result<(Value, Route), Failure> {
+    tried_call(state, peer, method, path, body, limit)
+        .await
+        .map_err(Failure::from)
+}
+
+/// [`try_call`], with where it failed.
+async fn tried_call(
+    state: &AppState,
+    peer: &Peer,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&Value>,
+    limit: Duration,
+) -> std::result::Result<(Value, Route), Missed> {
     let again = method == reqwest::Method::GET;
-    let ask = || {
+    let ask = |until| {
         walked(
             state,
             peer,
             method.clone(),
             path,
-            limit,
+            Time { each: limit, until },
             again,
             |base, channel, request| {
                 Box::pin(async move { answered(&base, channel, request, body).await })
@@ -973,9 +1030,9 @@ async fn try_call(
     };
     let (answer, route) =
         if again && limit == GLANCE && matches!(path, "/api/peer/hello" | "/api/peer/sessions") {
-            probe(ask).await?
+            probe(|until| ask(Some(until))).await?
         } else {
-            ask().await?
+            ask(None).await?
         };
     if let Some(peer) = state.peers.get(peer.id) {
         peer_route::consider_answer(state, &peer, &route, &answer);
@@ -984,54 +1041,74 @@ async fn try_call(
 }
 
 /// Only for read-only probes. A refusal, including a failed identity check,
-/// is an answer. If the retry runs out of time, keep the first diagnosis.
-async fn probe<T, F>(ask: impl Fn() -> F) -> std::result::Result<T, Failure>
+/// is an answer. `ask` ends by the time it is given, and says then what it knows
+/// so far. If the retry runs out of time, keep the first diagnosis.
+async fn probe<T, E, F>(ask: impl Fn(tokio::time::Instant) -> F) -> std::result::Result<T, E>
 where
-    F: Future<Output = std::result::Result<T, Failure>>,
+    E: AsRef<Failure>,
+    F: Future<Output = std::result::Result<T, E>>,
 {
-    let deadline = tokio::time::Instant::now() + PROBE_BUDGET;
-    let first = tokio::time::timeout_at(deadline, ask())
-        .await
-        .map_err(|_| Failure::Unreachable {
-            why: "no route answered within the probe deadline".into(),
-            sent: true,
-        })?;
-    if matches!(first, Err(Failure::Unreachable { .. })) {
-        tokio::time::timeout_at(deadline, ask())
-            .await
-            .unwrap_or(first)
-    } else {
+    let until = tokio::time::Instant::now() + PROBE_BUDGET;
+    let over = || tokio::time::Instant::now() >= until;
+    let away = |missed: &E| matches!(missed.as_ref(), Failure::Unreachable { .. });
+    let first = ask(until).await;
+    if over() || !first.as_ref().is_err_and(away) {
+        return first;
+    }
+    let second = ask(until).await;
+    if over() && second.as_ref().is_err_and(away) {
         first
+    } else {
+        second
     }
 }
 
+/// How long a call may take: at one address, and by when all of them are tried.
+struct Time {
+    each: Duration,
+    until: Option<tokio::time::Instant>,
+}
+
 /// Make a call at the first address of `peer` that takes it, with `make`
-/// sending the request and reading what comes back, all within `limit`.
+/// sending the request and reading what comes back, all within `time`.
 /// `again` says that a call which may have arrived can be made once more.
 async fn walked<'a, T>(
     state: &AppState,
     peer: &Peer,
     method: reqwest::Method,
     path: &str,
-    limit: Duration,
+    time: Time,
     again: bool,
     make: impl Fn(
         String,
         Option<peer_route::Channel>,
         reqwest::RequestBuilder,
     ) -> BoxFuture<'a, std::result::Result<T, Failure>>,
-) -> std::result::Result<(T, Route), Failure> {
+) -> std::result::Result<(T, Route), Missed> {
     if peer.addresses().is_empty() || peer.token.is_none() {
-        return Err(Failure::NoAddress);
+        return Err(Failure::NoAddress.into());
     }
     let mut walk = Walk::new(state, peer);
     let mut may_have_arrived = false;
     // On the heap: the handshakes in it are more than a deep caller's stack holds.
-    while let Some(mut route) = Box::pin(walk.next()).await {
+    loop {
+        let next = Box::pin(walk.next());
+        let next = match time.until {
+            Some(until) => tokio::time::timeout_at(until, next).await,
+            None => Ok(next.await),
+        };
+        let mut route = match next {
+            Ok(Some(route)) => route,
+            Ok(None) => break,
+            Err(_) => {
+                walk.ran_out();
+                break;
+            }
+        };
         let url = format!("{}{path}", route.base.trim_end_matches('/'));
         let mut request = CLIENT
             .request(method.clone(), url)
-            .timeout(limit)
+            .timeout(time.each)
             .bearer_auth(&route.secret);
         // Read again: the handshake just made may have said where it is.
         let told = state
@@ -1044,7 +1121,15 @@ async fn walked<'a, T>(
             Some(Told::Unknown) | None => {}
         }
         let channel = route.channel.take();
-        let outcome = tokio::time::timeout(limit, make(route.base.clone(), channel, request)).await;
+        let own = tokio::time::Instant::now() + time.each;
+        let end = time.until.map_or(own, |until| until.min(own));
+        let making = make(route.base.clone(), channel, request);
+        let outcome = tokio::time::timeout_at(end, making).await;
+        if outcome.is_err() && end < own {
+            may_have_arrived = true;
+            walk.ran_out();
+            break;
+        }
         let outcome = outcome.unwrap_or_else(|_| {
             Err(Failure::Unreachable {
                 why: NO_REPLY.into(),
@@ -1052,7 +1137,10 @@ async fn walked<'a, T>(
             })
         });
         match outcome {
-            Ok(answer) => return Ok((answer, route)),
+            Ok(answer) => {
+                walk.answered(&route.base);
+                return Ok((answer, route));
+            }
             Err(Failure::Unreachable { why, sent }) => {
                 walk.failed(&route.base, why);
                 may_have_arrived |= sent;
@@ -1060,15 +1148,36 @@ async fn walked<'a, T>(
                     break;
                 }
             }
-            Err(failure) => return Err(failure),
+            Err(failure) => {
+                walk.answered(&route.base);
+                let at = Some(route.base);
+                let mut others = walk.misses();
+                others.retain(|(base, _)| Some(base) != at.as_ref());
+                return Err(Missed {
+                    failure,
+                    at,
+                    others,
+                });
+            }
         }
     }
-    if walk.refused() {
-        return Err(Failure::Unproven(walk.why));
-    }
-    Err(Failure::Unreachable {
-        why: walk.why,
-        sent: may_have_arrived,
+    let refused = walk.refused();
+    let mut misses = walk.misses().into_iter();
+    let (at, why) = match misses.next() {
+        Some((base, why)) => (Some(base), why),
+        None => (None, "nothing answered at its address".into()),
+    };
+    Err(Missed {
+        failure: if refused {
+            Failure::Unproven(why)
+        } else {
+            Failure::Unreachable {
+                why,
+                sent: may_have_arrived,
+            }
+        },
+        at,
+        others: misses.collect(),
     })
 }
 
@@ -1116,7 +1225,10 @@ pub(crate) async fn on_run<T: Send>(
         &peer,
         method,
         path,
-        limit,
+        Time {
+            each: limit,
+            until: None,
+        },
         true,
         |base, channel, mut request| {
             Box::pin(async move {
@@ -1153,7 +1265,7 @@ pub(crate) async fn on_run<T: Send>(
         },
     )
     .await;
-    match made {
+    match made.map_err(Failure::from) {
         Ok((answer, _)) => Ok(answer),
         Err(Failure::Unknown) => Err(Unanswered::Unpaired(
             "it no longer recognises this machine".into(),
@@ -1408,7 +1520,7 @@ async fn glance(state: &AppState, peer: Peer) -> Value {
         out["online"] = json!(null);
         return out;
     }
-    let hello = try_call(
+    let hello = tried_call(
         state,
         &peer,
         reqwest::Method::GET,
@@ -1424,6 +1536,13 @@ async fn glance(state: &AppState, peer: Peer) -> Value {
             out["url"] = json!(route.base);
             let via = state.peers.via(&peer, &route.base);
             out["via"] = json!(via);
+            // Where its window opens too, for a browser that does not get to
+            // the address this machine reaches it at.
+            if via != "tailnet"
+                && let Some(url) = tailnet_address(&peer)
+            {
+                out["tailnet_url"] = json!(url);
+            }
             // Why it is not reached on the LAN, when it said so itself.
             out["loopback_only"] =
                 json!(via == "tailnet" && peer_route::says_loopback_only(&route, &hello));
@@ -1434,6 +1553,12 @@ async fn glance(state: &AppState, peer: Peer) -> Value {
                     .as_deref()
                     .is_some_and(|url| state.peers.via(&peer, url) == "lan");
             out["back_by_tailnet"] = json!(near && peer_route::only_by_tailnet(state));
+            // Reached another way, what was wrong with its LAN address. Not
+            // where an address was set for it: that one goes first.
+            if via != "lan" && peer.set.as_ref() != Some(&route.base) {
+                let misses = state.peers.lines().lan_misses(&peer);
+                out["unused"] = unused(state, &peer, misses);
+            }
             out["version"] = hello["version"].clone();
             // Which of the calls for tickets it has; 0 for one too old for them.
             out["ticket_runs"] = json!(hello["ticket_runs"].as_u64().unwrap_or(0));
@@ -1459,8 +1584,18 @@ async fn glance(state: &AppState, peer: Peer) -> Value {
                 out["problem"] = json!("It runs a different version of Tendly. Update both.");
             }
         }
-        Err(failure) => {
+        Err(Missed {
+            failure,
+            at,
+            others,
+        }) => {
             out["online"] = json!(false);
+            // The address the reason is about, not another it is known by.
+            if let Some(at) = at {
+                out["via"] = json!(state.peers.via(&peer, &at));
+                out["url"] = json!(at);
+            }
+            out["unused"] = unused(state, &peer, others);
             // Not away: a ticket for it is refused with the same words.
             if failure.away().is_none() {
                 out["tickets_problem"] = json!(failure.clone().refusal(&peer.name).message);
@@ -1469,6 +1604,14 @@ async fn glance(state: &AppState, peer: Peer) -> Value {
         }
     }
     out
+}
+
+/// Addresses that did not do, for the page: what each is, and why.
+fn unused(state: &AppState, peer: &Peer, misses: Vec<(String, String)>) -> Value {
+    misses
+        .into_iter()
+        .map(|(url, why)| json!({ "via": state.peers.via(peer, &url), "url": url, "problem": why }))
+        .collect()
 }
 
 async fn list(State(state): State<AppState>) -> Json<Value> {
@@ -1735,7 +1878,7 @@ async fn remove(State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<S
         .ok_or_else(|| ApiError::missing("Machine"))?;
     // Its key here is gone already; telling it is a courtesy that lets its
     // window stop showing this machine.
-    let _ = call(
+    let told = call(
         &state,
         &removed,
         reqwest::Method::POST,
@@ -1744,6 +1887,7 @@ async fn remove(State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<S
         GLANCE,
     )
     .await;
+    tracing::info!(peer = %removed.name, told = told.is_ok(), "removed a paired machine");
     state.peers.lines().forget(id);
     crate::remote_runs::left_behind(&state);
     Ok(StatusCode::NO_CONTENT)
@@ -1824,6 +1968,39 @@ async fn all_sessions(State(state): State<AppState>) -> Json<Value> {
 struct OpenInput {
     #[serde(default)]
     session_id: Option<SessionId>,
+    /// At its Tailscale address, as the person chose: this machine cannot tell
+    /// whether their browser gets to the LAN one.
+    #[serde(default)]
+    over_tailnet: bool,
+}
+
+/// The Tailscale address of a paired machine, if it has one.
+fn tailnet_address(peer: &Peer) -> Option<String> {
+    let mut all = peer.addresses().into_iter();
+    all.find(|url| peer_route::kind(url) == "tailnet")
+}
+
+/// Whether a browser that came here over the tailnet is on the LAN that `base`
+/// is an address of: it is on this very machine, or Tailscale has a direct way
+/// to it on a network this machine shares with both. Else, or where Tailscale
+/// does not say, it is not known to be.
+async fn browser_on_lan(headers: &HeaderMap, base: &str) -> bool {
+    let Some(there) = peer_route::lan_ip(base) else {
+        return false;
+    };
+    // Set by `tailscale serve`, which is all that reaches the tailnet listener.
+    let from = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.rsplit(',').next()?.trim().parse::<IpAddr>().ok());
+    let Some(from) = from else {
+        return false;
+    };
+    match crate::tailscale::whereabouts(from).await {
+        Some(crate::tailscale::Whereabouts::Here) => true,
+        Some(crate::tailscale::Whereabouts::At(ip)) => peer_route::on_one_lan(&[ip, there]),
+        None => false,
+    }
 }
 
 /// A link that opens the other machine's own window, signed in. The ticket in
@@ -1832,9 +2009,18 @@ async fn open(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     via: Option<Extension<crate::security::ViaTailnet>>,
+    headers: HeaderMap,
     Json(input): Json<OpenInput>,
 ) -> Result<Json<Value>> {
     let peer = paired(&state, id)?;
+    let tailnet = tailnet_address(&peer);
+    if input.over_tailnet && tailnet.is_none() {
+        return Err(ApiError::conflict(format!(
+            "{} has no Tailscale address this machine knows of.",
+            peer.name
+        )));
+    }
+    // One of its own each time: a ticket is good once.
     let (answer, route) = call_by(
         &state,
         &peer,
@@ -1848,14 +2034,13 @@ async fn open(
         .as_str()
         .ok_or_else(|| ApiError::conflict("That machine gave no sign-in ticket"))?;
     // The browser goes there itself. One that came here over the tailnet may
-    // be nowhere near the LAN this machine reaches it on.
-    let base = via
-        .filter(|_| peer.set.as_ref() != Some(&route.base))
-        .and_then(|_| {
-            let mut all = peer.addresses().into_iter();
-            all.find(|url| peer_route::kind(url) == "tailnet")
-        })
-        .unwrap_or(route.base);
+    // be nowhere near the LAN this machine reaches it on: it is sent there only
+    // when it is known to be on that LAN as well.
+    let elsewhere = input.over_tailnet
+        || via.is_some()
+            && peer.set.as_ref() != Some(&route.base)
+            && !browser_on_lan(&headers, &route.base).await;
+    let base = tailnet.filter(|_| elsewhere).unwrap_or(route.base);
     let page = input
         .session_id
         .map(|session| format!("session/{session}"))
@@ -1880,7 +2065,11 @@ async fn discover(State(state): State<AppState>) -> Result<Json<Value>> {
         let paired = &paired;
         async move {
             let url = crate::tailscale::url(&machine.name);
-            let health = probe(|| send(&url, reqwest::Method::GET, "/api/health", None, GLANCE)).await;
+            let health = probe(|until| {
+                let left = until.saturating_duration_since(tokio::time::Instant::now());
+                send(&url, reqwest::Method::GET, "/api/health", None, GLANCE.min(left))
+            })
+            .await;
             let tendly = health
                 .as_ref()
                 .ok()
@@ -2040,6 +2229,7 @@ async fn pair(
             peers.push(peer)
         })
         .map_err(ApiError::internal)?;
+    tracing::info!(peer = %name, "another machine paired with this one");
     crate::remote_runs::left_behind(&state);
     state.activity.notify(
         json!({ "kind": "machine", "title": name }),
@@ -2096,6 +2286,7 @@ async fn unpair(State(state): State<AppState>, headers: HeaderMap) -> Result<Sta
         .peers
         .change(|peers| peers.retain(|saved| saved.id != peer.id))
         .map_err(ApiError::internal)?;
+    tracing::info!(peer = %peer.name, "a paired machine removed this one");
     crate::remote_runs::left_behind(&state);
     state.activity.notify(
         json!({ "kind": "machine", "title": peer.name }),

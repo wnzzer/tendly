@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } fro
 import Icon from "./Icon.vue";
 import MachineProblem from "./MachineProblem.vue";
 import Skeleton from "./Skeleton.vue";
+import { machineProblem } from "./machine-problem";
 import { vLeaving } from "./leaving-rows";
 import { showToast } from "./toasts";
 import ActionButton from "./ActionButton.vue";
@@ -30,6 +31,7 @@ import {
   readyToPair,
   splitInvite,
   ticketsLine,
+  unusedAddresses,
   openPeer,
   peerSessions,
   readPeers,
@@ -454,10 +456,10 @@ async function toggleSessions(peer: Peer) {
  * The other machine's own window, signed in by a ticket good once. The tab is
  * opened before the ticket is asked for, so no popup blocker takes it.
  */
-async function openWindow(peer: Peer, sessionId?: string) {
+async function openWindow(peer: Peer, sessionId?: string, overTailnet = false) {
   const tab = window.open("", "_blank");
   try {
-    const { url } = await openPeer(peer.id, sessionId);
+    const { url } = await openPeer(peer.id, sessionId, overTailnet);
     if (tab) {
       tab.opener = null;
       tab.location.href = url;
@@ -536,6 +538,12 @@ const address = (peer: Peer) => {
   const at = reachedAt(peer);
   return at ? t(at.key, { host: at.host }) : t("No address this machine can reach");
 };
+/** Its addresses that did not do, a line each; words not known here are said as they came. */
+const unusedLines = (peer: Peer) =>
+  unusedAddresses(peer).map(({ key, at, problem }) => {
+    const why = machineProblem(problem, t);
+    return t(key, { address: t(at.key, { host: at.host }), why: why.original || why.text });
+  });
 const state = (peer: Peer) => (peer.online === true ? "online" : peer.online === false ? "offline" : "one-way");
 const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "Calls here only" } as const;
 </script>
@@ -593,10 +601,23 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
                 <button v-if="peer.granted === 'control'" type="button" class="small-button" @click="openWindow(peer)">
                   <Icon name="arrow" :size="12" />{{ t("Open its window") }}
                 </button>
+                <button
+                  v-if="peer.granted === 'control' && peer.tailnet_url"
+                  type="button"
+                  class="small-button"
+                  data-over-tailnet
+                  :title="t('For a browser that cannot open its address on the LAN')"
+                  @click="openWindow(peer, undefined, true)"
+                >
+                  {{ t("Open over Tailscale") }}
+                </button>
               </div>
             </div>
             <p v-for="note in routeNotes(peer)" :key="note" class="machine-hint machine-route">{{ t(note) }}</p>
             <MachineProblem v-if="peer.problem" class="machine-problem" :problem="peer.problem" />
+            <p v-for="line in unusedLines(peer)" :key="line" class="machine-hint machine-route" data-unused>
+              {{ line }}
+            </p>
             <p v-if="ticketsLine(peer, t) || peer.tickets_running" class="machine-hint machine-route machine-tickets">
               <span v-if="peer.tickets_running" data-tickets-running>{{
                 t(peer.tickets_running === 1 ? "1 ticket running there" : "{n} tickets running there", {
@@ -1108,6 +1129,16 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
 }
 .machine-buttons svg.turned {
   transform: rotate(90deg);
+}
+/* Beside its buttons there is no room for the address in use. */
+@media (max-width: 480px) {
+  .machine-line {
+    flex-wrap: wrap;
+  }
+  .machine-line .machine-buttons {
+    flex: 0 0 100%;
+    flex-wrap: wrap;
+  }
 }
 .machine-problem {
   margin: 0 0 0 19px;
