@@ -18,7 +18,9 @@
 //!
 //! Two machines on one network use their addresses there, and any other they
 //! have when that does not answer: `peer_route` finds which, and makes sure
-//! that it is the paired machine that answers before anything is sent.
+//! that it is the paired machine that answers before anything is sent. Where
+//! only one of them gets to the other, it keeps a connection there, which the
+//! other uses it by (`peer_link`).
 //!
 //! What a machine may do here, from least to most:
 //!
@@ -38,7 +40,7 @@
 use crate::{
     ApiError, AppState, Result,
     agent::{Caller, text},
-    agent_sessions, db,
+    agent_sessions, db, peer_link,
     peer_route::{self, Route, Told, Walk},
 };
 use axum::{
@@ -74,6 +76,7 @@ const CONNECT: Duration = Duration::from_secs(5);
 const GLANCE: Duration = Duration::from_secs(6);
 /// All routes and the retry share this budget for each machine in a list.
 const PROBE_BUDGET: Duration = Duration::from_secs(7);
+const LINK_DOWN: &str = "the connection it keeps to this machine is down. It comes back by itself once that machine is on, Tendly runs there, and it reaches this one.";
 const NO_REPLY: &str = "the connection was established, but it did not answer in time";
 /// The longest a forwarded call may take: `tendly_session` wait is 120 s.
 const LONGEST_CALL: Duration = Duration::from_secs(150);
@@ -127,6 +130,11 @@ pub(crate) struct Peer {
     /// never taken for older again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) old: Option<bool>,
+    /// Whether what it may do here was chosen, or used, knowing that it can.
+    /// Absent from a pairing of an older version that only this machine could
+    /// use: see [`Peers::must_confirm`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) both_ways: Option<bool>,
 }
 
 impl Peer {
@@ -142,6 +150,23 @@ impl Peer {
             }
         }
         all
+    }
+
+    /// Whether it is still the same pairing.
+    pub(crate) fn same_keys(&self, other: &Peer) -> bool {
+        self.inbound == other.inbound && self.token == other.token
+    }
+
+    /// All that whether and how a link is kept to it depends on.
+    pub(crate) fn stance(&self) -> impl PartialEq + use<> {
+        (
+            self.id,
+            self.addresses(),
+            self.token.clone(),
+            self.inbound.clone(),
+            self.grant,
+            self.both_ways,
+        )
     }
 }
 
@@ -186,6 +211,7 @@ struct Inner {
     failures: Mutex<u32>,
     tickets: Mutex<Vec<Ticket>>,
     lines: peer_route::Lines,
+    standing: peer_link::Standing,
     /// The app itself, which `peer_proxy` hands what it lets through to.
     app: std::sync::OnceLock<Router>,
     /// An address a test has [`Peers::via`] call the tailnet's: it has no
@@ -199,6 +225,10 @@ pub struct Peers(Arc<Inner>);
 
 #[cfg(test)]
 impl Peers {
+    /// What another machine reaches here, in place of the app itself.
+    pub(crate) fn serve_with(&self, app: Router) {
+        self.0.app.set(app).expect("set before it is used");
+    }
     pub(crate) fn take_as_tailnet(&self, base: String) {
         self.0.as_tailnet.set(base).expect("set once");
     }
@@ -289,6 +319,77 @@ impl Peers {
         &self.0.lines
     }
 
+    pub(crate) fn standing(&self) -> &peer_link::Standing {
+        &self.0.standing
+    }
+
+    /// Whether the person here has to say so before `peer` can use this machine
+    /// over a connection this one keeps to it: the one place this is decided.
+    ///
+    /// An older version said of a pairing only this machine could use that it
+    /// goes one way, so what was chosen for the other then may not have been
+    /// meant. Looking is let through; more waits until the grant is saved again
+    /// (`regrant`), unless the machine got here before by itself.
+    pub(crate) fn must_confirm(&self, peer: &Peer) -> bool {
+        peer.grant > Grant::View
+            && peer.both_ways != Some(true)
+            && self.children_of(peer.id).is_empty()
+    }
+
+    /// Whether there is any way to call it.
+    pub(crate) fn has_way(&self, peer: &Peer) -> bool {
+        peer.token.is_some()
+            && (!peer.addresses().is_empty() || self.standing().borrowed(peer.id).is_some())
+    }
+
+    /// What stands in the way of the two using each other, for the page:
+    /// `confirm` when the person here has to allow it, `waiting` when the one
+    /// there has to, and `old` when it is not reached and its version keeps no
+    /// connection here.
+    fn link_state(&self, peer: &Peer, online: bool) -> Option<&'static str> {
+        let standing = self.standing();
+        if peer.token.is_some()
+            && !peer.addresses().is_empty()
+            && self.must_confirm(peer)
+            && !standing.lacks(peer.id)
+        {
+            return Some("confirm");
+        }
+        if online {
+            return None;
+        }
+        if standing.waiting(peer.id) {
+            return Some("waiting");
+        }
+        standing
+            .older(peer.id, !peer.addresses().is_empty())
+            .then_some("old")
+    }
+
+    /// End the links of pairings that are not what they were, and have the
+    /// rest looked at.
+    fn settle(&self, before: &[Peer], after: &[Peer]) {
+        let standing = self.standing();
+        for was in before {
+            match after.iter().find(|now| now.id == was.id) {
+                None => standing.gone(was.id),
+                Some(now) if !now.same_keys(was) => {
+                    standing.cut_lent(was.id);
+                    standing.cut_borrowed(was.id);
+                }
+                // What it has open here, a terminal say, ends with it.
+                Some(now) if was.grant == Grant::Control && now.grant < Grant::Control => {
+                    standing.cut_lent(was.id);
+                }
+                Some(_) => {}
+            }
+        }
+        let stances = |peers: &[Peer]| peers.iter().map(Peer::stance).collect::<Vec<_>>();
+        if stances(before) != stances(after) {
+            standing.stir();
+        }
+    }
+
     /// Change what is known of one machine. A failure to write is logged: it
     /// is learned again.
     pub(crate) fn amend(&self, id: Uuid, amend: impl FnOnce(&mut Peer)) {
@@ -321,6 +422,7 @@ impl Peers {
     fn change<T>(&self, change: impl FnOnce(&mut Vec<Peer>) -> T) -> std::io::Result<T> {
         use std::sync::atomic::Ordering;
         let mut peers = self.0.peers.lock().expect("peers");
+        let before = peers.clone();
         if self.unread()
             && let Ok(saved) = saved_peers(&self.0.path)
         {
@@ -328,6 +430,7 @@ impl Peers {
             self.0.unread.store(false, Ordering::SeqCst);
         }
         let outcome = change(&mut peers);
+        self.settle(&before, &peers);
         if self.unread() {
             if peers.is_empty() {
                 return Ok(outcome);
@@ -898,7 +1001,7 @@ async fn responded(
 ) -> std::result::Result<reqwest::Response, Failure> {
     let request = request
         .header("X-Tendly-Client", "peer")
-        .header(peer_route::CHANNEL_HEADER, "1");
+        .header(peer_route::CHANNEL_HEADER, peer_link::SPEAKS);
     let sent = match channel {
         None => request.send().await,
         Some(channel) => {
@@ -1063,6 +1166,40 @@ where
     }
 }
 
+/// Why there is nothing to call a machine by just now.
+fn no_way(state: &AppState, peer: &Peer) -> Failure {
+    if state.peers.standing().was_borrowed(peer.id) {
+        return Failure::Unreachable {
+            why: LINK_DOWN.into(),
+            sent: false,
+        };
+    }
+    Failure::NoAddress
+}
+
+/// Whether a machine answers at one of its addresses, without the connection
+/// it keeps to this one.
+pub(crate) async fn reaches(state: &AppState, peer: &Peer) -> bool {
+    let trying = async {
+        let mut walk = Walk::direct(state, peer);
+        while let Some(mut route) = walk.next().await {
+            let hello = format!("{}api/peer/hello", route.base);
+            let request = CLIENT.get(hello).bearer_auth(&route.secret);
+            let channel = route.channel.take();
+            match answered(&route.base, channel, request, None).await {
+                Ok(_) => {
+                    walk.answered(&route.base);
+                    return true;
+                }
+                Err(Failure::Unreachable { why, .. }) => walk.failed(&route.base, why),
+                Err(_) => {}
+            }
+        }
+        false
+    };
+    tokio::time::timeout(GLANCE, trying).await.unwrap_or(false)
+}
+
 /// How long a call may take: at one address, and by when all of them are tried.
 struct Time {
     each: Duration,
@@ -1085,8 +1222,8 @@ async fn walked<'a, T>(
         reqwest::RequestBuilder,
     ) -> BoxFuture<'a, std::result::Result<T, Failure>>,
 ) -> std::result::Result<(T, Route), Missed> {
-    if peer.addresses().is_empty() || peer.token.is_none() {
-        return Err(Failure::NoAddress.into());
+    if !state.peers.has_way(peer) {
+        return Err(no_way(state, peer).into());
     }
     let mut walk = Walk::new(state, peer);
     let mut may_have_arrived = false;
@@ -1503,8 +1640,14 @@ impl TicketHost {
 /// A paired machine, and how it answers just now.
 async fn glance(state: &AppState, peer: Peer) -> Value {
     let mut out = view(&peer);
-    if peer.addresses().is_empty() || peer.token.is_none() {
+    if !state.peers.has_way(&peer) {
         out["online"] = json!(null);
+        // One that was reached over its own connection is away, no more.
+        if let away @ Failure::Unreachable { .. } = no_way(state, &peer) {
+            out["online"] = json!(false);
+            out["problem"] = json!(away.into_api(&peer.name).message);
+        }
+        out["link"] = json!(state.peers.link_state(&peer, false));
         return out;
     }
     let hello = tried_call(
@@ -1520,7 +1663,8 @@ async fn glance(state: &AppState, peer: Peer) -> Value {
         Ok((hello, route)) => {
             out["online"] = json!(true);
             // The way it is reached just now, which is what the page shows.
-            out["url"] = json!(route.base);
+            // Over its own connection it is at no address.
+            out["url"] = json!((!route.borrowed()).then_some(&route.base));
             let via = state.peers.via(&peer, &route.base);
             out["via"] = json!(via);
             // Where its window opens too, for a browser that does not get to
@@ -1580,7 +1724,7 @@ async fn glance(state: &AppState, peer: Peer) -> Value {
             // The address the reason is about, not another it is known by.
             if let Some(at) = at {
                 out["via"] = json!(state.peers.via(&peer, &at));
-                out["url"] = json!(at);
+                out["url"] = json!((at != peer_link::BORROWED).then_some(at));
             }
             out["unused"] = unused(state, &peer, others);
             // Not away: a ticket for it is refused with the same words.
@@ -1590,6 +1734,9 @@ async fn glance(state: &AppState, peer: Peer) -> Value {
             out["problem"] = json!(failure.into_api(&peer.name).message);
         }
     }
+    // As it is by now: the call may have said more of it.
+    let peer = state.peers.get(peer.id).unwrap_or(peer);
+    out["link"] = json!(state.peers.link_state(&peer, out["online"] == true));
     out
 }
 
@@ -1597,6 +1744,7 @@ async fn glance(state: &AppState, peer: Peer) -> Value {
 fn unused(state: &AppState, peer: &Peer, misses: Vec<(String, String)>) -> Value {
     misses
         .into_iter()
+        .filter(|(url, _)| url != peer_link::BORROWED)
         .map(|(url, why)| json!({ "via": state.peers.via(peer, &url), "url": url, "problem": why }))
         .collect()
 }
@@ -1783,6 +1931,7 @@ async fn add(State(state): State<AppState>, Json(input): Json<AddInput>) -> Resu
         away: None,
         set: None,
         old: Some(answer["channel"].as_u64().is_none()),
+        both_ways: Some(true),
     };
     let saved = peer.clone();
     state
@@ -1824,6 +1973,7 @@ async fn regrant(
         .change(|peers| {
             peers.iter_mut().find(|peer| peer.id == id).map(|peer| {
                 peer.grant = input.grant;
+                peer.both_ways = Some(true);
                 peer.clone()
             })
         })
@@ -1844,7 +1994,7 @@ async fn regrant(
     let mut out = view(&changed);
     match told {
         Ok((_, route)) => {
-            out["url"] = json!(route.base);
+            out["url"] = json!((!route.borrowed()).then_some(&route.base));
             out["via"] = json!(state.peers.via(&changed, &route.base));
         }
         Err(_) => {
@@ -1855,6 +2005,10 @@ async fn regrant(
 }
 
 async fn remove(State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<StatusCode> {
+    // What that machine has open here ends now. The connection it keeps to this
+    // one is of use to this one only, and may be the one way to tell it.
+    paired(&state, id)?;
+    state.peers.standing().part(id);
     let removed = state
         .peers
         .change(|peers| {
@@ -1876,6 +2030,7 @@ async fn remove(State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<S
     .await;
     tracing::info!(peer = %removed.name, told = told.is_ok(), "removed a paired machine");
     state.peers.lines().forget(id);
+    state.peers.standing().forget(id);
     crate::remote_runs::left_behind(&state);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1918,7 +2073,7 @@ async fn all_sessions(State(state): State<AppState>) -> Json<Value> {
             "workspaces": [],
             "sessions": [],
         });
-        if peer.addresses().is_empty() {
+        if !state.peers.has_way(&peer) && !state.peers.standing().was_borrowed(peer.id) {
             out["problem"] = json!("No address this machine can reach");
             return out;
         }
@@ -2026,7 +2181,15 @@ async fn open(
     let elsewhere = input.over_tailnet
         || via.is_some()
             && peer.set.as_ref() != Some(&route.base)
-            && !browser_on_lan(&headers, &route.base).await;
+            && !browser_on_lan(&headers, &route.base).await
+        || route.borrowed();
+    // A browser cannot use the connection between the two machines.
+    if route.borrowed() && tailnet.is_none() {
+        return Err(ApiError::conflict(format!(
+            "{} is reached only by the connection it keeps to this machine, which a browser cannot use. Open its sessions here instead.",
+            peer.name
+        )));
+    }
     let base = tailnet.filter(|_| elsewhere).unwrap_or(route.base);
     let page = input
         .session_id
@@ -2090,6 +2253,7 @@ pub fn routes() -> Router<AppState> {
         // What other machines call, with the key this machine issued them.
         .route("/api/peer/pair", post(pair))
         .route(peer_route::CHANNEL, get(peer_route::channel))
+        .route(peer_link::LINK, get(peer_link::link))
         .route("/api/peer/hello", get(hello))
         .route("/api/peer/granted", post(granted))
         .route("/api/peer/unpair", post(unpair))
@@ -2206,6 +2370,7 @@ async fn pair(
         away: None,
         set: None,
         old: Some(!headers.contains_key(peer_route::CHANNEL_HEADER)),
+        both_ways: Some(true),
     };
     // A machine pairing again replaces the pairing it had: the other side
     // has forgotten it.
@@ -2492,6 +2657,7 @@ pub async fn machines(state: &AppState) -> Result<Value> {
                 Some(true) => peer["tickets_problem"].clone(),
                 Some(false) if peer["tickets_problem"].is_string() => peer["tickets_problem"].clone(),
                 Some(false) => json!("It does not answer now. A ticket for it can be planned; it is checked before the ticket is sent."),
+                None if peer["link"] == "waiting" => json!("It waits for the person there to allow this machine: in its Settings → Machines."),
                 None => json!("This machine has no address for it. Set up Remote access there and pair again."),
             },
         })).collect::<Vec<_>>(),
@@ -2804,6 +2970,7 @@ mod tests {
             away: None,
             set: None,
             old: None,
+            both_ways: None,
         }
     }
 
@@ -3175,6 +3342,17 @@ mod tests {
         let read: Vec<Peer> = serde_json::from_value(old).unwrap();
         assert_eq!(read[0].addresses(), ["https://box.tail1.ts.net/"]);
         assert_eq!(read[0].old, None, "not known, so not assumed");
+        assert_eq!(read[0].both_ways, None);
+        // Nothing is written that was not known, and an older version reads
+        // past what is.
+        let written = serde_json::to_value(&read[0]).unwrap();
+        assert!(written.get("both_ways").is_none(), "{written}");
+        let mut known = read[0].clone();
+        known.both_ways = Some(true);
+        let written = serde_json::to_value(&known).unwrap();
+        assert_eq!(written["both_ways"], true);
+        let again: Peer = serde_json::from_value(written).unwrap();
+        assert_eq!(again.both_ways, Some(true));
     }
 
     #[test]
@@ -3195,6 +3373,7 @@ mod tests {
             away: None,
             set: None,
             old: None,
+            both_ways: None,
         };
         peers.change(|all| all.push(peer)).unwrap();
         let saved = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();

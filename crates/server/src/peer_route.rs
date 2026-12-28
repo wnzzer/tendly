@@ -20,6 +20,7 @@
 //! itself, when it pairs or calls here with its key ([`Peer::old`]).
 use crate::{
     AppState,
+    peer_link::{self, Borrowed, OverLink},
     peers::{Peer, digest, not_connected},
 };
 use axum::{
@@ -40,12 +41,13 @@ use snow::{HandshakeState, StatelessTransportState};
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, SocketAddr, UdpSocket},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
     net::TcpStream,
+    task::AbortHandle,
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
@@ -68,7 +70,8 @@ const PROOF_ONLY: Duration = Duration::from_secs(4);
 /// Where a paired machine opens a channel.
 pub(crate) const CHANNEL: &str = "/api/peer/channel";
 /// Sent with every call to another machine, as its answer to `pair` has
-/// `channel`: this version takes channels. An older one says neither.
+/// `channel`: this version takes channels. An older one says neither. From 2
+/// on it keeps links as well (`peer_link`).
 pub(crate) const CHANNEL_HEADER: &str = "X-Tendly-Channel";
 const NOISE: &str = "Noise_NNpsk0_25519_ChaChaPoly_SHA256";
 const PROLOGUE: &[u8] = b"tendly-peer-1";
@@ -235,6 +238,9 @@ fn local_toward(base: &str) -> Option<IpAddr> {
 
 /// What an address is, for the page to name.
 pub(crate) fn kind(raw: &str) -> &'static str {
+    if raw == peer_link::BORROWED {
+        return "borrowed";
+    }
     let Ok(url) = url::Url::parse(raw) else {
         return "other";
     };
@@ -279,9 +285,25 @@ fn noise(hash: &str, asking: bool) -> Option<HandshakeState> {
 }
 
 /// A connection both ends proved themselves on. Used for one call.
-pub(crate) struct Channel {
-    keys: StatelessTransportState,
-    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+pub(crate) enum Channel {
+    /// Made for it.
+    Own {
+        keys: StatelessTransportState,
+        socket: Box<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    },
+    /// A stream on the connection the machine keeps to this one.
+    Borrowed(peer_link::Stream),
+}
+
+/// What a channel is to those who speak through it.
+pub(crate) trait Wire: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Wire for T {}
+
+/// On a request that came through a channel: who opened it, and what ends it.
+#[derive(Clone)]
+pub(crate) struct Within {
+    pub(crate) peer: Uuid,
+    pub(crate) cut: AbortHandle,
 }
 
 /// Why no channel was opened: each as far as what was seen there tells.
@@ -453,13 +475,39 @@ impl Channel {
         let keys = noise
             .into_stateless_transport_mode()
             .map_err(|_| Closed::Stranger)?;
-        Ok((Self { keys, socket }, at))
+        let socket = Box::new(socket);
+        Ok((Self::Own { keys, socket }, at))
+    }
+
+    /// Open one at an address whose certificate says who answers there.
+    pub(crate) async fn over_tls(base: &str, hash: &str) -> Option<Self> {
+        let opened = Self::open(base, hash, Duration::from_secs(10)).await;
+        opened.ok().map(|(channel, _)| channel)
     }
 
     /// The channel as a plain stream of bytes. It ends when that is dropped.
-    pub(crate) fn stream(self) -> DuplexStream {
+    pub(crate) fn stream(self) -> Box<dyn Wire> {
+        match self {
+            Self::Own { keys, socket } => Box::new(Self::carried(keys, *socket).0),
+            Self::Borrowed(stream) => Box::new(stream),
+        }
+    }
+
+    /// The same of one made for this, and what ends it at once. A link is
+    /// never offered on a link: `None` for one.
+    pub(crate) fn line(self) -> Option<(DuplexStream, AbortHandle)> {
+        match self {
+            Self::Own { keys, socket } => Some(Self::carried(keys, *socket)),
+            Self::Borrowed(_) => None,
+        }
+    }
+
+    fn carried(
+        keys: StatelessTransportState,
+        socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ) -> (DuplexStream, AbortHandle) {
         let (near, far) = tokio::io::duplex(2 * CHUNK);
-        let (to, from) = self.socket.split();
+        let (to, from) = socket.split();
         let from = from
             .take_while(|message| ready(matches!(message, Ok(message) if !message.is_close())))
             .filter_map(|message| {
@@ -473,8 +521,8 @@ impl Channel {
                 bytes,
             )))
         });
-        tokio::spawn(carry(self.keys, far, to, from));
-        near
+        let carrying = tokio::spawn(carry(keys, far, to, from));
+        (near, carrying.abort_handle())
     }
 
     /// Make a call through it, in place of a connection of `request`'s own.
@@ -583,9 +631,16 @@ pub(crate) async fn channel(
                     })
                 });
             let to = to.with(|bytes| ready(Ok::<_, axum::Error>(Message::Binary(bytes))));
+            // `carry` ends once what was answered is on its way.
+            let carrying = tokio::spawn(carry(keys, far, to, from_there));
+            let within = Within {
+                peer,
+                cut: carrying.abort_handle(),
+            };
             let inside = hyper::service::service_fn(move |request| {
                 let (state, app) = (state.clone(), app.clone());
                 let mut request: Request = request_body(request);
+                request.extensions_mut().insert(within.clone());
                 if let Some(Extension(from)) = &from {
                     request.extensions_mut().insert(*from);
                 }
@@ -597,8 +652,7 @@ pub(crate) async fn channel(
             let serving = hyper::server::conn::http1::Builder::new()
                 .serve_connection(TokioIo::new(near), inside)
                 .with_upgrades();
-            // `carry` ends once what was answered is on its way.
-            let _ = tokio::join!(serving, carry(keys, far, to, from_there));
+            let _ = tokio::join!(serving, carrying);
         })
 }
 
@@ -626,9 +680,10 @@ async fn accept(
     Some((peer, noise.into_stateless_transport_mode().ok()?, socket))
 }
 
-/// A call through the channel `peer` opened: only what is for paired
-/// machines, and only with that machine's own key.
-async fn inside(
+/// A call through the channel `peer` opened, or over the link this machine
+/// keeps to it: only what is for paired machines, and only with that machine's
+/// own key.
+pub(crate) async fn inside(
     state: &AppState,
     peer: Uuid,
     app: Router,
@@ -637,7 +692,12 @@ async fn inside(
     let path = request.uri().path();
     // Pairing is not for a machine that is paired: it takes who it is from an
     // invite, or from Tailscale, which has not seen what is said in here.
-    if !path.starts_with("/api/peer/") || path == CHANNEL || path == "/api/peer/pair" {
+    let over_link = request.extensions().get::<OverLink>().is_some();
+    if !path.starts_with("/api/peer/")
+        || path == CHANNEL
+        || path == "/api/peer/pair"
+        || over_link && path == peer_link::LINK
+    {
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
     request.headers_mut().remove(crate::peers::TAILSCALE_LOGIN);
@@ -896,6 +956,14 @@ pub(crate) fn consider(state: &AppState, peer: &Peer, said: &str) {
 
 /// What a call that came with a paired machine's key says of it.
 pub(crate) fn consider_header(state: &AppState, peer: &Peer, headers: &HeaderMap) {
+    state.peers.standing().hear(peer.id, headers);
+    // It gets here by itself, so what it may do here is in use already. (Over
+    // a link this changes nothing: there is none while that is to be asked.)
+    if peer.both_ways != Some(true) {
+        state
+            .peers
+            .amend(peer.id, |peer| peer.both_ways = Some(true));
+    }
     let old = !headers.contains_key(CHANNEL_HEADER);
     // Once it took a channel, nothing less will do: a key read off the
     // network while it was older must not make it look so again.
@@ -1020,6 +1088,14 @@ pub(crate) struct Route {
     pub(crate) proved: bool,
 }
 
+impl Route {
+    /// Whether it is the connection the machine keeps to this one, at no
+    /// address of its own.
+    pub(crate) fn borrowed(&self) -> bool {
+        self.base == peer_link::BORROWED
+    }
+}
+
 /// The ways to reach a machine, best first, each tried once.
 pub(crate) struct Walk<'a> {
     state: &'a AppState,
@@ -1031,6 +1107,10 @@ pub(crate) struct Walk<'a> {
     misses: Vec<(String, Miss)>,
     /// The address being tried.
     trying: Option<String>,
+    /// The connection the machine keeps to this one. It goes before every
+    /// address, which would each be waited for in vain; and after them once
+    /// the machine was reached at one again.
+    link: Option<Arc<Borrowed>>,
 }
 
 impl<'a> Walk<'a> {
@@ -1038,6 +1118,7 @@ impl<'a> Walk<'a> {
         // As it is now: what was learned since the caller read it counts.
         let peer = state.peers.get(peer.id).unwrap_or_else(|| peer.clone());
         Self {
+            link: state.peers.standing().borrowed(peer.id),
             state,
             left: peer.addresses().into(),
             put_off: VecDeque::new(),
@@ -1047,12 +1128,50 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// The same by its addresses only.
+    pub(crate) fn direct(state: &'a AppState, peer: &Peer) -> Self {
+        Self {
+            link: None,
+            ..Self::new(state, peer)
+        }
+    }
+
+    /// Open a stream on the link. One that does not open has carried nothing,
+    /// so the call can go another way.
+    async fn over_link(&mut self, token: &str) -> Option<Route> {
+        let link = self.link.take()?;
+        self.trying = Some(peer_link::BORROWED.into());
+        match Box::pin(link.open()).await {
+            Ok(stream) => {
+                link.recall();
+                Some(Route {
+                    base: peer_link::BORROWED.into(),
+                    secret: token.to_owned(),
+                    channel: Some(Channel::Borrowed(stream)),
+                    proved: true,
+                })
+            }
+            Err(why) => {
+                self.misses.push((peer_link::BORROWED.into(), why.into()));
+                None
+            }
+        }
+    }
+
     pub(crate) async fn next(&mut self) -> Option<Route> {
         let token = self.peer.token.clone()?;
+        if self.link.as_ref().is_some_and(|link| !link.retired())
+            && let Some(route) = self.over_link(&token).await
+        {
+            return Some(route);
+        }
         loop {
             let (base, last_resort) = match self.left.pop_front() {
                 Some(base) => (base, false),
-                None => (self.put_off.pop_front()?, true),
+                None => match self.put_off.pop_front() {
+                    Some(base) => (base, true),
+                    None => return self.over_link(&token).await,
+                },
             };
             let route = |channel: Option<Channel>| Route {
                 base: base.clone(),
