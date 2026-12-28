@@ -7,7 +7,7 @@
  * person's click or key, and the composer sends to the super agent otherwise.
  */
 import type { ChatEvent } from "./chat-model";
-import type { ObjectRef, RequirementView } from "./orchestrator";
+import { checksUnderWay, type ObjectRef, type RequirementView } from "./orchestrator";
 
 export interface BrainTarget {
   value: string;
@@ -29,6 +29,7 @@ export const TARGET_STATE_LABEL: Record<string, string> = {
   queued: "Queued",
   running: "running",
   review: "In review",
+  checking: "Running checks",
   delivered: "Delivered",
   cancelled: "Cancelled",
   active: "Active",
@@ -60,7 +61,7 @@ export function brainTargets(views: readonly RequirementView[]): BrainTarget[] {
       requirement: requirement.title,
       requirementId: requirement.id,
       key: ticket.key,
-      state: ticket.stage,
+      state: checksUnderWay(ticket) ? "checking" : ticket.stage,
       updatedAt: ticket.updated_at,
       // A queued ticket's message is parked: the server holds it until a worker starts.
       worker: !!ticket.session_id && ticket.stage !== "queued" && ticket.stage !== "draft",
@@ -336,7 +337,7 @@ export function brainCandidates(
     target => (!requirementOnly || target.ref.kind === "requirement") && (!taskOnly || target.ref.kind === "ticket"),
   );
   const focused = eligible.filter(target => target.requirementId === focus);
-  const activeTickets = focused.filter(target => ["running", "review"].includes(target.state));
+  const activeTickets = focused.filter(target => ["running", "review", "checking"].includes(target.state));
   const atFocus = continuation && activeTickets.length ? activeTickets : focused;
   if (!isRecent && atFocus.length) return atFocus.slice(0, 3);
 
@@ -347,7 +348,7 @@ export function brainCandidates(
   if (mentioned.length) return mentioned.slice(0, 3);
 
   return eligible
-    .filter(target => ["active", "queued", "running", "review"].includes(target.state))
+    .filter(target => ["active", "queued", "running", "review", "checking"].includes(target.state))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, 3);
 }

@@ -130,6 +130,15 @@ impl Ledger {
         let path = format!("/api/orchestrator/tickets/{id}/{action}");
         call(self.f.app(), method, &path, body).await
     }
+    /// How much the sidebar says waits for the person.
+    async fn waiting(&self) -> u64 {
+        let (_, body) = call(self.f.app(), "GET", "/api/orchestrator/brains", Value::Null).await;
+        let brains = body["brains"].as_array().unwrap();
+        brains
+            .iter()
+            .map(|brain| brain["waiting"].as_u64().unwrap())
+            .sum()
+    }
     /// The person accepts `OTHER`, and is answered while the slow thing goes on.
     async fn accept_other(&self) {
         let accepted = self.send("POST", self.other, "accept", Value::Null);
@@ -415,6 +424,12 @@ async fn an_acceptance_is_answered_while_its_command_runs_and_delivers_only_once
         .find(|item| item["key"] == "SLOW")
         .unwrap();
     assert_eq!(shown["acceptance"][1]["status"], "running", "{shown}");
+    // Only its check is left: it is not counted as waiting for the person...
+    let before = ledger.waiting().await;
+    ledger.set(ledger.slow, |ticket| ticket.acceptance[0].met = false);
+    // ...and it is again as soon as a confirmation of theirs is open.
+    assert_eq!(ledger.waiting().await, before + 1);
+    ledger.set(ledger.slow, |ticket| ticket.acceptance[0].met = true);
     ledger.accept_other().await;
     fs::write(ledger.f.path.join("repo/go-on"), "").unwrap();
     tokio::time::timeout(PROMPT, async {

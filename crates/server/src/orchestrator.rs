@@ -6410,11 +6410,40 @@ async fn shown_report(
     db(state, move |store| store.latest_report_said(session)).await
 }
 
+/// Whether only automated checks running now stand between handed-over work
+/// and its delivery, as the screen's `checksUnderWay` has it. A check a
+/// restart left behind has no runner and stays the person's to start again.
+fn checks_under_way(ticket: &Ticket) -> bool {
+    let mut conditions = ticket.acceptance.clone();
+    normalize_conditions(&mut conditions, CheckTarget::Ticket(ticket.id));
+    let running = |c: &Acceptance| {
+        c.status == AcceptanceStatus::Running
+            && matches!(
+                c.check,
+                AcceptanceCheck::Command { .. } | AcceptanceCheck::File { .. }
+            )
+    };
+    let follows = |c: &Acceptance| {
+        c.check == AcceptanceCheck::Review
+            && c.status == AcceptanceStatus::Pending
+            && c.output.is_none()
+            && c.review_retry
+                .as_ref()
+                .is_none_or(|retry| retry.last_failure.is_none())
+    };
+    ticket.stage == TicketStage::Review
+        && conditions.iter().any(|c| !c.met && running(c))
+        && conditions
+            .iter()
+            .all(|c| c.status != AcceptanceStatus::Skipped && (c.met || running(c) || follows(c)))
+}
+
 /// Whether a ticket waits for the person, by the same rules as the screen's
 /// "waiting for you" bar (apps/web/src/features/orchestrator.ts): a failed
 /// start, work to accept, or a worker that asks, is stuck or waits for an
 /// approval. Not a worker whose turn ended without a report (Tendly reminds
-/// it), nor handed-over work the brain sent back and that is being worked on.
+/// it), nor handed-over work the brain sent back and that is being worked on,
+/// nor work that only waits for its running checks.
 fn needs_person(
     ticket: &Ticket,
     activity: Option<&str>,
@@ -6423,7 +6452,9 @@ fn needs_person(
 ) -> bool {
     match ticket.stage {
         TicketStage::Queued => start_failed,
-        TicketStage::Review => !matches!(activity, Some("working" | "starting")),
+        TicketStage::Review => {
+            !matches!(activity, Some("working" | "starting")) && !checks_under_way(ticket)
+        }
         TicketStage::Running if ticket.stall.is_some() => ticket
             .stall
             .as_ref()
@@ -6455,7 +6486,8 @@ fn checks_failed(conditions: &[Acceptance]) -> bool {
 
 /// Whether a ticket that does not wait for the person counts as running, as
 /// the drawer's "Running" filter has it: a worker in a turn or between turns
-/// having reported, or handed-over work sent back and being worked on. Not a
+/// having reported, or handed-over work sent back and being worked on or having
+/// its checks run. Not a
 /// worker idle after a turn without a report.
 async fn reads_running(state: &AppState, ticket: &Ticket) -> Result<bool, ApiError> {
     if ticket.stall.is_some() {
@@ -6468,7 +6500,7 @@ async fn reads_running(state: &AppState, ticket: &Ticket) -> Result<bool, ApiErr
         )
     };
     match (ticket.stage, ticket.session_id) {
-        (TicketStage::Review, Some(session)) => Ok(working(session)),
+        (TicketStage::Review, Some(session)) => Ok(working(session) || checks_under_way(ticket)),
         (TicketStage::Running, None) => Ok(true),
         (TicketStage::Running, Some(session)) => {
             if working(session) {

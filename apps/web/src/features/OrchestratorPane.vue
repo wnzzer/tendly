@@ -76,6 +76,7 @@ import {
   paneWaiting,
   refreshBrains,
   attention,
+  checksUnderWay,
   checkRequirement,
   checkTicket,
   createBrain,
@@ -1534,7 +1535,7 @@ function rowHint(ticket: Ticket) {
     if (review && (review.kind === "failed" || review.kind === "waiting")) return review.tip;
   }
   const need = ticketAttention(ticket);
-  if (need?.kind === "ready") {
+  if (need?.kind === "ready" || checksUnderWay(ticket)) {
     return unmetText(ticket);
   }
   return (

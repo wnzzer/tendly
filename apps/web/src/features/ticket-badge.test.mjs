@@ -47,6 +47,10 @@ test("a handed-over ticket reads as in review while a review is due, and as the 
   assert.equal(kind({ stage: "review", activity: "idle", ...review("pending") }), "review");
   assert.equal(kind({ stage: "review", activity: "idle", ...review("failed") }), "waiting");
   assert.equal(kind({ stage: "review", activity: "idle", verifier_activity: "working" }), "review*");
+  // Only running checks left: under way, nobody's to act on.
+  const check = status => ({ acceptance: [{ kind: "command", status, met: false }] });
+  assert.equal(kind({ stage: "review", activity: "idle", ...check("running") }), "review*");
+  assert.equal(kind({ stage: "review", activity: "idle", ...check("pending") }), "waiting");
   // Sent back to work by the brain: it is running again, not in review.
   assert.equal(kind({ stage: "review", activity: "working" }), "running*");
 });

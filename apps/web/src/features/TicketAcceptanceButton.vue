@@ -2,7 +2,7 @@
 import { computed } from "vue";
 import { useI18n } from "../i18n";
 import ActionButton from "./ActionButton.vue";
-import { forceOffered, reviewInProgress, ticketAcceptanceActions, type Ticket } from "./orchestrator";
+import { checksUnderWay, forceOffered, reviewInProgress, ticketAcceptanceActions, type Ticket } from "./orchestrator";
 
 const props = defineProps<{
   ticket: Ticket;
@@ -17,8 +17,18 @@ const actions = computed(() => ticketAcceptanceActions(props.ticket));
 </script>
 
 <template>
+  <!-- Accepting would do nothing now: said instead of a button. -->
+  <span v-if="!force && !pending && checksUnderWay(ticket)" class="checks-under-way" role="status">
+    {{
+      t(
+        ticket.review_report_confirmed
+          ? "Accepted · delivers after checks pass"
+          : "Delivers by itself after checks pass",
+      )
+    }}
+  </span>
   <ActionButton
-    v-if="actions && (!force || forceOffered(ticket))"
+    v-else-if="actions && (!force || forceOffered(ticket))"
     :class="['small-button', { primary: !force }]"
     :busy="!!pending"
     :busy-label="pending && t(pending)"
@@ -38,3 +48,10 @@ const actions = computed(() => ticketAcceptanceActions(props.ticket));
     }}
   </ActionButton>
 </template>
+
+<style scoped>
+.checks-under-way {
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+</style>

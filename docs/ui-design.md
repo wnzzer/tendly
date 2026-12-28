@@ -87,6 +87,7 @@ Tendly 不做“霓虹赛博风”的炫技界面，而是以明亮、克制的�
 现在的规则：
 
 - 一套词汇：`features/status-indicator.ts` 定义状态种类（运行中 running、启动中 starting、空闲 idle、复审中 review、等你处理 waiting、受阻 blocked、失败 failed、排队 queued、草案 draft、已交付 delivered、已停止 stopped/cancelled）和每种的图形；一个共用组件 `StatusBadge.vue` 画所有角标，侧栏会话行、大脑、工单行都用它，行内不再各写各的颜色和动画。
+- 只剩自动检查在跑的待验收工单画「复审中」的半紫点（带呼吸光晕），名字是「正在检查」；判定只有 `orchestrator.ts` 的 `checksUnderWay` 一处。
 - 工单状态由 `ticket-badge.ts` 判定，会话状态由 `session-badge.ts` 判定（见下面「会话的绿灯」）；两边都给出 `live`（是否正在进行）。已取消的工单画灰色 “⊘”。
 - 运行中一律同一种呼吸灯：角标后面一圈光晕向外扩散（1.8s，复审中 2.4s、紫色）；启动中缺口环转圈。只有运行中、复审中、启动中会动，其余状态都静止。
 - 小圆点（`.state-dot.running`、工单状态行、工单行的运行小点）用同一节拍的外圈呼吸（`dot-breathe`），不再有透明度闪烁。它同样只表示有活在干：状态栏的点在有会话干活时才呼吸，“已连接”用静止的 `.state-dot.connected`。
