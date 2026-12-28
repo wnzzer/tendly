@@ -454,6 +454,7 @@ async function prepare(machine: MachineSessions, workspaceId: string) {
 }
 .other-machine-note > .text-button {
   font-size: var(--text-xs);
+  text-align: left;
 }
 @media (pointer: coarse) {
   .other-machine-header {

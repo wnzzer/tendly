@@ -105,7 +105,13 @@ function note(profile: EndpointProfile): string {
       </div>
     </component>
     <p v-if="usable.length && !profiles.some(p => p.id === modelValue)" class="endpoint-picker-hint">
-      {{ t("Choose an endpoint. There is no default; the one you used last is chosen next time.") }}
+      {{
+        t(
+          machine
+            ? "Choose an endpoint"
+            : "Choose an endpoint. There is no default; the one you used last is chosen next time.",
+        )
+      }}
     </p>
   </div>
 </template>

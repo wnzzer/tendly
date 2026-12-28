@@ -79,8 +79,9 @@ test('paired over the LAN, the other machine shows and uses the LAN address, not
   await until(async () => {
     await back.locator('.machine-refresh').click();
     await back.waitForTimeout(300);
-    return (await row.innerText()).includes('可访问');
-  }, 15000, 'the machine that added this one to be reached').catch(() => {});
+    // Over the connection it makes at first, until its address here has proved itself.
+    return /内网 .*可访问/.test(await row.innerText());
+  }, 20000, 'the machine that added this one to be reached at its address').catch(() => {});
   await shoot(back, 'paired-lan');
   const said = await row.innerText();
   assert.match(said, new RegExp(`内网 ${lan.replaceAll('.', '\\.')}`), said);

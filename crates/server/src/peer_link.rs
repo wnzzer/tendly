@@ -396,8 +396,10 @@ async fn borrow(state: AppState, peer: Peer, line: Upgraded, cut: AbortHandle) {
     // From here on, a change of the pairing ends it by itself.
     if paired() {
         tracing::info!(peer = %peer.name, "reached by the connection it keeps to this machine");
+        // The first look comes soon: an address it only just told of may have
+        // proved itself by then.
+        let mut wait = LOOK;
         loop {
-            let wait = if link.retired() { LOOK } else { DIRECT };
             tokio::select! {
                 _ = &mut connection => break,
                 () = tokio::time::sleep(wait) => {}
@@ -410,6 +412,7 @@ async fn borrow(state: AppState, peer: Peer, line: Upgraded, cut: AbortHandle) {
                 tracing::info!(peer = %peer.name, "reached directly again");
                 link.retire(true);
             }
+            wait = if link.retired() { LOOK } else { DIRECT };
         }
     }
     standing.give_up(peer.id, &link);
