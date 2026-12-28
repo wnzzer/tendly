@@ -388,4 +388,43 @@ describe('a conversation', () => {
       await api(`/sessions/${session.id}/stop`, {}).catch(() => {});
     }
   });
+
+  /** How much further the row scrolls for the light that passes over `chip`, at its furthest: the chips are fitted by how far it scrolls. */
+  const lightWidens = chip => {
+    const strip = chip.parentElement, kept = strip.style.cssText;
+    const light = document.getAnimations().find(({ animationName, effect }) => animationName?.startsWith('chat-shimmer') && effect.target === chip);
+    if (!light) return 'no light';
+    // As narrow as can be, so that all it holds counts.
+    strip.style.cssText = 'flex: none; width: 0';
+    light.pause();
+    const lit = [0, 0.5, 0.99].map(part => { light.currentTime = light.effect.getComputedTiming().duration * part; return strip.scrollWidth; });
+    light.play();
+    const none = document.head.appendChild(document.createElement('style'));
+    none.textContent = '.chat-boot-chip::before { content: none !important; }';
+    const unlit = strip.scrollWidth;
+    none.remove();
+    strip.style.cssText = kept;
+    return Math.max(...lit) - unlit;
+  };
+  test('the light that passes over the mark of a client that starts is no part of its row', async () => {
+    const session = await start(await structured('codex'));
+    await setLayout(api, paneFor('chat', session));
+    const { page, close } = await visit(browser, 'phone');
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    try {
+      // The mark stands until the conversation is there.
+      let told;
+      const known = new Promise(done => (told = done));
+      await page.route(/\/conversation(\?|$)/, async route => { await known; await route.continue().catch(() => {}); });
+      await page.goto(gateway.base);
+      const chip = page.locator('.chat-boot-chip');
+      await chip.waitFor();
+      await page.waitForTimeout(400);
+      await shot(page, 'boot-chip');
+      const widened = await chip.evaluate(lightWidens);
+      told();
+      assert.equal(widened, 0, 'the row scrolls no further for it');
+    } finally { await close(); }
+    await api(`/sessions/${session.id}/stop`, {}).catch(() => {});
+  });
 });

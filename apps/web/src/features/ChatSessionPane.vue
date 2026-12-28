@@ -7122,20 +7122,21 @@ function keydown(event: KeyboardEvent) {
   flex-shrink: 0;
   /* As tall as the chips beside it: it comes and goes, and the composer must not move with it. */
   height: 28px;
-  padding: 0 11px;
+  padding: 0 12px;
   border-radius: var(--radius-md);
   font-size: var(--text-xs);
   color: var(--ink-soft);
   position: relative;
   isolation: isolate;
-  /* Not `overflow`, which would keep the light from under the dashes; they lie over it. */
-  clip-path: inset(0 round var(--radius-md));
-  border: 1px solid transparent;
+  /* `clip-path` would hide the light and still count it in how far the row
+     scrolls, which is what its chips are fitted by. No border of its own, as
+     that would stay unlit: the dashes lie over it. */
+  overflow: hidden;
 }
 .chat-boot-chip::after {
   content: "";
   position: absolute;
-  inset: -1px;
+  inset: 0;
   border: 1px dashed var(--line);
   border-radius: inherit;
 }
@@ -7143,7 +7144,7 @@ function keydown(event: KeyboardEvent) {
 .chat-boot-chip::before {
   content: "";
   position: absolute;
-  inset: -1px auto -1px calc(-200% - 1px);
+  inset: 0 auto 0 -200%;
   z-index: -1;
   width: 400%;
   background: linear-gradient(90deg, var(--teal-soft) 0%, var(--surface) 50%, var(--teal-soft) 100%) 0 0/50% 100%;
