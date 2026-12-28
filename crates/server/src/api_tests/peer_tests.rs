@@ -1483,3 +1483,149 @@ async fn an_invite_spent_through_one_link_is_spent_for_the_others() {
     assert!(refused.contains("invite"), "{refused}");
     assert_eq!(there.state.peers.list().len(), 1);
 }
+
+#[tokio::test]
+async fn two_machines_paired_over_another_way_find_the_lan_they_are_both_on() {
+    // Served on every address, as `tendly --lan` does.
+    let listener = listen(SocketAddr::from(([0, 0, 0, 0], 0))).await;
+    let port = listener.local_addr().unwrap().port();
+    let there = Fixture::new(
+        SocketAddr::from(([0, 0, 0, 0], port)),
+        Some("there-token"),
+    );
+    let Some(lan) = crate::peer_route::listening_lan(&there.state.security) else {
+        return; // This machine is on no LAN.
+    };
+    let app = crate::peer_route::listening(there.app());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    // Paired at an address that is no LAN's, as over Tailscale: neither has
+    // met the other on one.
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let elsewhere = SocketAddr::from(([127, 0, 0, 1], port));
+    paired(&here, &there, elsewhere, peers::Grant::View).await;
+    let mut peer = Value::Null;
+    for _ in 0..50 {
+        peer = listed(&here).await;
+        if peer["url"] == json!(lan) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        (&peer["online"], &peer["url"], &peer["via"]),
+        (&json!(true), &json!(lan), &json!("lan")),
+        "{peer}"
+    );
+    assert_eq!(only(&here).lan.as_deref(), Some(lan.as_str()));
+    stop(server).await;
+}
+
+#[tokio::test]
+async fn each_way_an_address_fails_has_its_own_reason_and_is_told_with_that_address() {
+    let (there, address, server) = proving().await;
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (id, key) = paired(&here, &there, address, peers::Grant::View).await;
+    let id: uuid::Uuid = id.parse().unwrap();
+    // Another address, where nothing is: it says the least.
+    let closed = listen(SocketAddr::from(([127, 0, 0, 1], 0))).await;
+    let nobody = format!("http://{}/", closed.local_addr().unwrap());
+    drop(closed);
+    let away = nobody.clone();
+    here.state
+        .peers
+        .amend(id, move |peer| peer.away = Some(away));
+    let at = json!(format!("http://{address}/"));
+    let told = |peer: &Value, words: &str| {
+        assert_eq!(
+            (&peer["online"], &peer["url"]),
+            (&json!(false), &at),
+            "{peer}"
+        );
+        let problem = peer["problem"].as_str().unwrap();
+        assert!(problem.contains(words), "{words}: {problem}");
+        assert!(!problem.contains(&key), "{problem}");
+        let unused = peer["unused"].as_array().unwrap();
+        assert_eq!(unused.len(), 1, "{peer}");
+        assert_eq!(unused[0]["url"], json!(nobody));
+        let why = unused[0]["problem"].as_str().unwrap();
+        assert!(why.contains("nothing answered"), "{why}");
+    };
+
+    // It runs, and was unpaired there without this machine hearing of it.
+    there.state.peers.forget_all();
+    told(&listed(&here).await, "does not hold this pairing");
+    stop(server).await;
+    for (status, words) in [
+        (404, "older Tendly"),
+        (401, "older Tendly"),
+        (403, "TENDLY_ALLOWED_ORIGINS"),
+        (502, "answered 502"),
+    ] {
+        here.state.peers.lines().forget(id);
+        let (_, server) = stranger(address, status).await;
+        told(&listed(&here).await, words);
+        stop(server).await;
+    }
+    // What is no web server at all.
+    here.state.peers.lines().forget(id);
+    let listener = listen(address).await;
+    let other = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let _ = socket.write_all(b"SSH-2.0-OpenSSH_9.9\r\n\r\n").await;
+        }
+    });
+    told(&listed(&here).await, "not as Tendly does");
+    stop(other).await;
+}
+
+#[tokio::test]
+async fn reached_another_way_it_says_what_is_wrong_with_the_lan_address() {
+    let (there, anywhere, server) = proving().await;
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (id, _) = paired(&here, &there, anywhere, peers::Grant::View).await;
+    let lan = "http://10.255.255.1:9/";
+    here.state
+        .peers
+        .amend(id.parse().unwrap(), |peer| peer.lan = Some(lan.into()));
+    let peer = listed(&here).await;
+    assert_eq!(
+        (&peer["online"], &peer["url"]),
+        (&json!(true), &json!(format!("http://{anywhere}/"))),
+        "{peer}"
+    );
+    let unused = &peer["unused"][0];
+    assert_eq!(
+        (&unused["url"], &unused["via"]),
+        (&json!(lan), &json!("lan")),
+        "{peer}"
+    );
+    assert!(unused["problem"].as_str().is_some_and(|why| !why.is_empty()));
+    stop(server).await;
+}
+
+#[tokio::test]
+async fn back_on_the_lan_nobody_waits_for_another_way_that_does_not_work_either() {
+    let (there, lan, server) = proving().await;
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (id, _) = paired(&here, &there, lan, peers::Grant::View).await;
+    // As a tailnet address is where Tailscale is off: it takes the connection
+    // and never gets anywhere.
+    let silent = listen("127.0.0.1:0".parse().unwrap()).await;
+    let away = format!("https://{}/", silent.local_addr().unwrap());
+    here.state
+        .peers
+        .amend(id.parse().unwrap(), move |peer| peer.away = Some(away));
+    stop(server).await;
+    assert_eq!(listed(&here).await["online"], false);
+    let (_, server) = serve_at(&there, lan.port()).await;
+    let started = std::time::Instant::now();
+    let peer = listed(&here).await;
+    assert_eq!(
+        (&peer["online"], &peer["url"]),
+        (&json!(true), &json!(format!("http://{lan}/"))),
+        "{peer}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    stop(server).await;
+}

@@ -41,7 +41,7 @@ use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, SocketAddr, UdpSocket},
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
@@ -56,6 +56,11 @@ use uuid::Uuid;
 
 /// How long an address that failed is left alone while there is another.
 const RETRY: Duration = Duration::from_secs(30);
+/// How long an address a machine only says it has is left alone after it did
+/// not prove itself there: it may well be on another network for good.
+const CLAIM_RETRY: Duration = Duration::from_secs(120);
+/// How long this machine's own LAN address, as a guess, is not looked up again.
+const OWN_LAN_KEPT: Duration = Duration::from_secs(30);
 /// How long a handshake may take where there is another address to use instead.
 const PROOF: Duration = Duration::from_millis(1200);
 /// And where there is none.
@@ -279,30 +284,77 @@ pub(crate) struct Channel {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
 }
 
-/// Why no channel was opened.
+/// Why no channel was opened: each as far as what was seen there tells.
+#[derive(Debug, PartialEq)]
 enum Closed {
     /// Nothing took the connection, or it went quiet.
     Unreachable(String),
-    /// Something answered, and did not take part in the handshake.
-    Unproven,
+    /// It takes channels, and not with the key of this pairing.
+    Stranger,
+    /// It answered the request for a channel with this status, below 500.
+    NoChannel(StatusCode),
+    /// Something took the connection that does not speak as Tendly does.
+    Foreign,
     /// A proxy answered for a Tendly that is not running: 5xx.
-    Down,
+    Down(StatusCode),
 }
 
 /// Why an address did not do.
-struct Miss {
-    why: String,
-    /// Something answered there that is not the paired machine, or no longer
-    /// holds the pairing. Unset when the machine may only be away.
-    unproven: bool,
+#[derive(Clone, Debug)]
+pub(crate) struct Miss {
+    pub(crate) why: String,
+    /// How much it says of what is wrong, the most telling highest: from 2 on,
+    /// something answered there that is not the paired machine, or no longer
+    /// holds the pairing. Below, the machine may only be away.
+    weight: u8,
+}
+
+impl Miss {
+    fn unproven(&self) -> bool {
+        self.weight >= 2
+    }
 }
 
 impl From<String> for Miss {
     fn from(why: String) -> Self {
-        Miss {
-            why,
-            unproven: false,
-        }
+        Miss { why, weight: 0 }
+    }
+}
+
+/// What a 5xx says, wherever it is met.
+pub(crate) fn down(status: StatusCode) -> String {
+    format!(
+        "something at its address answered {}, so Tendly is likely not running behind it. Start Tendly there.",
+        status.as_u16()
+    )
+}
+
+impl From<Closed> for Miss {
+    fn from(closed: Closed) -> Self {
+        let (weight, why) = match closed {
+            Closed::Unreachable(why) => (0, why),
+            Closed::Down(status) => (1, down(status)),
+            Closed::Foreign => (
+                2,
+                "something answered at its address, but not as Tendly does, so no key was sent. Check the address, and what uses that port there.".into(),
+            ),
+            Closed::NoChannel(StatusCode::FORBIDDEN) => (
+                2,
+                "what answers at its address refused the connection (403), so no key was sent. Tendly there may not be set to answer for this address (TENDLY_ALLOWED_ORIGINS), or a proxy in front of it refuses.".into(),
+            ),
+            Closed::NoChannel(status) => (
+                2,
+                format!(
+                    "what answers at its address takes no secure channel ({}), so no key was sent. It is an older Tendly, or something else. Update Tendly there, and check the address.",
+                    status.as_u16()
+                ),
+            ),
+            Closed::Stranger => (
+                3,
+                "what answers at its address does not hold this pairing, so no key was sent. The pairing was removed or made anew there, or another machine has this address now. If the address is right, remove it here and pair again.".into(),
+            ),
+        };
+        Miss { why, weight }
     }
 }
 
@@ -323,9 +375,7 @@ impl Channel {
         let mut noise = noise(hash, true)
             .ok_or_else(|| Closed::Unreachable("its key is not readable".into()))?;
         let address = format!("{}{CHANNEL}", base.trim_end_matches('/')).replacen("http", "ws", 1);
-        let mut request = address
-            .into_client_request()
-            .map_err(|_| Closed::Unproven)?;
+        let mut request = address.into_client_request().map_err(|_| Closed::Foreign)?;
         request
             .headers_mut()
             .insert("x-tendly-client", HeaderValue::from_static("peer"));
@@ -339,31 +389,36 @@ impl Channel {
             Err(tungstenite::Error::Io(_)) => {
                 return Err(Closed::Unreachable(not_connected(base).await));
             }
-            Err(tungstenite::Error::Http(answer)) if answer.status().is_server_error() => {
-                return Err(Closed::Down);
+            Err(tungstenite::Error::Http(answer)) => {
+                let status = answer.status();
+                return Err(if status.is_server_error() {
+                    Closed::Down(status)
+                } else {
+                    Closed::NoChannel(status)
+                });
             }
-            Err(_) => return Err(Closed::Unproven),
+            Err(_) => return Err(Closed::Foreign),
         };
         let mut buffer = vec![0; MESSAGE];
         let length = noise
             .write_message(&[], &mut buffer)
-            .map_err(|_| Closed::Unproven)?;
+            .map_err(|_| Closed::Stranger)?;
         let first = Bytes::copy_from_slice(&buffer[..length]);
         let sent = socket.send(tungstenite::Message::Binary(first)).await;
-        sent.map_err(|_| Closed::Unproven)?;
+        sent.map_err(|_| Closed::Stranger)?;
         let Some(Ok(tungstenite::Message::Binary(answer))) = socket.next().await else {
-            return Err(Closed::Unproven);
+            return Err(Closed::Stranger);
         };
         noise
             .read_message(&answer, &mut buffer)
-            .map_err(|_| Closed::Unproven)?;
+            .map_err(|_| Closed::Stranger)?;
         let at = match socket.get_ref() {
             MaybeTlsStream::Plain(stream) => stream.peer_addr().ok().map(|at| at.ip()),
             _ => None,
         };
         let keys = noise
             .into_stateless_transport_mode()
-            .map_err(|_| Closed::Unproven)?;
+            .map_err(|_| Closed::Stranger)?;
         Ok((Self { keys, socket }, at))
     }
 
@@ -567,8 +622,8 @@ enum Seen {
     Proved,
     /// The older version it is known to be: it answers, without a channel.
     Older,
-    /// Nothing there, or something else.
-    Bad,
+    /// Nothing there, or something else; and why, once that is known.
+    Bad(Option<Miss>),
 }
 
 #[derive(Clone)]
@@ -592,6 +647,8 @@ pub(crate) struct Lines {
     seen: Mutex<HashMap<(Uuid, String), Line>>,
     /// The LAN address each machine was last met at.
     near: Mutex<HashMap<Uuid, IpAddr>>,
+    /// This machine's own, as [`listening_lan`] last had it.
+    own: Mutex<Option<(Instant, Option<String>)>>,
 }
 
 impl Lines {
@@ -605,6 +662,59 @@ impl Lines {
             .lock()
             .expect("peer lines")
             .insert((id, base.to_owned()), Line { seen, at, from });
+    }
+    /// Leave an address alone for a while, keeping why it did not do before.
+    fn put_aside(&self, id: Uuid, base: &str, from: Option<IpAddr>) {
+        let why = match self.get(id, base).map(|line| line.seen) {
+            Some(Seen::Bad(why)) => why,
+            _ => None,
+        };
+        self.set(id, base, Seen::Bad(why), from);
+    }
+    fn failed_just_now(&self, id: Uuid, base: &str) -> bool {
+        self.get(id, base).is_some_and(|line| {
+            matches!(line.seen, Seen::Bad(_)) && line.within(RETRY, local_toward(base))
+        })
+    }
+    /// The LAN addresses of a machine that do not do on this network, and why:
+    /// the ones it was reached at, and one it says it has where that is on a
+    /// network of this machine's own.
+    pub(crate) fn lan_misses(&self, peer: &Peer) -> Vec<(String, String)> {
+        let kept = peer.addresses();
+        let mut found: Vec<(i64, String, String)> = {
+            let seen = self.seen.lock().expect("peer lines");
+            seen.iter()
+                .filter(|((id, base), line)| {
+                    *id == peer.id && lan_ip(base).is_some() && line.from == local_toward(base)
+                })
+                .filter_map(|((_, base), line)| match &line.seen {
+                    Seen::Bad(Some(miss)) => Some((line.at, base.clone(), miss.why.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+        found.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
+        let (mut known, said): (Vec<_>, Vec<_>) = found
+            .into_iter()
+            .map(|(_, base, why)| (base, why))
+            .partition(|(base, _)| kept.contains(base));
+        if known.is_empty() {
+            let near = |base: &str| lan_ip(base).is_some_and(|ip| on_one_lan(&[ip]));
+            known.extend(said.into_iter().find(|(base, _)| near(base)));
+        }
+        known
+    }
+    /// This machine's LAN address as an invite has it, looked up now and then.
+    fn own_guess(&self, security: &crate::security::Security) -> Option<String> {
+        let mut own = self.own.lock().expect("own address");
+        if let Some((at, known)) = &*own
+            && at.elapsed() < OWN_LAN_KEPT
+        {
+            return known.clone();
+        }
+        let found = listening_lan(security);
+        *own = Some((Instant::now(), found.clone()));
+        found
     }
     pub(crate) fn met(&self, id: Uuid, ip: IpAddr) {
         self.near.lock().expect("peers met").insert(id, ip);
@@ -644,7 +754,7 @@ pub(crate) enum Told {
     /// It is not reached at one: it listens on loopback only, or the person
     /// set the address it is reached at.
     Never,
-    /// The two have not met on a LAN, so there is nothing to say.
+    /// It listens beyond loopback and has no LAN address to give.
     Unknown,
 }
 
@@ -672,6 +782,10 @@ pub(crate) fn told(state: &AppState, peer: &Peer) -> Told {
         .chain(peer.lan.as_deref().and_then(lan_ip))
         .chain(peer.url.as_deref().and_then(lan_ip))
         .find_map(|to| own_lan(state, to))
+        // Paired over Tailscale, the two never met on a LAN and may be on one
+        // all the same. It is only a hint: the other keeps it once this
+        // machine has proved itself there.
+        .or_else(|| state.peers.lines().own_guess(&state.security))
         .map_or(Told::Unknown, Told::At)
 }
 
@@ -729,12 +843,12 @@ pub(crate) fn consider(state: &AppState, peer: &Peer, said: &str) {
     let lines = state.peers.lines();
     if lines
         .get(peer.id, &base)
-        .is_some_and(|line| line.within(RETRY, from))
+        .is_some_and(|line| line.within(CLAIM_RETRY, from))
     {
         return;
     }
     // Marked first, so that calls meanwhile do not each try it.
-    lines.set(peer.id, &base, Seen::Bad, from);
+    lines.put_aside(peer.id, &base, from);
     let (state, peer) = (state.clone(), peer.clone());
     tokio::spawn(async move {
         if let Ok(Some(_)) = probe(&state, &peer, &base, PROOF_ONLY).await {
@@ -811,7 +925,7 @@ async fn probe(
     let (seen, outcome) = match ask(state, peer, base, limit).await {
         Ok(Some(channel)) => (Seen::Proved, Ok(Some(channel))),
         Ok(None) => (Seen::Older, Ok(None)),
-        Err(why) => (Seen::Bad, Err(why)),
+        Err(miss) => (Seen::Bad(Some(miss.clone())), Err(miss)),
     };
     state.peers.lines().set(peer.id, base, seen, from);
     outcome
@@ -844,17 +958,13 @@ async fn ask(
             }
             Ok(Some(channel))
         }
-        Err(Closed::Unreachable(why)) => Err(why.into()),
         // Only at the address it was paired with, and only as it said itself
         // that it is older. Not because of how this went.
-        Err(closed @ (Closed::Unproven | Closed::Down)) => {
-            if is_older(state, peer.id, base) {
+        Err(closed) => {
+            if !matches!(closed, Closed::Unreachable(_)) && is_older(state, peer.id, base) {
                 return Ok(None);
             }
-            Err(Miss {
-                why: "what answers at its address did not show that it is the paired machine, so no key was sent. Update Tendly there, or remove it here and pair again.".into(),
-                unproven: matches!(closed, Closed::Unproven),
-            })
+            Err(closed.into())
         }
     }
 }
@@ -878,11 +988,8 @@ pub(crate) struct Walk<'a> {
     left: VecDeque<String>,
     /// Failed a moment ago: tried again only when nothing else is left.
     put_off: VecDeque<String>,
-    pub(crate) why: String,
-    /// Whether one address so far may only be away, and whether one answered
-    /// as something that is not the paired machine.
-    away: bool,
-    unproven: bool,
+    /// Each address that did not do so far, and why, in the order tried.
+    misses: Vec<(String, Miss)>,
 }
 
 impl<'a> Walk<'a> {
@@ -894,9 +1001,7 @@ impl<'a> Walk<'a> {
             left: peer.addresses().into(),
             put_off: VecDeque::new(),
             peer,
-            why: "nothing answered at its address".into(),
-            away: false,
-            unproven: false,
+            misses: Vec::new(),
         }
     }
 
@@ -924,9 +1029,10 @@ impl<'a> Walk<'a> {
                     return Some(route(None));
                 }
                 // No one waits for an address that was not there a moment ago
-                // while there is another: it is looked at alongside.
-                Some(Seen::Bad)
-                    if (recent || plain(&base)) && !self.left.is_empty() && !last_resort =>
+                // while there is another: it is looked at alongside. One that
+                // failed just now itself is none to wait for instead.
+                Some(Seen::Bad(_))
+                    if (recent || plain(&base)) && self.has_better() && !last_resort =>
                 {
                     if !recent {
                         self.look_again(&base, from);
@@ -944,35 +1050,96 @@ impl<'a> Walk<'a> {
             let limit = if others { PROOF } else { PROOF_ONLY };
             match probe(self.state, &self.peer, &base, limit).await {
                 Ok(channel) => return Some(route(channel)),
-                Err(miss) => {
-                    self.why = miss.why;
-                    self.away |= !miss.unproven;
-                    self.unproven |= miss.unproven;
-                }
+                Err(miss) => self.misses.push((base, miss)),
             }
         }
     }
 
-    fn look_again(&self, base: &str, from: Option<IpAddr>) {
+    /// Whether an address is left that has not failed a moment ago.
+    fn has_better(&self) -> bool {
         let lines = self.state.peers.lines();
-        lines.set(self.peer.id, base, Seen::Bad, from);
+        let mut left = self.left.iter();
+        left.any(|base| !lines.failed_just_now(self.peer.id, base))
+    }
+
+    fn look_again(&self, base: &str, from: Option<IpAddr>) {
+        self.state.peers.lines().put_aside(self.peer.id, base, from);
         let (state, peer, base) = (self.state.clone(), self.peer.clone(), base.to_owned());
         tokio::spawn(async move { drop(probe(&state, &peer, &base, PROOF_ONLY).await) });
     }
 
     /// Whether every address answered, and none as the paired machine.
     pub(crate) fn refused(&self) -> bool {
-        self.unproven && !self.away
+        !self.misses.is_empty() && self.misses.iter().all(|(_, miss)| miss.unproven())
     }
 
     /// A call there came to nothing.
     pub(crate) fn failed(&mut self, base: &str, why: String) {
-        self.state
-            .peers
-            .lines()
-            .set(self.peer.id, base, Seen::Bad, local_toward(base));
-        self.away = true;
-        self.why = why;
+        let miss = Miss::from(why);
+        self.state.peers.lines().set(
+            self.peer.id,
+            base,
+            Seen::Bad(Some(miss.clone())),
+            local_toward(base),
+        );
+        self.misses.push((base.to_owned(), miss));
+    }
+
+    /// A call there was answered: what failed there before is over.
+    pub(crate) fn answered(&self, base: &str) {
+        let lines = self.state.peers.lines();
+        let mut seen = lines.seen.lock().expect("peer lines");
+        let key = (self.peer.id, base.to_owned());
+        if seen
+            .get(&key)
+            .is_some_and(|line| matches!(line.seen, Seen::Bad(_)))
+        {
+            seen.remove(&key);
+        }
+    }
+
+    /// The addresses that did not do and why, each once as it last went, the
+    /// one that says most of what is wrong first; of equals, the one that goes
+    /// first.
+    pub(crate) fn misses(self) -> Vec<(String, String)> {
+        let mut told: Vec<(String, Miss)> = Vec::new();
+        for (base, miss) in self.misses {
+            match told.iter_mut().find(|(known, _)| *known == base) {
+                Some(known) => known.1 = miss,
+                None => told.push((base, miss)),
+            }
+        }
+        let order = self.peer.addresses();
+        told.sort_by_key(|(base, miss)| {
+            let place = order.iter().position(|known| known == base);
+            (std::cmp::Reverse(miss.weight), place)
+        });
+        told.into_iter()
+            .map(|(base, miss)| (base, miss.why))
+            .collect()
+    }
+}
+
+/// Whether a network this machine is on itself, no tunnel's or virtual
+/// machine's, has all of these addresses.
+pub(crate) fn on_one_lan(all: &[IpAddr]) -> bool {
+    let networks = sysinfo::Networks::new_with_refreshed_list();
+    networks
+        .iter()
+        .filter(|(name, _)| !is_virtual(name))
+        .flat_map(|(_, network)| network.ip_networks())
+        .any(|own| is_lan(own.addr) && all.iter().all(|ip| within(own.addr, own.prefix, *ip)))
+}
+
+/// Whether `ip` is in the network of `own`, whose first `prefix` bits name it.
+fn within(own: IpAddr, prefix: u8, ip: IpAddr) -> bool {
+    let same = |a: u128, b: u128, bits: u32| {
+        prefix > 0 && u32::from(prefix) <= bits && (a ^ b) >> (bits - u32::from(prefix)) == 0
+    };
+    match (own.to_canonical(), ip.to_canonical()) {
+        (IpAddr::V4(own), IpAddr::V4(ip)) => same(u32::from(own).into(), u32::from(ip).into(), 32),
+        (IpAddr::V6(own), IpAddr::V6(ip)) => same(own.into(), ip.into(), 128),
+        _ => false,
     }
 }
 
@@ -1059,6 +1226,21 @@ mod tests {
         assert_eq!(pick(Some("10.8.0.2")), Some(ip("192.168.0.5")), "a VPN");
         assert_eq!(pick(Some("100.64.0.1")), Some(ip("192.168.0.5")));
         assert_eq!(pick_lan(own[..4].iter().copied(), None), None);
+    }
+
+    #[test]
+    fn a_network_has_the_addresses_its_prefix_names() {
+        let is = |own: &str, prefix, ip: &str| {
+            within(own.parse().unwrap(), prefix, ip.parse().unwrap())
+        };
+        assert!(is("192.168.0.5", 24, "192.168.0.254"));
+        assert!(!is("192.168.0.5", 24, "192.168.1.5"));
+        assert!(is("10.100.5.41", 22, "10.100.7.9"));
+        assert!(is("fd12::5", 64, "fd12::9") && !is("fd12::5", 64, "fd13::9"));
+        assert!(!is("192.168.0.5", 24, "fd12::5"));
+        assert!(!is("192.168.0.5", 0, "8.8.8.8") && !is("192.168.0.5", 64, "192.168.0.5"));
+        assert!(is("192.168.0.5", 32, "192.168.0.5"));
+        assert!(!on_one_lan(&["8.8.8.8".parse().unwrap()]));
     }
 
     #[test]

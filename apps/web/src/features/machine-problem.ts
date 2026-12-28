@@ -9,6 +9,23 @@ import { pairReason } from "./peers";
 type Translate = (source: string, values?: Record<string, string>) => string;
 
 const REASONS: readonly (readonly [RegExp, string])[] = [
+  // An address where something answered and did not prove to be the paired machine (peer_route.rs).
+  [
+    /does not hold this pairing/i,
+    "This address answers, but does not accept this pairing. Either the pairing was removed or made anew there, or another machine has this address now. If the address is right, remove it here and pair again.",
+  ],
+  [
+    /refused the connection \(403\)/i,
+    "This address refused the connection (403). Tendly there may not be set to answer for this address (TENDLY_ALLOWED_ORIGINS), or a proxy in front of it refuses. Check both there.",
+  ],
+  [
+    /takes no secure channel/i,
+    "What answers at this address cannot make a secure connection. It is an older Tendly, or not Tendly at all. Update Tendly there, and check the address.",
+  ],
+  [
+    /not as Tendly does, so no key/i,
+    "Something else answers at this address, not Tendly. Check the address and port, and what uses that port there.",
+  ],
   [
     /paired anew|does not know this run/i,
     "It was paired anew or its data was replaced, so it no longer knows this work.",

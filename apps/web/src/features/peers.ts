@@ -19,14 +19,16 @@ export const GRANT_NOTES: Record<Grant, string> = {
 export interface Peer {
   id: string;
   name: string;
-  /** The address it is reached at just now, or the one it is known by while it is not. */
+  /** The address it is reached at just now; while it is not, the one `problem` is about. */
   url: string | null;
-  /** What that address is; only while it answers, and not from an older server. */
+  /** What that address is; not from an older server. */
   via?: "lan" | "tailnet" | "other" | null;
   /** It said that it listens on loopback only, which is why it is reached over Tailscale. */
   loopback_only?: boolean;
   /** The two share a LAN, but this machine listens on loopback only: Tailscale is the only way back there may be. */
   back_by_tailnet?: boolean;
+  /** Its addresses that did not do, and why: while it is reached another way only a LAN one. Not from an older server. */
+  unused?: { url: string; via?: Peer["via"]; problem: string }[];
   /** What it may do here. */
   grant: Grant;
   /** What it lets this machine do there, as it last said. */
@@ -55,6 +57,9 @@ export function ticketsLine(
   const why = peer.tickets_problem;
   if (why === undefined)
     return peer.online === false ? { ok: false, text: t("Takes no tickets now: it is out of reach") } : undefined;
+  // Said in full where its problem is.
+  if (/ could not be verified: /.test(why) && peer.problem)
+    return { ok: false, text: t("Takes no tickets now: it is out of reach") };
   const old = TOO_OLD.exec(why);
   return {
     ok: false,
@@ -274,6 +279,16 @@ export function routeNotes(peer: Pick<Peer, "loopback_only" | "back_by_tailnet">
     );
   return notes;
 }
+/** The addresses of a machine that did not do, for a line each: a key to translate, the address, and why. */
+export function unusedAddresses(
+  peer: Pick<Peer, "online" | "unused">,
+): { key: string; at: { key: string; host: string }; problem: string }[] {
+  const key = peer.online ? "{address} is not used: {why}" : "Also tried {address}: {why}";
+  return (peer.unused ?? []).flatMap(({ url, via, problem }) => {
+    const at = reachedAt({ url, via });
+    return at ? [{ key, at, problem }] : [];
+  });
+}
 /** What each link of an invite is for, as a key to translate. */
 export const INVITE_LINK_LABELS: Record<InviteLink["kind"], string> = {
   public: "Public address",
@@ -342,6 +357,10 @@ export function pairProblem(message: string): { field?: "address" | "code"; titl
  * machine adds its name to come as "host: …" or "host cannot be reached: …".
  */
 const PAIR_REASONS: [RegExp, string][] = [
+  [
+    /something at its address answered 5\d\d/i,
+    "Something answered at this address with a server error, as a proxy does while Tendly is not running behind it. Start Tendly there, then check again.",
+  ],
   [/invite is not valid/i, "The invite may have expired or been used. Make a new one on the other machine."],
   [/no invite code in it/i, "The link has no invite code in it. Copy the whole link again."],
   [/from different invites/i, "The link and the code are from different invites. Use the ones made together."],

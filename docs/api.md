@@ -562,7 +562,7 @@ Recording that payload requires adding a status line command to the Claude sessi
 ## Paired machines
 
 ```text
-GET    /api/peers                      this machine's name; each paired machine and whether it answers now
+GET    /api/peers                      this machine's name; each paired machine, whether it answers now and at which address (url, via), and the addresses that did not do (unused: [{url,via,problem}])
 POST   /api/peers                      { invite, grant } redeem another machine's invite link
                                        { url, grant, asked } or pair with a machine of the same Tailscale account
 POST   /api/peers/invite               { grant } a one-time invite to this machine, with a link for each of its addresses

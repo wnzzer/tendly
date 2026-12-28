@@ -154,7 +154,10 @@ async fn forward(
             },
         };
         match sent {
-            Ok(answer) => break answer,
+            Ok(answer) => {
+                walk.answered(&route.base);
+                break answer;
+            }
             Err(why) => {
                 walk.failed(&route.base, why);
                 if once {
@@ -201,6 +204,7 @@ async fn tunnel(
         let from = peer_route::network_toward(&route.base);
         match connect(&mut route, rest).await.ok_or_else(refused)? {
             Ok(there) => {
+                walk.answered(&route.base);
                 let lan = route.proved.then_some((route.base, from));
                 return Ok(socket.on_upgrade(move |here| relay(here, there, lan)));
             }

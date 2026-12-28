@@ -3658,6 +3658,18 @@ export const zhCN: Readonly<Record<string, string>> = {
   "It listens on itself only, so the LAN does not reach it.": "它只监听本机，内网连不到。",
   "This machine does not listen on the LAN, so for that one to connect back to it, Tailscale is the only way.":
     "这台机器没有监听内网，对方要连回这台机器，只能经 Tailscale。",
+  "{address} is not used: {why}": "没有走{address}：{why}",
+  "Also tried {address}: {why}": "也试过{address}：{why}",
+  "This address answers, but does not accept this pairing. Either the pairing was removed or made anew there, or another machine has this address now. If the address is right, remove it here and pair again.":
+    "这个地址有回应，但不认本机的配对。可能是那边移除过或重新配对过，也可能这个地址现在是另一台机器。如果地址没错，请在这里移除它，再重新配对。",
+  "This address refused the connection (403). Tendly there may not be set to answer for this address (TENDLY_ALLOWED_ORIGINS), or a proxy in front of it refuses. Check both there.":
+    "这个地址拒绝了连接（403）。可能是那边的 Tendly 没有允许用这个地址访问（TENDLY_ALLOWED_ORIGINS），也可能是前面的代理拒绝了。请在那边检查这两处。",
+  "What answers at this address cannot make a secure connection. It is an older Tendly, or not Tendly at all. Update Tendly there, and check the address.":
+    "这个地址有回应，但不支持加密连接。可能是旧版 Tendly，也可能不是 Tendly。请更新那边的 Tendly，并检查地址。",
+  "Something else answers at this address, not Tendly. Check the address and port, and what uses that port there.":
+    "这个地址上回应的是别的程序，不是 Tendly。请检查地址和端口，以及那边是什么程序占用了这个端口。",
+  "Something answered at this address with a server error, as a proxy does while Tendly is not running behind it. Start Tendly there, then check again.":
+    "这个地址返回了服务器错误（5xx），多半是代理还在、后面的 Tendly 没有运行。请在那边启动 Tendly，然后重新检查。",
   "Invite code": "邀请码",
   "Or type an address there, the part of a link before #, and this code:":
     "也可以在那台机器上填写地址（链接里 # 之前的部分）和邀请码：",

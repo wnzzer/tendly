@@ -20,6 +20,8 @@ import {
   sidebarMachine,
   splitInvite,
   ticketFromHash,
+  ticketsLine,
+  unusedAddresses,
 } from "./peers.ts";
 import { zhCN } from "../i18n/index.ts";
 
@@ -131,6 +133,7 @@ test("a known reason for a failed pairing is said in the page's language, an unk
     "box cannot be reached: nothing answered at its address. Check that Tendly is running there with Remote access on.",
     "box cannot be reached: nothing answered at its address. Check that Tendly is running there and reachable from this network.",
     "box: it answered 404 Not Found; is that Tendly, and up to date?",
+    "box: something at its address answered 502, so Tendly is likely not running behind it. Start Tendly there.",
   ])
     assert.ok(zhCN[pairReason(message)], `not said in Chinese: ${message}`);
   assert.equal(pairReason("box: disk full"), "box: disk full");
@@ -282,4 +285,27 @@ test("why a machine is reached over Tailscale is said only when it is known", ()
   assert.deepEqual(said({ loopback_only: true, back_by_tailnet: false }), ["它只监听本机，内网连不到。"]);
   assert.deepEqual(said({ back_by_tailnet: true }), ["这台机器没有监听内网，对方要连回这台机器，只能经 Tailscale。"]);
   assert.deepEqual(said({}), []);
+});
+
+test("an address that did not do is named with why, whether the machine is reached another way or not", () => {
+  const unused = [{ url: "http://192.168.0.5:28789/", via: "lan", problem: "it did not answer in time" }];
+  const [other] = unusedAddresses({ online: true, unused });
+  assert.deepEqual(other, {
+    key: "{address} is not used: {why}",
+    at: { key: "LAN {host}", host: "192.168.0.5" },
+    problem: "it did not answer in time",
+  });
+  const [tried] = unusedAddresses({ online: false, unused });
+  assert.equal(tried.key, "Also tried {address}: {why}");
+  for (const { key } of [other, tried]) assert.ok(zhCN[key], key);
+  assert.deepEqual(unusedAddresses({ online: true }), [], "an older server says nothing of it");
+});
+
+test("a machine that did not prove itself has that said once, not again for its tickets", () => {
+  const problem = "box cannot be reached: what answers at its address does not hold this pairing";
+  const line = ticketsLine(
+    { online: false, problem, tickets_problem: "box could not be verified: what answers" },
+    t => t,
+  );
+  assert.deepEqual(line, { ok: false, text: "Takes no tickets now: it is out of reach" });
 });
