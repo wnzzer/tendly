@@ -24,6 +24,7 @@ import { DEFAULT_CLIENT, PROVIDER_KINDS, providerLabel } from "../features/clien
 import { firstAppearance } from "./pane-entrance";
 import { draggedTab, insertionIsNoop, tabInsertion } from "../features/tab-drag";
 import { vMenuFit } from "../features/menu-fit";
+import { EASE_OUT, MOTION } from "../features/motion-time";
 const { t } = useI18n();
 
 const props = defineProps<{
@@ -434,7 +435,7 @@ watch(
                 { opacity: 1, transform: "none" },
               ]
             : [{ transform: `translateX(${dx}px)` }, { transform: "none" }],
-          { duration: 200, easing: "cubic-bezier(.16, 1, .3, 1)" },
+          { duration: MOTION.normal, easing: EASE_OUT },
         );
       }
     });
@@ -635,7 +636,7 @@ onBeforeUnmount(() => {
         <div
           v-if="tabDrop && tabDrop.gap"
           class="dock-tab-slot"
-          :style="{ left: tabDrop.left + 'px', width: tabDrop.gap + 'px' }"
+          :style="{ translate: tabDrop.left + 'px', width: tabDrop.gap + 'px' }"
           aria-hidden="true"
         >
           <span>{{ draggedTab?.title }}</span>
@@ -922,16 +923,30 @@ onBeforeUnmount(() => {
 }
 /* The sidebar's mark (SessionBadge); one waiting for you also pulses here. */
 .dock-tab-status.status-badge.waiting {
-  box-shadow: 0 0 0 3px var(--warn-soft);
+  /* Its ring lies under it, on the tab: the tab holds the two together. */
+  isolation: auto;
+}
+.dock-tab:has(> .dock-tab-status.waiting) {
+  isolation: isolate;
+}
+/* 5px round the mark, drawn at 3px until it swells. */
+.dock-tab-status.status-badge.waiting::before {
+  content: "";
+  position: absolute;
+  inset: -5px;
+  z-index: -1;
+  border-radius: 50%;
+  background: var(--warn-soft);
+  transform: scale(0.8);
   animation: attention-pulse 1.6s ease-in-out infinite;
 }
 @keyframes attention-pulse {
   50% {
-    box-shadow: 0 0 0 5px var(--warn-soft);
+    transform: none;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .dock-tab-status.status-badge.waiting {
+  .dock-tab-status.status-badge.waiting::before {
     animation: none;
   }
 }
@@ -967,7 +982,7 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-xs);
   inset: 1px;
   background: transparent;
-  transition: background 0.12s;
+  transition: background var(--duration-fast);
 }
 .dock-separator:hover::after,
 .dock-separator:focus-visible::after {
@@ -1022,14 +1037,15 @@ onBeforeUnmount(() => {
   z-index: 3;
   border-radius: inherit;
   pointer-events: none;
-  animation: dock-locate 1.4s ease-out forwards;
+  box-shadow: inset 0 0 0 3px var(--accent-line);
+  opacity: 0;
+  animation: dock-locate 1.4s ease-out;
 }
+/* It fades and does not thin out: the ring is as large as the pane, and would
+   be painted again every frame. */
 @keyframes dock-locate {
   from {
-    box-shadow: inset 0 0 0 3px var(--accent-line);
-  }
-  to {
-    box-shadow: inset 0 0 0 1px transparent;
+    opacity: 1;
   }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -1356,6 +1372,7 @@ onBeforeUnmount(() => {
   position: absolute;
   top: 4px;
   bottom: 4px;
+  left: 0;
   z-index: 1;
   display: flex;
   align-items: center;
@@ -1370,9 +1387,7 @@ onBeforeUnmount(() => {
   font-weight: 600;
   pointer-events: none;
   animation: dock-slot-in var(--duration-normal) var(--ease-out);
-  transition:
-    left var(--duration-normal) var(--ease-out),
-    width var(--duration-normal) var(--ease-out);
+  transition: translate var(--duration-normal) var(--ease-out);
 }
 .dock-tab-slot span {
   overflow: hidden;

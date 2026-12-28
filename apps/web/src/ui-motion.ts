@@ -11,9 +11,12 @@ import "@fontsource-variable/instrument-sans";
 import "@fontsource-variable/jetbrains-mono";
 import "./features/theme";
 import "./features/appearance";
+import BottomSheet from "./features/BottomSheet.vue";
 import ChatSessionPane from "./features/ChatSessionPane.vue";
 import ContextRing from "./features/ContextRing.vue";
 import HostUsage from "./features/HostUsage.vue";
+import ImageLightbox from "./features/ImageLightbox.vue";
+import { openLightbox } from "./features/image-lightbox";
 import OrchestratorPane from "./features/OrchestratorPane.vue";
 import QuotaMeter from "./features/QuotaMeter.vue";
 import UsagePage from "./features/UsagePage.vue";
@@ -22,7 +25,7 @@ import type { ConversationSnapshot } from "./features/chat-model";
 import type { RequirementView } from "./features/orchestrator";
 import "./styles.css";
 
-type Scene = "tickets" | "usage" | "meters" | "chat";
+type Scene = "tickets" | "usage" | "meters" | "chat" | "covers";
 const query = new URLSearchParams(location.search);
 const scene = (query.get("scene") ?? "tickets") as Scene;
 /** What the panel (or a script) sets while the page runs. */
@@ -234,6 +237,28 @@ const Meters = defineComponent(() => {
     ]);
   };
 });
+/** What lies over the whole page, and a button under it. */
+const Covers = defineComponent(() => {
+  const sheet = ref(false);
+  const count = ref(0);
+  const picture = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200"><rect width="320" height="200" fill="teal"/></svg>')}`;
+  const press = (label: string, run: () => void) =>
+    h("button", { type: "button", class: "secondary-button", onClick: run }, label);
+  return () =>
+    h("div", { class: "motion-meters" }, [
+      h("div", { class: "motion-row" }, [
+        press("打开图片", () => openLightbox(picture, "")),
+        press("打开面板", () => (sheet.value = true)),
+      ]),
+      h("div", { class: "motion-row motion-under" }, [
+        press("下面的按钮", () => count.value++),
+        h("span", `点到 ${count.value} 次`),
+      ]),
+      h(ImageLightbox),
+      sheet.value &&
+        h(BottomSheet, { title: "面板", onClose: () => (sheet.value = false) }, () => h("p", "面板里的内容")),
+    ]);
+});
 const long = scene === "chat" ? snapshot(Number(query.get("turns") ?? 150)) : undefined;
 const chatSession = { ...brain, id: "motion-chat", interaction_mode: "structured", title: "长会话" } as typeof brain;
 if (scene === "chat") Object.assign(backendCapabilities, { structuredChat: true });
@@ -246,14 +271,16 @@ const Scenes = defineComponent(
           ? h(UsagePage, { key: again.value, sessions, workspaces })
           : scene === "meters"
             ? h(Meters)
-            : h(OrchestratorPane, {
-                key: again.value,
-                paneId: "shot",
-                brainSessionId: brain.id,
-                workspaces,
-                sessions,
-                profiles,
-              }),
+            : scene === "covers"
+              ? h(Covers)
+              : h(OrchestratorPane, {
+                  key: again.value,
+                  paneId: "shot",
+                  brainSessionId: brain.id,
+                  workspaces,
+                  sessions,
+                  profiles,
+                }),
     ]),
 );
 /** Something moved on: the bars slide to where they now are. */
@@ -286,7 +313,13 @@ const Panel = defineComponent(() => {
     h("a", { href: `?scene=${to}`, "aria-current": scene === to ? "page" : undefined }, label);
   return () =>
     h("aside", { class: "motion-panel" }, [
-      h("nav", [go("tickets", "多工单页"), go("usage", "用量页"), go("meters", "进度与按钮"), go("chat", "长会话")]),
+      h("nav", [
+        go("tickets", "多工单页"),
+        go("usage", "用量页"),
+        go("meters", "进度与按钮"),
+        go("chat", "长会话"),
+        go("covers", "遮罩"),
+      ]),
       h("div", [
         press("慢速载入", () => set({ delay: shown.value.delay ? 0 : 1500 }), shown.value.delay > 0),
         press("操作失败", () => set({ fail: !shown.value.fail }), shown.value.fail),
@@ -301,6 +334,7 @@ css.textContent = `
 .motion-panel{position:fixed;right:12px;bottom:12px;z-index:99;display:grid;gap:8px;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--ink)}
 .motion-panel>*{display:flex;gap:8px}.motion-panel [aria-current],.motion-panel [aria-pressed=true]{font-weight:700;text-decoration:underline}
 .motion-meters{padding:24px;overflow:auto;display:grid;gap:24px;align-content:start}
+.motion-under{position:fixed;left:24px;bottom:24px}
 .motion-block h3{margin:0 0 12px}.motion-row{display:flex;flex-wrap:wrap;align-items:center;gap:24px}
 .motion-wide,.motion-bones{width:260px}.motion-stages{display:block;width:260px;height:6px;border-radius:9px;background:var(--fill);--stage-delivered:var(--green);--stage-review:var(--amber);--stage-running:var(--accent)}`;
 document.head.append(css);

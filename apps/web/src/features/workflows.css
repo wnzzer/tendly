@@ -70,7 +70,7 @@
   border-radius: var(--radius-md);
   margin: 5px 10px 8px;
   color: var(--faint);
-  transition: border-color var(--duration-fast, 0.12s);
+  transition: border-color var(--duration-fast);
 }
 .file-search:hover {
   border-color: var(--line-strong);
@@ -1722,13 +1722,13 @@
   transform: translateX(100%);
   visibility: hidden;
   transition:
-    transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1),
-    visibility 0s 0.26s;
+    transform var(--duration-normal) var(--ease-out),
+    visibility 0s var(--duration-normal);
 }
 .git-pane.is-phone.show-diff .diff-view {
   transform: none;
   visibility: visible;
-  transition: transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: transform var(--duration-normal) var(--ease-out);
 }
 .git-pane.is-phone .diff-title {
   min-height: 48px;

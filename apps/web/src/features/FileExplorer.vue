@@ -1121,7 +1121,7 @@ defineExpose({ reveal });
   color: var(--faint);
 }
 .tree-disclosure > svg {
-  transition: transform 120ms ease;
+  transition: transform var(--duration-fast);
 }
 .tree-disclosure.expanded > svg {
   transform: rotate(90deg);

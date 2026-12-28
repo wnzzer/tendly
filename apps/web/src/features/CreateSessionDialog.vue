@@ -732,7 +732,7 @@ label > small.form-help {
   display: none;
 }
 .session-more-caret {
-  transition: transform var(--duration-fast, 0.12s);
+  transition: transform var(--duration-fast);
 }
 .session-more[open] > summary .session-more-caret {
   transform: rotate(90deg);

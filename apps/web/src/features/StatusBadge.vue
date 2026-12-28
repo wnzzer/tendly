@@ -132,7 +132,7 @@ const props = defineProps<{ kind: StatusKind; live?: boolean; label?: string; in
   pointer-events: none;
 }
 .live.running::after {
-  animation: status-breathe 1.8s ease-out infinite;
+  animation: status-breathe 2.4s ease-out infinite;
 }
 .live.review {
   --halo: var(--violet);

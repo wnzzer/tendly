@@ -340,7 +340,7 @@ async function prepare(machine: MachineSessions, workspaceId: string) {
   color: var(--faint);
 }
 .other-machine-chevron {
-  transition: transform 120ms ease;
+  transition: transform var(--duration-fast);
 }
 .other-machine-chevron.expanded {
   transform: rotate(90deg);

@@ -945,7 +945,7 @@ const tabs = computed(() => [
 /* While an action runs the controls are disabled; a quick one finishes before
    they fade, so the pane does not blink on every stage, pull or refresh. */
 .git-pane :is(button, textarea, input):disabled {
-  transition: opacity 0.15s ease 0.25s;
+  transition: opacity var(--duration-fast) 0.25s;
 }
 /* The one at work shows it. The others take no press but keep their looks,
    except one that could not be used anyway (`data-off`). */

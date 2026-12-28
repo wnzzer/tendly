@@ -380,7 +380,7 @@ const current = computed(() => props.session.endpoint_profile_id ?? undefined);
 .chat-card-handoff-caret {
   transform: rotate(90deg);
   opacity: 0.55;
-  transition: transform 0.15s;
+  transition: transform var(--duration-fast);
 }
 .chat-card-handoff[open] .chat-card-handoff-caret {
   transform: rotate(-90deg);

@@ -445,7 +445,7 @@ onBeforeUnmount(() => {
   box-shadow:
     var(--shadow-lg),
     inset 0 1px 0 var(--card-highlight);
-  animation: chip-card-in 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+  animation: chip-card-in var(--duration-normal) var(--ease-out);
 }
 @keyframes chip-card-in {
   from {

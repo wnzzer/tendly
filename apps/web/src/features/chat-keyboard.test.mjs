@@ -66,7 +66,9 @@ test("the working indicator actually animates rather than showing three still do
   );
   assert.match(markup, /class="chat-working-letter"\s+aria-hidden="true"/);
   assert.match(source, /\.chat-working-letter\{[^}]*animation:chat-wave var\(--beat\)/);
-  assert.match(/@keyframes chat-wave\{[\s\S]*?\n\}/.exec(source)[0], /color:color-mix\(in srgb,var\(--client-ink/);
+  // The colour is a letter laid over that one, so that nothing is repainted.
+  assert.match(source, /\.chat-working-letter::after\{[^}]*color:color-mix\(in srgb,var\(--client-ink/);
+  assert.match(source, /\.chat-working-letter::after\{[^}]*animation:chat-wave-light var\(--beat\)/);
   // No two keyframes share a name: the later one would silently drive both.
   const names = [...source.matchAll(/@keyframes ([\w-]+)/g)].map(match => match[1]);
   assert.equal(new Set(names).size, names.length, names.join(" "));
@@ -75,7 +77,7 @@ test("the working indicator actually animates rather than showing three still do
   const reduced = /@media\(prefers-reduced-motion:reduce\)\{[^}]*\}[^@]*/.exec(source)[0];
   assert.match(
     reduced,
-    /\.chat-working-mark,\.chat-working-mark\[data-motion="hop"\],\.chat-working-letter\{animation:none\}/,
+    /\.chat-working-mark,\.chat-working-mark\[data-motion="hop"\],\.chat-working-letter,\.chat-working-letter::after\{animation:none\}/,
   );
 });
 

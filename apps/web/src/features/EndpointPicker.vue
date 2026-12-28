@@ -214,7 +214,7 @@ function note(profile: EndpointProfile): string {
 }
 .endpoint-picker-caret {
   flex: none;
-  transition: transform var(--duration-fast, 0.12s);
+  transition: transform var(--duration-fast);
 }
 .endpoint-picker-fold[open] .endpoint-picker-caret {
   transform: rotate(90deg);

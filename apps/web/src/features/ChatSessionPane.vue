@@ -67,6 +67,7 @@ import {
 import ProviderIcon from "./ProviderIcon.vue";
 import ChatReferenceEditor from "./ChatReferenceEditor.vue";
 import { useChipFit } from "./chip-fit";
+import { MOTION } from "./motion-time";
 import { composerDocument, composerMentions, type ComposerReference } from "./composer-references";
 import Icon from "./Icon.vue";
 import RowMenu from "./RowMenu.vue";
@@ -3899,7 +3900,7 @@ function keydown(event: KeyboardEvent) {
                   )
           "
           ><ProviderIcon :provider="session.provider" :size="12" />{{ endpointName }}</span
-        ><Transition name="chat-boot" :duration="240"
+        ><Transition name="chat-boot" :duration="MOTION.normal"
           ><p v-if="booting" class="chat-boot" role="status">
             <span class="chat-boot-bar"><i /></span
             >{{
@@ -4279,6 +4280,7 @@ function keydown(event: KeyboardEvent) {
             :key="index"
             class="chat-working-letter"
             aria-hidden="true"
+            :data-letter="letter"
             :style="{ '--i': index }"
             >{{ letter }}</span
           ></span
@@ -5650,21 +5652,41 @@ function keydown(event: KeyboardEvent) {
    as a narrow band of colour passing through, not letters blinking one by
    one, nor the whole line flashing at once. */
 .chat-working-letter {
+  position: relative;
   display: inline-block;
   color: var(--ink-soft);
   animation: chat-wave var(--beat) ease-in-out infinite;
   animation-delay: calc(var(--beat) * 0.28 + var(--i) * 60ms);
+}
+/* The colour is a second letter over the first, which fades in: a letter that
+   changes colour is painted again every frame, for as long as the turn runs. */
+.chat-working-letter::after {
+  content: attr(data-letter);
+  position: absolute;
+  inset: 0;
+  color: color-mix(in srgb, var(--client-ink, var(--teal)) 78%, var(--ink));
+  opacity: 0;
+  animation: chat-wave-light var(--beat) ease-in-out infinite;
+  animation-delay: inherit;
 }
 @keyframes chat-wave {
   0%,
   16%,
   100% {
     transform: none;
-    color: var(--ink-soft);
   }
   7% {
     transform: translateY(-1.5px);
-    color: color-mix(in srgb, var(--client-ink, var(--teal)) 78%, var(--ink));
+  }
+}
+@keyframes chat-wave-light {
+  0%,
+  16%,
+  100% {
+    opacity: 0;
+  }
+  7% {
+    opacity: 1;
   }
 }
 @keyframes chat-spin {
@@ -5865,6 +5887,10 @@ function keydown(event: KeyboardEvent) {
   transition:
     opacity var(--duration-fast),
     transform var(--duration-fast);
+}
+/* Gone already: what it still covers takes the clicks. */
+.chat-delivery-toast-leave-active {
+  pointer-events: none;
 }
 .chat-delivery-toast-enter-from,
 .chat-delivery-toast-leave-to {
@@ -6280,7 +6306,8 @@ function keydown(event: KeyboardEvent) {
   }
   .chat-working-mark,
   .chat-working-mark[data-motion="hop"],
-  .chat-working-letter {
+  .chat-working-letter,
+  .chat-working-letter::after {
     animation: none;
   }
   .chat-sent-state.is-queued i {
@@ -7078,7 +7105,7 @@ function keydown(event: KeyboardEvent) {
   width: 40%;
   border-radius: var(--radius-xs);
   background: var(--teal);
-  animation: chat-boot-slide 1.25s cubic-bezier(0.45, 0.05, 0.35, 1) infinite;
+  animation: chat-boot-slide 1.6s cubic-bezier(0.45, 0.05, 0.35, 1) infinite;
 }
 @keyframes chat-boot-slide {
   0% {
@@ -7099,13 +7126,32 @@ function keydown(event: KeyboardEvent) {
   border-radius: var(--radius-md);
   font-size: var(--text-xs);
   color: var(--ink-soft);
-  background: linear-gradient(90deg, var(--teal-soft) 0%, var(--surface) 50%, var(--teal-soft) 100%) 0 0/200% 100%;
+  position: relative;
+  isolation: isolate;
+  /* Not `overflow`, which would keep the light from under the dashes; they lie over it. */
+  clip-path: inset(0 round var(--radius-md));
+  border: 1px solid transparent;
+}
+.chat-boot-chip::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
   border: 1px dashed var(--line);
+  border-radius: inherit;
+}
+/* The light is a strip two of its waves long that moves on by one of them. */
+.chat-boot-chip::before {
+  content: "";
+  position: absolute;
+  inset: -1px auto -1px calc(-200% - 1px);
+  z-index: -1;
+  width: 400%;
+  background: linear-gradient(90deg, var(--teal-soft) 0%, var(--surface) 50%, var(--teal-soft) 100%) 0 0/50% 100%;
   animation: chat-shimmer 1.6s linear infinite;
 }
 @keyframes chat-shimmer {
   to {
-    background-position: -200% 0;
+    transform: translateX(50%);
   }
 }
 /* The placeholder chip has no exit on purpose: it holds the place the real
@@ -7113,15 +7159,13 @@ function keydown(event: KeyboardEvent) {
    shimmer, not the fade -- crowded the row and squeezed every chip for a
    moment in a narrow pane. The real chips bring their own entrance. */
 .chat-boot-chip {
-  animation:
-    chat-shimmer 1.6s linear infinite,
-    chat-chip-in 0.24s ease-out both;
+  animation: chat-chip-in var(--duration-normal) var(--ease-out) both;
 }
 .chat-boot-enter-active,
 .chat-boot-leave-active {
   transition:
-    opacity 0.24s ease,
-    transform 0.24s ease;
+    opacity var(--duration-normal) var(--ease-out),
+    transform var(--duration-normal) var(--ease-out);
 }
 .chat-boot-enter-from,
 .chat-boot-leave-to {
@@ -7131,7 +7175,7 @@ function keydown(event: KeyboardEvent) {
 .chat-model,
 .chat-permission,
 .chat-effort {
-  animation: chat-chip-in 0.34s cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
+  animation: chat-chip-in var(--duration-slow) var(--ease-out) backwards;
 }
 .chat-permission {
   animation-delay: 0.06s;
@@ -7149,6 +7193,7 @@ function keydown(event: KeyboardEvent) {
 @media (prefers-reduced-motion: reduce) {
   .chat-boot-bar i,
   .chat-boot-chip,
+  .chat-boot-chip::before,
   .chat-model,
   .chat-permission,
   .chat-effort {
@@ -7269,8 +7314,8 @@ function keydown(event: KeyboardEvent) {
   cursor: pointer;
   font: inherit;
   text-align: left;
-  transition: background 0.18s ease;
-  animation: chat-starter-in 0.42s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  transition: background var(--duration-fast);
+  animation: chat-starter-in var(--duration-slow) var(--ease-out) both;
   animation-delay: var(--starter-delay);
 }
 .chat-starters button:hover {
@@ -7393,7 +7438,7 @@ function keydown(event: KeyboardEvent) {
   border-radius: var(--radius-full);
   background: var(--surface);
   box-shadow: var(--shadow-lg);
-  transition: border-color 0.15s;
+  transition: border-color var(--duration-fast);
 }
 /* The floating session menu sits in the corner when the pane has no tab of its own. */
 .chat-pane:not(.has-tab-menu) .chat-search {
@@ -7796,7 +7841,7 @@ function keydown(event: KeyboardEvent) {
   margin: 0 10px;
   border-radius: var(--radius-xs);
   background: color-mix(in srgb, var(--ink) 9%, transparent);
-  animation: chat-chip-place 0.2s 0.2s both;
+  animation: chat-chip-place var(--duration-normal) 0.2s both;
 }
 @keyframes chat-chip-place {
   from {
@@ -8316,7 +8361,7 @@ function keydown(event: KeyboardEvent) {
   display: flex;
   margin: 0 0 0 -4px;
   opacity: 0.6;
-  transition: opacity 0.15s;
+  transition: opacity var(--duration-fast);
 }
 .chat-message.user .chat-message-actions {
   justify-content: flex-end;

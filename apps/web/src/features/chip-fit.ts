@@ -21,11 +21,45 @@ export const FIT_STEPS = [
   "model",
 ] as const;
 
-/** The fewest steps, in order, after which `fits()` holds; all of them if it never does. */
-export function fitSteps(apply: (steps: string) => void, fits: () => boolean): void {
-  apply("");
-  for (let count = 1; count <= FIT_STEPS.length && !fits(); count++) apply(FIT_STEPS.slice(0, count).join(" "));
+/**
+ * Finds the fewest steps, in order, after which `over()` -- by how many pixels
+ * the content is too wide -- is not above 0; all of them if it always is.
+ *
+ * Trying a step lays the row out again, and a pane that is dragged wider asks
+ * every frame. So it is kept how wide the row has to be for each step that did
+ * not do, and until it is that wide the step is not tried again: `resized`
+ * mostly only looks at the step taken. `content` starts afresh, for when what
+ * the row holds has changed.
+ */
+export function chipFitter(apply: (steps: string) => void, over: () => number) {
+  const needs: number[] = [];
+  let taken = -1;
+  const take = (count: number) => {
+    if (count !== taken) apply(FIT_STEPS.slice(0, count).join(" "));
+    taken = count;
+  };
+  function resized(width: number) {
+    for (let count = 0; ; count++) {
+      if (count < FIT_STEPS.length && needs[count]! > width) continue;
+      take(count);
+      if (count === FIT_STEPS.length) return;
+      const more = over();
+      if (more <= 0) return;
+      // Sizes are read in whole pixels: it may do one pixel sooner.
+      needs[count] = width + Math.max(1, more - 1);
+    }
+  }
+  return {
+    resized,
+    content(width: number) {
+      needs.length = 0;
+      resized(width);
+    },
+  };
 }
+
+/** A row that has kept its width this long is measured afresh, whatever is remembered of it. */
+const SETTLED = 200;
 
 /**
  * Keeps `row`'s `data-fit` right for what its `strip` holds. How wide the
@@ -34,20 +68,26 @@ export function fitSteps(apply: (steps: string) => void, fits: () => boolean): v
  */
 export function useChipFit(row: Ref<HTMLElement | undefined>, strip: Ref<HTMLElement | undefined>): void {
   let resize: ResizeObserver | undefined, content: MutationObserver | undefined;
+  let settle: ReturnType<typeof setTimeout> | undefined;
+  const fitter = chipFitter(
+    steps => (row.value!.dataset.fit = steps),
+    () => strip.value!.scrollWidth - strip.value!.clientWidth,
+  );
+  // The row's width says whether it is on screen: its neighbours can squeeze the strip itself to nothing.
+  const width = () => (strip.value && row.value?.clientWidth) || 0;
   const fit = () => {
-    const host = row.value,
-      box = strip.value;
-    // The row's width says whether it is on screen: its neighbours can squeeze the strip itself to nothing.
-    if (!host?.clientWidth || !box) return;
-    fitSteps(
-      steps => (host.dataset.fit = steps),
-      () => box.scrollWidth <= box.clientWidth,
-    );
+    if (width()) fitter.content(width());
+  };
+  const resized = () => {
+    if (!width()) return;
+    fitter.resized(width());
+    clearTimeout(settle);
+    settle = setTimeout(fit, SETTLED);
   };
   onMounted(() => {
     if (!row.value || typeof ResizeObserver === "undefined") return;
     // The row, not the strip: its width is the pane's, whatever step is chosen.
-    resize = new ResizeObserver(fit);
+    resize = new ResizeObserver(resized);
     resize.observe(row.value);
     content = new MutationObserver(fit);
     content.observe(row.value, {
@@ -60,6 +100,7 @@ export function useChipFit(row: Ref<HTMLElement | undefined>, strip: Ref<HTMLEle
     document.fonts?.addEventListener("loadingdone", fit);
   });
   onBeforeUnmount(() => {
+    clearTimeout(settle);
     resize?.disconnect();
     content?.disconnect();
     document.fonts?.removeEventListener("loadingdone", fit);

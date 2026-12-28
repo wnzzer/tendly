@@ -462,7 +462,6 @@ b {
 .slot-metric.on .status-dot {
   background: var(--focus);
   box-shadow: none;
-  animation: dot-breathe 1.8s ease-out infinite;
 }
 .slot-metric.on b {
   color: var(--ink);
@@ -645,11 +644,6 @@ button.status-item:focus-visible {
   right: 0;
   left: 0;
   z-index: 6;
-}
-@media (prefers-reduced-motion: reduce) {
-  .slot-metric.on .status-dot {
-    animation: none;
-  }
 }
 @media (pointer: coarse), (max-width: 600px) {
   .status-item {

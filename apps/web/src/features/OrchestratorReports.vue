@@ -103,7 +103,7 @@ const openNotice = (notice: { ticketId?: string; requirementId?: string }) => {
 .orch-batch-mark {
   flex: none;
   color: var(--faint);
-  transition: transform var(--duration-fast, 0.12s);
+  transition: transform var(--duration-fast);
 }
 .orch-batch small {
   min-width: 0;

@@ -9,6 +9,17 @@ import { renderToString } from "vue/server-renderer";
 import { styleOf } from "../source-text.mjs";
 
 const dir = new URL("./", import.meta.url);
+/** Transitions that lay the page out on every frame, each with why it is still so. */
+const LAYS_OUT = {
+  // Kept as a width: the fill's gradient and rounded end would stretch with a scale. One bar, laid out on its own.
+  "features/ChatEffortChip.vue": ["width"],
+  // Where a dragged tab would land. The outline's border and radius would stretch with a scale, and nothing else moves.
+  "components/LayoutNode.vue": ["bottom", "left", "right", "top"],
+  // The pairing box opens in place, pushing down what is below it, once per address typed.
+  "features/MachinesPanel.vue": ["column-gap", "grid-template", "height", "padding"],
+};
+const LAYOUT =
+  /^(all|((min|max)-)?(width|height|inline-size|block-size)|(margin|padding|inset)(-.*)?|top|right|bottom|left|border(-.*)?-width|flex(-.*)?|((row|column)-)?gap|grid(-.*)?|font-size|line-height|letter-spacing)$/;
 const read = name => readFile(new URL(name, dir), "utf8");
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 let server;
@@ -219,4 +230,36 @@ test("shared motion moves nothing that lays out or repaints, and reduced motion 
   const reduced = page.match(/@media \(prefers-reduced-motion: reduce\) \{\s*\*[\s\S]*?\n\}/)?.[0] ?? "";
   assert.match(reduced, /animation: none !important/);
   assert.match(reduced, /transition: none !important/);
+});
+
+test("scripts wait as long as the styles move", async () => {
+  const { MOTION, EASE_OUT } = await load("motion-time.ts");
+  const css = await readFile(new URL("../styles.css", dir), "utf8");
+  const token = name => css.match(new RegExp(`--${name}: ([^;]+);`))?.[1];
+  for (const [name, ms] of Object.entries(MOTION)) assert.equal(parseFloat(token(`duration-${name}`)) * 1000, ms, name);
+  assert.equal(token("ease-out"), EASE_OUT);
+});
+
+test("a loop only moves or fades, and nothing new lays the page out on every frame", async () => {
+  const root = new URL("../", dir);
+  const names = (await readdir(root, { recursive: true })).filter(name => /\.(vue|css)$/.test(name));
+  const found = {};
+  for (const name of names) {
+    const css = (await readFile(new URL(name, root), "utf8")).replace(/\/\*[\s\S]*?\*\//g, "");
+    const loops = new Set(
+      [...css.matchAll(/animation:([^;]*\binfinite\b[^;]*);/g)].flatMap(([, value]) => value.match(/[\w-]+/g)),
+    );
+    for (const [, frames, body] of css.matchAll(/@keyframes ([\w-]+) \{([\s\S]*?)\n\}/g))
+      for (const [, property] of body.matchAll(/^\s+([\w-]+):/gm))
+        if (loops.has(frames))
+          assert.match(property, /^(transform|translate|scale|rotate|opacity|animation-.*)$/, `${name}: ${frames}`);
+        else if (frames !== "row-leave") assert.doesNotMatch(property, LAYOUT, `${name}: ${frames}`);
+    for (const [, value] of css.matchAll(/transition(?:-property)?:([^;]+);/g))
+      for (const part of value.split(/,(?![^(]*\))/)) {
+        const property = part.trim().split(/\s+/)[0];
+        if (LAYOUT.test(property)) (found[name] ??= new Set()).add(property);
+      }
+  }
+  const sorted = Object.fromEntries(Object.entries(found).map(([name, properties]) => [name, [...properties].sort()]));
+  assert.deepEqual(sorted, LAYS_OUT);
 });

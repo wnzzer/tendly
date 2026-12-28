@@ -526,7 +526,7 @@ const checkedAt = computed(() =>
   border-radius: var(--radius-md);
   background: var(--line-strong);
   cursor: pointer;
-  transition: background 0.15s;
+  transition: background var(--duration-fast);
 }
 .preference-switch::after {
   content: "";
@@ -538,7 +538,7 @@ const checkedAt = computed(() =>
   border-radius: 50%;
   background: var(--surface);
   box-shadow: var(--shadow-sm);
-  transition: transform 0.15s;
+  transition: transform var(--duration-fast);
 }
 .preference-switch:checked {
   background: var(--teal);
@@ -818,7 +818,7 @@ const checkedAt = computed(() =>
   cursor: pointer;
 }
 .remote-details-toggle svg {
-  transition: transform 0.15s;
+  transition: transform var(--duration-fast);
 }
 .remote-details-toggle svg.open {
   transform: rotate(90deg);

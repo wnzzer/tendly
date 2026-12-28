@@ -214,6 +214,39 @@ test('dragging again and again, and the arrow keys, end at the last choice', asy
   await page.close();
 });
 
+for (const [width, height] of [[1400, 900], [390, 844]])
+  test(`${width} wide: no depth gives the menu anything to scroll sideways to, and the knob lies on its stop`, async () => {
+    const opened = await openSession(), { session } = opened;
+    await browser.api(`/sessions/${session.id}/start`, {});
+    await setLayout(browser.api, opened.layout);
+    const page = await browser.newPage();
+    await page.setViewportSize({ width, height });
+    await page.goto(gateway.base);
+    const { input } = await openChip(page, width < 600 ? '' : opened.pane);
+    await input.focus();
+    await page.keyboard.press('Home');
+    const max = Number(await input.getAttribute('max')), seen = [];
+    for (let stop = 0; stop <= max; stop++) {
+      if (stop) await page.keyboard.press('ArrowRight');
+      assert.equal(await input.inputValue(), `${stop}`);
+      // The ring at the top of its pulse, where it reaches furthest; everything else where it ends up.
+      await input.evaluate(async node => {
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+        for (const item of node.closest('.chat-effort-slider').getAnimations({ subtree: true }))
+          if (item.effect.getComputedTiming().iterations === Infinity) { item.pause(); item.currentTime = item.effect.getComputedTiming().duration / 2; } else item.finish();
+      });
+      seen.push(await input.evaluate(node => {
+        const slider = node.closest('.chat-effort-slider').getBoundingClientRect(), knob = node.parentElement.querySelector('.chat-effort-thumb').getBoundingClientRect();
+        const wider = [];
+        for (let box = node.parentElement; box && box !== document.body; box = box.parentElement) if (/auto|scroll/.test(getComputedStyle(box).overflowX) && box.scrollWidth > box.clientWidth) wider.push(`${box.className}: ${box.scrollWidth} > ${box.clientWidth}`);
+        return { wider, share: (knob.left - slider.left) / (slider.width - knob.height), inside: knob.right <= slider.right + 0.5 };
+      }));
+    }
+    assert.deepEqual(seen.flatMap(at => at.wider), []);
+    seen.forEach((at, stop) => { assert.ok(Math.abs(at.share - stop / max) < 0.02, `stop ${stop}: ${at.share}`); assert.ok(at.inside, `stop ${stop} is on the track`); });
+    await page.close();
+  });
+
 test('a finger drags it too', async () => {
   const opened = await openSession(), { session } = opened;
   await browser.api(`/sessions/${session.id}/start`, {});

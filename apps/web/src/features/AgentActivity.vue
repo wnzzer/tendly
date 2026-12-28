@@ -300,7 +300,7 @@ async function undo(notice: Notice) {
   border-radius: var(--radius-lg);
   background: var(--surface);
   box-shadow: var(--shadow-lg);
-  animation: agent-in 0.22s ease-out;
+  animation: agent-in var(--duration-normal) var(--ease-out);
 }
 .agent-request > header {
   display: flex;
@@ -400,7 +400,7 @@ async function undo(notice: Notice) {
   color: var(--accent-ink);
   font-size: var(--text-sm);
   box-shadow: var(--shadow-lg);
-  animation: agent-in 0.22s ease-out;
+  animation: agent-in var(--duration-normal) var(--ease-out);
 }
 .agent-notice > svg {
   flex: none;
