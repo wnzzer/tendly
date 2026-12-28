@@ -45,6 +45,7 @@ mod restart;
 pub(crate) mod routing;
 mod socket;
 mod speed;
+pub(crate) use speed::fast_unsent;
 mod supervisor;
 #[cfg(test)]
 mod tests;

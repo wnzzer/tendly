@@ -51,7 +51,7 @@ pub(crate) fn normalize_event(mut value: Value) -> Option<Value> {
             "turn",
             "message_id",
         ],
-        "error" => &["type", "message"],
+        "error" => &["type", "message", "codex_speed"],
         "exit" => &["type"],
         _ => return None,
     };
@@ -249,7 +249,21 @@ pub(crate) fn normalize_event(mut value: Value) -> Option<Value> {
                     })
                 })
         }
-        "error" => text("message"),
+        "error" => {
+            text("message")
+                // Why a turn Fast was chosen for ran as Standard.
+                && object.get("codex_speed").is_none_or(|record| {
+                    record["sent"] == "standard"
+                        && serde_json::from_value::<crate::codex_chat::Unsent>(record["reason"].clone())
+                            .is_ok()
+                        && record.as_object().is_some_and(|record| {
+                            record.iter().all(|(key, value)| {
+                                matches!(key.as_str(), "sent" | "reason" | "model" | "client")
+                                    && value.as_str().is_some_and(|value| value.len() <= 200)
+                            })
+                        })
+                })
+        }
         "exit" | "cleared" => true,
         _ => false,
     };

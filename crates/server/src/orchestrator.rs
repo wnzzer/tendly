@@ -930,6 +930,37 @@ async fn check_machine(
     hosts[&id].check(ticket)
 }
 
+/// Puts a ticket back to Standard where its machine refuses the Fast it had
+/// before, which nobody asked for again: as on an endpoint of this machine.
+async fn settle_fast(
+    state: &AppState,
+    ticket: &mut Ticket,
+    hosts: &mut Hosts,
+) -> Result<(), ApiError> {
+    let Some(id) = ticket.machine.filter(|_| ticket.codex_fast) else {
+        return Ok(());
+    };
+    if let std::collections::hash_map::Entry::Vacant(entry) = hosts.entry(id) {
+        entry.insert(Box::pin(crate::peers::ticket_host(state, id)).await?);
+    }
+    ticket.codex_fast = hosts[&id].fast_refusal(ticket).is_none();
+    Ok(())
+}
+
+/// What to say of a ticket that lost its Fast without anyone choosing Standard.
+fn fast_note(before: &Ticket, after: &Ticket, asked: Option<bool>) -> Option<&'static str> {
+    if asked.is_some() || !before.codex_fast || after.codex_fast {
+        return None;
+    }
+    let same = (before.provider, before.endpoint_id, before.machine)
+        == (after.provider, after.endpoint_id, after.machine);
+    Some(if same {
+        "Fast was turned off: it would not be sent for this model, which has no Fast on this endpoint or is unknown to Codex. The ticket now uses Standard."
+    } else {
+        "Fast was turned off: it does not carry over to another endpoint. The ticket now uses Standard; set codex_fast to true to choose it there."
+    })
+}
+
 /// A ticket as asked for, checked against its endpoint and repository, which
 /// may take a while: call it without [`CHANGES`]. [`place_ticket`] then puts it
 /// in a requirement. With it, what could not be checked on another machine.
@@ -1865,6 +1896,21 @@ fn ticket_summary(
     row
 }
 
+/// `codex_fast_unsent` on a ticket whose worker's last turn was Standard
+/// though Fast is chosen for it, for the coordinator that sees no chat.
+async fn note_fast_unsent(
+    state: &AppState,
+    ticket: &Ticket,
+    row: &mut Value,
+) -> Result<(), ApiError> {
+    if let Some(session) = ticket.session_id.filter(|_| ticket.codex_fast)
+        && let Some(unsent) = crate::conversations::fast_unsent(state, session).await?
+    {
+        row["codex_fast_unsent"] = unsent;
+    }
+    Ok(())
+}
+
 async fn latest_ticket_report(
     state: &AppState,
     ticket: &Ticket,
@@ -1947,6 +1993,7 @@ async fn brain_list(
             let report = latest_ticket_report(state, ticket).await?;
             let next = json!({ "action": "get", "requirement_id": id, "offset": row["tickets"].as_array().unwrap().len() });
             let mut summary = ticket_summary(state, ticket, report.as_ref(), &targets);
+            note_fast_unsent(state, ticket, &mut summary).await?;
             if let Some(remote) = crate::remote_dispatch::brief(state, ticket).await? {
                 summary["remote"] = remote;
             }
@@ -2012,6 +2059,7 @@ async fn brain_ticket_summary(
         row["truncated"] = json!(true);
         row["details"] = json!({ "action": "get", "ticket_id": ticket.id, "fields": ["details"] });
     }
+    note_fast_unsent(state, ticket, &mut row).await?;
     if let Some(remote) = crate::remote_dispatch::brief(state, ticket).await? {
         row["remote"] = remote;
     }
@@ -2094,6 +2142,7 @@ async fn brain_get(
                 DetailField::Details => {
                     if let Some(ticket) = selected {
                         view["ticket"] = ticket_view(state, ticket, &keys, &targets);
+                        note_fast_unsent(state, ticket, &mut view["ticket"]).await?;
                         if let Some(remote) = crate::remote_dispatch::details(state, ticket).await?
                         {
                             view["ticket"]["remote"] = remote;
@@ -2282,6 +2331,7 @@ async fn brain_call(
                 crate::scheduler::PAUSED_START
             )));
         }
+        let asked = to.codex_fast;
         let unchecked = check_elsewhere(state, &ticket, &mut to).await?;
         let restarted = restart(state, ticket_id, to, "brain", RestartMode::Manual).await?;
         let mut answer = json!({
@@ -2291,6 +2341,9 @@ async fn brain_call(
             "model": restarted.model, "effort": restarted.effort, "codex_fast": restarted.codex_fast, "stage": restarted.stage,
             "warning": crate::quota_reserve::ticket_warning(state, &restarted).await,
         });
+        if let Some(note) = fast_note(&ticket, &restarted, asked) {
+            answer["codex_fast_note"] = json!(note);
+        }
         if let Some(note) =
             crate::remote_dispatch::restarted_note(state, &ticket, &restarted).await?
         {
@@ -2396,14 +2449,19 @@ async fn brain_call(
         Call::Update { ticket_id, changes } => {
             let ticket = ticket_record(state, ticket_id).await?;
             owned(state, brain, ticket.requirement_id).await?;
+            let asked = changes.codex_fast;
             let (updated, unchecked) = update(state, brain, ticket_id, changes).await?;
             let warning = match unchecked {
                 Some(unchecked) => Some(unchecked),
                 None => crate::quota_reserve::ticket_warning(state, &updated).await,
             };
-            return Ok(
-                json!({ "updated": updated.id, "stage": updated.stage, "warning": warning }),
-            );
+            let mut answer =
+                json!({ "updated": updated.id, "stage": updated.stage, "warning": warning });
+            if let Some(note) = fast_note(&ticket, &updated, asked) {
+                answer["codex_fast"] = json!(updated.codex_fast);
+                answer["codex_fast_note"] = json!(note);
+            }
+            return Ok(answer);
         }
         _ => {}
     }
@@ -2800,7 +2858,11 @@ async fn revise(
     }
     machine_change(&before, &ticket)?;
     let unchecked = if executor_asked || executor_named {
-        check_machine(state, &ticket, &mut Hosts::new()).await?
+        let mut hosts = Hosts::new();
+        if changes.codex_fast.is_none() {
+            settle_fast(state, &mut ticket, &mut hosts).await?;
+        }
+        check_machine(state, &ticket, &mut hosts).await?
     } else {
         None
     };
@@ -3566,10 +3628,11 @@ async fn set_executor(
     Path(id): Path<TicketId>,
     Json(input): Json<ExecutorInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let (_change, _, (ticket, unchecked)) = lock_unmoved(&state, id, |ticket| {
+    let (_change, before, (ticket, unchecked)) = lock_unmoved(&state, id, |ticket| {
         with_executor(&state, ticket, input.clone())
     })
     .await?;
+    let fast_note = fast_note(&before, &ticket, input.codex_fast);
     let requirement = ticket.requirement_id;
     db(&state, move |store| store.update_ticket(&ticket)).await?;
     crate::scheduler::wake();
@@ -3577,6 +3640,9 @@ async fn set_executor(
     let mut view = person_view(&state, &requirement, &tickets).await?;
     if let Some(unchecked) = unchecked {
         view["warning"] = json!(unchecked);
+    }
+    if let Some(note) = fast_note {
+        view["codex_fast_note"] = json!(note);
     }
     Ok(Json(view))
 }
@@ -3607,7 +3673,11 @@ async fn with_executor(
         ticket.provider = provider;
         ticket.endpoint_id = input.endpoint_id;
         ticket.updated_at = chrono::Utc::now();
-        let unchecked = check_machine(state, &ticket, &mut Hosts::new()).await?;
+        let mut hosts = Hosts::new();
+        if input.codex_fast.is_none() {
+            settle_fast(state, &mut ticket, &mut hosts).await?;
+        }
+        let unchecked = check_machine(state, &ticket, &mut hosts).await?;
         return Ok((ticket, unchecked));
     }
     let profile = check_endpoint(
@@ -3709,8 +3779,13 @@ async fn check_elsewhere(
         return Ok(None);
     };
     to.machine = Some(machine.to_string());
-    let next = moved_to(ticket, to, machine)?;
-    check_machine(state, &next, &mut Hosts::new()).await
+    let mut next = moved_to(ticket, to, machine)?;
+    let mut hosts = Hosts::new();
+    if to.codex_fast.is_none() {
+        settle_fast(state, &mut next, &mut hosts).await?;
+        to.codex_fast = Some(next.codex_fast);
+    }
+    check_machine(state, &next, &mut hosts).await
 }
 
 /// Tickets being restarted now: one restart of a ticket at a time.
@@ -4400,12 +4475,16 @@ async fn restart_route(
             .unwrap_or_default()
     };
     let was = ticket_record(&state, id).await?;
+    let asked = to.codex_fast;
     let unchecked = check_elsewhere(&state, &was, &mut to).await?;
     let ticket = restart(&state, id, to, "person", RestartMode::Manual).await?;
     let (requirement, tickets) = load(&state, ticket.requirement_id).await?;
     let mut view = person_view(&state, &requirement, &tickets).await?;
     if let Some(note) = crate::remote_dispatch::restarted_note(&state, &was, &ticket).await? {
         view["restart"] = json!({ "note": note, "warning": unchecked });
+    }
+    if let Some(note) = fast_note(&was, &ticket, asked) {
+        view["codex_fast_note"] = json!(note);
     }
     Ok(Json(view))
 }

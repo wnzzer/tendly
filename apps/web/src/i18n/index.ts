@@ -1932,9 +1932,26 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Fast unavailable": "Fast 不可用",
   "Next turn · Fast": "下一轮 · Fast",
   "Next turn · Standard": "下一轮 · Standard",
-  "Fast unavailable for this client or model. Using Standard.": "当前客户端或模型未提供 Fast，使用 Standard。",
-  "Codex does not know this model, so Fast would not be sent. Using Standard.":
-    "Codex 不认识这个模型，Fast 不会发出，使用 Standard。",
+  "Fast unavailable for this client or model.": "当前客户端或模型未提供 Fast。",
+  "Codex does not know this model, so Fast would not be sent.": "Codex 不认识这个模型，Fast 不会发出。",
+  "This endpoint's model list could not be read, so Fast would not be sent.":
+    "读不到这个接口的模型列表，Fast 不会发出。",
+  "Using Standard.": "使用 Standard。",
+  "The next turn uses Standard.": "下一轮使用 Standard。",
+  "The last turn used Standard; Fast was not sent.": "上轮使用 Standard，Fast 没有发出。",
+  "Fast was turned off: this model cannot use it.": "已从 Fast 切回 Standard：这个模型不能用 Fast。",
+  "This model does not offer Fast, so Fast was turned off. The next turn uses Standard.":
+    "这个模型未提供 Fast，已切回 Standard，下一轮使用 Standard。",
+  "Codex does not know this model, so Fast was turned off. The next turn uses Standard.":
+    "Codex 不认识这个模型，已从 Fast 切回 Standard，下一轮使用 Standard。",
+  "Codex has no Fast for this model, so Fast was not sent. This turn uses Standard.":
+    "Codex 对这个模型没有 Fast，Fast 没有发出，本轮使用 Standard。",
+  "The endpoint does not offer Fast for this model, so Fast was not sent. This turn uses Standard.":
+    "接口对这个模型未提供 Fast，Fast 没有发出，本轮使用 Standard。",
+  "The endpoint's model list could not be read, so Fast was not sent. This turn uses Standard.":
+    "读不到接口的模型列表，Fast 没有发出，本轮使用 Standard。",
+  "The endpoint's model list could not be read, so Fast would not be sent. Choose Standard, or try again.":
+    "读不到接口的模型列表，Fast 不会发出。请选择 Standard，或稍后重试。",
   "Codex does not know this model, so Fast would not be sent. Choose Standard.":
     "Codex 不认识这个模型，Fast 不会发出，请选择 Standard。",
   "Codex does not know this model, so Fast was not sent. This turn uses Standard.":

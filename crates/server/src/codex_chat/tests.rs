@@ -465,12 +465,17 @@ fn codex_fast_requires_a_verified_protocol_and_the_selected_models_priority_tier
     }));
 }
 
-/// A client whose list is Codex's own, on an endpoint that says `others` of
-/// every model but `no-fast`.
-fn on_an_endpoint(
-    others: crate::ticket_models::FastTier,
+/// A client whose list is Codex's own, on an endpoint that lists `no-fast` with
+/// tiers but no Fast, and says nothing of any other model.
+fn on_an_endpoint() -> (Codex, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+    let silent = json!({"data": [{"id": "gpt-6.3-astra"}, {"id": "no-fast", "serviceTiers": []}]});
+    on_an_endpoint_listing(Some(silent))
+}
+
+fn on_an_endpoint_listing(
+    rows: Option<Value>,
 ) -> (Codex, tokio::sync::mpsc::UnboundedReceiver<Value>) {
-    use crate::ticket_models::{EndpointFast, FastTier};
+    use crate::ticket_models::EndpointFast;
     let (mut codex, events) = in_a_turn();
     codex.per_turn_speed = true;
     codex.models = codex_models(&json!({"data":[
@@ -482,7 +487,7 @@ fn on_an_endpoint(
         .speed
         .lock()
         .unwrap()
-        .set_endpoint(EndpointFast::fixture(&[("no-fast", FastTier::No)], others));
+        .set_endpoint(EndpointFast::fixture(rows));
     codex.core.turns[0].extra.fast = true;
     (codex, events)
 }
@@ -495,7 +500,7 @@ fn said(events: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) -> String {
 
 #[test]
 fn codex_fast_on_an_api_endpoint_is_sent_for_the_models_codex_knows() {
-    let (mut codex, mut events) = on_an_endpoint(crate::ticket_models::FastTier::Unstated);
+    let (mut codex, mut events) = on_an_endpoint();
     // What 0.179 puts in the request, by the model's name.
     for (model, sent, unknown) in [
         ("gpt-6.3-astra", true, false),
@@ -527,7 +532,7 @@ fn codex_fast_on_an_api_endpoint_is_sent_for_the_models_codex_knows() {
 
 #[test]
 fn codex_fast_of_an_account_goes_by_its_own_list_alone() {
-    let (mut codex, _events) = on_an_endpoint(crate::ticket_models::FastTier::Offered);
+    let (mut codex, _events) = on_an_endpoint();
     codex.speed.lock().unwrap().endpoint = None;
     for (model, supported) in [
         ("gpt-6.3-astra", true),
@@ -543,8 +548,75 @@ fn codex_fast_of_an_account_goes_by_its_own_list_alone() {
 }
 
 #[test]
+fn codex_fast_follows_the_endpoints_list_as_it_is_now() {
+    let row = |tiers: Value| json!({"data": [{"id": "gpt-6.3-astra", "service_tiers": tiers}]});
+    let fast = json!([{"id": "priority", "name": "Fast"}]);
+    let (mut codex, mut events) = on_an_endpoint_listing(Some(row(fast.clone())));
+    codex.default_model = Some("gpt-6.3-astra".into());
+    codex.update_speed_support();
+    // The list is read again between turns, and nobody opens the control.
+    for (tiers, sent) in [
+        (fast.clone(), "priority"),
+        (json!([]), "default"),
+        (json!([{"id": "flex", "name": "Flex"}]), "default"),
+        (fast, "priority"),
+    ] {
+        let endpoint = codex.speed.lock().unwrap().endpoint.clone().unwrap();
+        endpoint.list(row(tiers.clone()));
+        let mut params = Map::new();
+        codex.turn_speed(0, &mut params);
+        assert_eq!(params["serviceTierForTurn"], sent, "{tiers}");
+        let record = std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|event| event.get("codex_speed").cloned());
+        assert_eq!(record.is_some(), sent == "default", "{tiers}");
+        if let Some(record) = record {
+            assert_eq!(record["reason"], "endpoint_no_fast");
+            assert_eq!(record["model"], "gpt-6.3-astra");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_fast_turn_waits_for_a_list_not_read_yet() {
+    for answered in [true, false] {
+        let (mut codex, mut events) = on_an_endpoint_listing(None);
+        let (sender, mut inputs) = tokio::sync::mpsc::unbounded_channel();
+        codex.core.inputs = sender;
+        codex.default_model = Some("gpt-6.3-astra".into());
+        codex.update_speed_support();
+        let endpoint = codex.speed.lock().unwrap().endpoint.clone().unwrap();
+        codex.ask = Some(std::sync::Arc::new(move || {
+            let endpoint = endpoint.clone();
+            Box::pin(async move {
+                if answered {
+                    endpoint.list(json!({"data": [{"id": "gpt-6.3-astra"}]}));
+                }
+            })
+        }));
+        assert!(codex.waits_for_endpoint(0) && codex.waits_for_endpoint(0));
+        let crate::native_chat::Input::Speed(turn) = inputs.recv().await.unwrap() else {
+            panic!("the endpoint was not asked");
+        };
+        codex.endpoint_answered(turn);
+        assert!(!codex.waits_for_endpoint(0), "asked once a turn");
+        assert!(inputs.try_recv().is_err());
+        let mut params = Map::new();
+        codex.turn_speed(0, &mut params);
+        let tier = if answered { "priority" } else { "default" };
+        assert_eq!(params["serviceTierForTurn"], tier);
+        assert_eq!(said(&mut events).contains("could not be read"), !answered);
+        assert_eq!(codex.speed.lock().unwrap().unread, !answered);
+    }
+    // Standard waits for nothing.
+    let (mut codex, _events) = on_an_endpoint_listing(None);
+    codex.core.turns[0].extra.fast = false;
+    codex.update_speed_support();
+    assert!(!codex.waits_for_endpoint(0));
+}
+
+#[test]
 fn a_refused_codex_fast_is_named_and_the_next_standard_turn_leaves_it_out() {
-    let (mut codex, mut events) = on_an_endpoint(crate::ticket_models::FastTier::Unstated);
+    let (mut codex, mut events) = on_an_endpoint();
     codex.default_model = Some("gpt-6.3-astra".into());
     codex.update_speed_support();
     codex.turn_speed(0, &mut Map::new());

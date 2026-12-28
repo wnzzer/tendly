@@ -1384,27 +1384,48 @@ impl TicketHost {
                     .map_or_else(String::new, |error| format!(". {error}")),
             )));
         }
-        let model = ticket
+        match self.fast_refusal(ticket) {
+            Some(why) => Err(ApiError::bad(why)),
+            None => Ok(None),
+        }
+    }
+
+    /// Why this ticket's Fast would not be sent there; none for Standard, and
+    /// where that machine or its endpoint is not known.
+    pub(crate) fn fast_refusal(&self, ticket: &tendly_domain::Ticket) -> Option<&'static str> {
+        use crate::ticket_models::FastTier;
+        let endpoint = self.endpoints.as_ref().ok()?.iter().find(|endpoint| {
+            ticket
+                .endpoint_id
+                .is_some_and(|id| endpoint["id"] == json!(id))
+        })?;
+        let row = ticket
             .model
             .as_deref()
-            .or(endpoint["default_model"].as_str());
+            .or(endpoint["default_model"].as_str())
+            .and_then(|model| {
+                endpoint["models"]
+                    .as_array()?
+                    .iter()
+                    .find(|entry| entry["id"] == model)
+            });
         // An older machine never says `codex_fast_unstated`, and would refuse
         // the ticket itself.
-        let fast = model.and_then(find).map_or_else(
+        let fast = row.map_or_else(
             || endpoint["codex_fast_unstated"] == true,
             |entry| entry["codex_fast"] == true || entry["codex_fast_unstated"] == true,
         );
-        if ticket.codex_fast && !fast {
-            let unknown = model
-                .and_then(find)
-                .is_some_and(|entry| entry["codex_fast_unknown"] == true);
-            return Err(ApiError::bad(if unknown {
-                crate::ticket_models::UNKNOWN_MODEL
-            } else {
-                "This endpoint and model do not advertise Codex Fast. Choose Standard."
-            }));
+        if !ticket.codex_fast || fast {
+            return None;
         }
-        Ok(None)
+        let tier = if row.is_some_and(|entry| entry["codex_fast_unknown"] == true) {
+            FastTier::Unknown
+        } else if endpoint["codex_fast_unread"] == true {
+            FastTier::Unread
+        } else {
+            FastTier::No
+        };
+        Some(tier.refusal())
     }
 }
 
@@ -2718,6 +2739,9 @@ mod tests {
             endpoints: Ok(vec![silent.clone()]),
         };
         let strange = ticket(json!({ "model": "strange", "codex_fast": true }));
+        assert!(host.fast_refusal(&strange).is_some());
+        let standard = ticket(json!({ "model": "strange" }));
+        assert!(host.fast_refusal(&standard).is_none());
         assert_eq!(
             host.check(&strange).unwrap_err().message,
             crate::ticket_models::UNKNOWN_MODEL

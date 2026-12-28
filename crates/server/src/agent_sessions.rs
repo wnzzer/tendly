@@ -315,6 +315,9 @@ async fn summary(
         "activity": activity(state, session.id),
         "last_turn": turn,
     });
+    if let Some(unsent) = crate::conversations::fast_unsent(state, session.id).await? {
+        result["codex_fast_unsent"] = unsent;
+    }
     if arguments["full_reply"] != true
         && let Some(reply) = &mut reply
     {

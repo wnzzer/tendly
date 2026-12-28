@@ -1,14 +1,15 @@
 // All processes, ports, client logs and accounts belong to this test.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { openBrowser, paneFor, setLayout, startGateway, until } from './harness.mjs';
 
-async function setup(t) {
-  const gateway = await startGateway({ env: () => ({ TENDLY_SECRET_OWN: 'fixture-only' }) });
+async function setup(t, env = {}) {
+  const gateway = await startGateway({ env: () => ({ TENDLY_SECRET_OWN: 'fixture-only', ...env }) });
   t.after(() => gateway.stop());
   const browser = await openBrowser(gateway);
   t.after(() => browser.close());
@@ -29,7 +30,7 @@ async function setup(t) {
     return page;
   };
   const board = id => pageFor({ type: 'pane', id: 'orchestrator', kind: 'orchestrator', title: 'Super agent', metadata: { brain_session_id: id } });
-  return { api, workspace, codex, profile, say, speed, log, pageFor, board, browser };
+  return { api, workspace, codex, profile, say, speed, log, pageFor, board, browser, gateway };
 }
 const choice = (control, fast) => control.getByRole('button', { name: fast ? 'Fast' : 'Standard', exact: true });
 const selected = (control, fast) => until(async () => (await choice(control, fast).getAttribute('aria-pressed')) === 'true');
@@ -219,7 +220,7 @@ test('a ticket on an API endpoint silent on Fast can be given it, and starts wit
     await page.locator('#td-configuration .chat-model').getByText(name, { exact: true }).last().click();
   };
   await pickModel('private-model');
-  await editor.getByText('Codex 不认识这个模型，Fast 不会发出，使用 Standard。').waitFor();
+  await editor.getByText(/Codex 不认识这个模型，Fast 不会发出。/).waitFor();
   assert.ok(await choice(editor, true).isDisabled());
   await shot(page, 'unknown-ticket');
   await pickModel('gpt-fixture');
@@ -263,7 +264,7 @@ test('an API endpoint silent on Fast leaves it to the person, and one that rules
   const other = await pageFor(paneFor('unknown', unknown));
   const stopped = other.locator('.chat-speed');
   await stopped.locator('summary').click();
-  await stopped.getByText('Codex 不认识这个模型，Fast 不会发出，使用 Standard。').waitFor();
+  await stopped.getByText(/Codex 不认识这个模型，Fast 不会发出。/).waitFor();
   assert.ok(await choice(stopped, true).isDisabled());
   await selected(stopped, false);
   assert.equal((await speed(unknown.id)).unknown_model, true);
@@ -280,5 +281,217 @@ test('an API endpoint silent on Fast leaves it to the person, and one that rules
   await model('private-model', /Codex 不认识这个模型/);
   await model('gpt-plain', /未提供 Fast/);
   assert.deepEqual(await page.locator('.chat-failure').allInnerTexts(), []);
+  assert.deepEqual(browser.errors, []);
+});
+
+/** An endpoint of one's own whose list a test changes: what it lists, how long it takes, whether it answers. */
+async function changing(t, api, more = {}) {
+  const endpoint = { data: [
+    { id: 'gpt-fixture', object: 'model' },
+    { id: 'gpt-fixture-none', serviceTiers: [] },
+    { id: 'gpt-fixture-flex', service_tiers: [{ id: 'flex', name: 'Flex' }] },
+    { id: 'private-model', object: 'model' },
+  ], delay: 0, down: false };
+  const server = createServer((_, response) => setTimeout(() => {
+    if (endpoint.down) return response.writeHead(500).end('{}');
+    response.setHeader('content-type', 'application/json').end(JSON.stringify({ object: 'list', data: endpoint.data }));
+  }, endpoint.delay));
+  await new Promise(done => server.listen(0, '127.0.0.1', done));
+  t.after(() => server.close());
+  endpoint.profile = await api('/endpoint-profiles', { provider: 'codex', name: 'Own endpoint', endpoint_url: `http://127.0.0.1:${server.address().port}/v1`, secret_ref: 'env:TENDLY_SECRET_OWN', model: 'gpt-fixture', ...more });
+  return endpoint;
+}
+/** Turns sent and waited for without reading the speed control, which must not matter to them. */
+function turns({ api, workspace, say, log, speed }) {
+  const sent = async () => (await log()).filter(f => f.method === 'turn/start').map(f => f.params.serviceTierForTurn);
+  const events = async id => (await api(`/sessions/${id}/conversation`)).events;
+  const ended = async id => (await events(id)).filter(e => e.type === 'turn' && e.status !== 'running').length;
+  return {
+    sent, events,
+    async chat(profile, more = {}) {
+      const chat = await api('/workspaces/' + workspace.id + '/sessions', { provider: 'codex', interaction_mode: 'structured', title: 'Own', endpoint_profile_id: profile.id, ...more });
+      await this.choose(chat.id);
+      return chat;
+    },
+    async choose(id) {
+      const { configuration_revision } = await speed(id);
+      assert.equal((await api(`/sessions/${id}/conversation/speed`, { fast: true, configuration_revision }, 'PUT')).fast, true);
+    },
+    /** Sends one message, and answers the tier its turn asked for. */
+    async turn(id, text) {
+      const before = await ended(id);
+      await say(id, text);
+      await until(async () => await ended(id) > before, 25000, text);
+      return (await sent()).at(-1);
+    },
+    said: async id => (await events(id)).filter(e => e.type === 'error').map(e => e.message).join('\n'),
+  };
+}
+/** A ticket planned by a Claude Code brain, and that brain's tool calls. */
+async function planned(all, ticket) {
+  const { api, profile, say, browser } = all;
+  const claude = await profile('claude_code', 'Planner');
+  await browser.context.route('**/api/endpoint-profiles/' + claude.id + '/models', route => route.fulfill({ json: { models: [] } }));
+  const brain = await api('/orchestrator/brains', { provider: 'claude_code', endpoint_profile_id: claude.id });
+  const replies = async () => (await api(`/sessions/${brain.id}/conversation`)).events.filter(e => e.role === 'assistant' && e.text?.startsWith('tendly-call: ')).map(e => e.text);
+  const call = async (name, args) => {
+    const before = (await replies()).length;
+    await until(async () => (await api(`/sessions/${brain.id}/conversation`)).events.findLast(e => e.type === 'turn')?.status !== 'running');
+    await say(brain.id, 'tendly-call ' + JSON.stringify({ name, arguments: args }));
+    await until(async () => (await replies()).length > before, 25000, args.action);
+    return (await replies()).at(-1);
+  };
+  await call('tendly_ticket', { action: 'plan', title: 'Own plan', tickets: [{ key: 'A', title: 'Speed A', task: 'Check speed', provider: 'codex', deliverable: 'conclusion', workspace: 'E2E', codex_fast: true, ...ticket }] });
+  const requirement = (await api('/orchestrator/requirements?brain_session_id=' + brain.id)).requirements[0];
+  const path = '/orchestrator/requirements/' + (requirement.requirement?.id ?? requirement.id);
+  return { brain, call, path, ticket: async () => (await api(path)).tickets[0] };
+}
+
+test('another model of the same endpoint, listed without Fast, takes a chat back to Standard', async t => {
+  const all = await setup(t), { api, speed } = all, run = turns(all);
+  const { profile } = await changing(t, api);
+  const models = ['gpt-fixture-none', 'gpt-fixture-flex'], tiers = [], chats = [];
+  for (const model of models) {
+    const chat = await run.chat(profile);
+    await api(`/sessions/${chat.id}/configuration`, { endpoint_profile_id: profile.id, model, confirmed: true }, 'PATCH');
+    tiers.push(await run.turn(chat.id, 'moved'));
+    chats.push(chat.id);
+  }
+  assert.deepEqual(tiers, ['default', 'default']);
+  for (const id of chats) {
+    assert.equal((await speed(id)).fast, false);
+    assert.match(await run.said(id), /Fast was turned off/);
+  }
+});
+
+test('a ticket given a model listed without Fast starts, and restarts, as Standard', async t => {
+  const all = await setup(t), { api } = all, run = turns(all);
+  const { profile } = await changing(t, api);
+  const plan = await planned(all, { endpoint_id: profile.id });
+  const { id } = await plan.ticket();
+  const said = await plan.call('tendly_ticket', { action: 'update', ticket_id: id, changes: { model: 'gpt-fixture-none' } });
+  await api(plan.path + '/approve', null);
+  const settled = async before => { await until(async () => (await run.sent()).length > before && (await plan.ticket()).activity === 'idle', 30000, 'worker'); return (await run.sent()).at(-1); };
+  assert.equal(await settled(0), 'default');
+  assert.match(said, /codex_fast_note.*Fast was turned off/);
+  const restart = async changes => {
+    const before = (await run.sent()).length;
+    await plan.call('tendly_ticket', { action: 'restart', ticket_id: id, ...changes });
+    return settled(before);
+  };
+  assert.equal(await restart({ codex_fast: true }), 'priority');
+  assert.equal(await restart({ model: 'gpt-fixture-none' }), 'default');
+  assert.equal((await plan.ticket()).codex_fast, false);
+});
+
+test('a model outside the ones a profile offers is judged by the whole list', async t => {
+  const all = await setup(t), { api } = all, run = turns(all);
+  const { profile } = await changing(t, api, { models: ['gpt-fixture'] });
+  const chat = await run.chat(profile);
+  assert.equal(await run.turn(chat.id, 'offered'), 'priority');
+  await api(`/sessions/${chat.id}/conversation/model`, { model: 'gpt-fixture-none' });
+  assert.equal(await run.turn(chat.id, 'switched'), 'default');
+});
+
+test('a list read again counts for a running chat, whose control tells this turn from the next', async t => {
+  const all = await setup(t), { api, speed, say, pageFor, browser } = all, run = turns(all);
+  const endpoint = await changing(t, api);
+  const { profile } = endpoint;
+  const chat = await run.chat(profile);
+  assert.equal(await run.turn(chat.id, 'first'), 'priority');
+  assert.equal((await speed(chat.id)).unstated, true);
+  const relist = async more => {
+    endpoint.data = [{ id: 'gpt-fixture', ...more }];
+    await api(`/endpoint-profiles/${profile.id}/models`, {});
+  };
+  await relist({ serviceTiers: [] });
+  assert.equal(await run.turn(chat.id, 'listed without'), 'default');
+  await relist({});
+  assert.equal(await run.turn(chat.id, 'silent again'), 'priority');
+  const page = await pageFor(paneFor('own', chat));
+  const control = page.locator('.chat-speed');
+  await control.locator('summary').click();
+  await selected(control, true);
+  await say(chat.id, 'hold');
+  await until(async () => (await speed(chat.id)).sent_fast && (await speed(chat.id)).busy);
+  await relist({ service_tiers: [] });
+  await page.reload();
+  await control.locator('summary').click();
+  await control.getByText('本轮已请求 Fast。').waitFor();
+  await control.getByText(/未提供 Fast。 下一轮使用 Standard。/).waitFor();
+  assert.match(await control.locator('summary').innerText(), /下一轮 · Standard/);
+  await shot(page, 'refreshed-busy');
+  await api(`/sessions/${chat.id}/conversation/interrupt`, {});
+  await until(async () => !(await speed(chat.id)).busy);
+  assert.equal(await run.turn(chat.id, 'second'), 'default');
+  const now = await speed(chat.id);
+  assert.deepEqual([now.fast, now.supported, now.sent_fast, now.unsent], [true, false, false, 'endpoint_no_fast']);
+  await control.getByText('上轮使用 Standard，Fast 没有发出。').waitFor();
+  assert.deepEqual(browser.errors, []);
+});
+
+test('a Fast turn has the list read first, and runs as Standard when it cannot be', async t => {
+  const all = await setup(t), { api, speed, gateway } = all, run = turns(all);
+  const endpoint = await changing(t, api);
+  const chat = await run.chat(endpoint.profile);
+  // Nothing is remembered across a restart, and the control is not opened.
+  endpoint.down = true;
+  await gateway.restart();
+  assert.equal(await run.turn(chat.id, 'unread'), 'default');
+  assert.match(await run.said(chat.id), /model list could not be read, so Fast was not sent/);
+  assert.equal((await speed(chat.id)).fast, true);
+  endpoint.down = false;
+  endpoint.delay = 1500;
+  await gateway.restart();
+  assert.equal(await run.turn(chat.id, 'slow list'), 'priority');
+  endpoint.data = [{ id: 'gpt-fixture', serviceTiers: [] }];
+  await gateway.restart();
+  assert.equal(await run.turn(chat.id, 'slow and without'), 'default');
+});
+
+test('what a client found out of a model stays known once it stops, until something changes', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tendly-version-'));
+  t.after(() => rm(dir, { recursive: true }));
+  const version = join(dir, 'version');
+  await writeFile(version, '0.179.0');
+  // Codex's own list cannot be had, so only a turn can tell.
+  const all = await setup(t, { FIXTURE_CODEX_OWN_LIST: 'none', FIXTURE_CODEX_VERSION: version });
+  const { api, speed, pageFor, board, browser } = all, run = turns(all);
+  const { profile } = await changing(t, api);
+  const chat = await run.chat(profile, { model: 'private-model' });
+  assert.equal(await run.turn(chat.id, 'first'), 'default');
+  await api(`/sessions/${chat.id}/stop`, {});
+  const stopped = await speed(chat.id);
+  assert.deepEqual([stopped.fast, stopped.supported, stopped.unknown_model, stopped.unsent], [true, false, true, 'unknown_model']);
+  const page = await pageFor(paneFor('own', chat));
+  const control = page.locator('.chat-speed');
+  await control.locator('summary').click();
+  await control.getByText(/Codex 不认识这个模型，Fast 不会发出。/).waitFor();
+  assert.doesNotMatch(await control.innerText(), /下一轮 · Fast/);
+  await shot(page, 'unknown-stopped');
+  assert.equal(await run.turn(chat.id, 'again'), 'default');
+  await api(`/sessions/${chat.id}/stop`, {});
+  // Another version of Codex may know it.
+  await writeFile(version, '0.180.0');
+  assert.equal((await speed(chat.id)).supported, true);
+  await writeFile(version, '0.179.0');
+  assert.equal((await speed(chat.id)).supported, false);
+
+  const plan = await planned(all, { endpoint_id: profile.id, model: 'private-model' });
+  await api(plan.path + '/approve', null);
+  await until(async () => (await plan.ticket()).activity === 'idle', 30000, 'worker');
+  const { id, session_id } = await plan.ticket();
+  assert.equal((await run.sent()).at(-1), 'default');
+  await api(`/sessions/${session_id}/stop`, {});
+  const details = await board(plan.brain.id);
+  await details.locator(`[data-ticket="${id}"] .openable`).click();
+  const editor = details.locator('.ticket-speed');
+  await editor.getByText(/Codex 不认识这个模型，Fast 不会发出。/).waitFor();
+  assert.doesNotMatch(await editor.innerText(), /下一轮 · Fast/);
+  await shot(details, 'unknown-stopped-ticket');
+  // Another model is judged by itself.
+  await api(`/sessions/${chat.id}/configuration`, { endpoint_profile_id: profile.id, model: 'gpt-fixture', confirmed: true }, 'PATCH');
+  assert.equal((await speed(chat.id)).supported, true);
+  assert.equal(await run.turn(chat.id, 'known'), 'priority');
   assert.deepEqual(browser.errors, []);
 });

@@ -158,6 +158,14 @@ pub fn program(state_dir: &Path, provider: &ProviderKind) -> String {
     resolve(state_dir, provider).0
 }
 
+/// The version number alone of the client a session would start, if it says.
+pub(crate) async fn installed_version(state: &AppState, provider: ProviderKind) -> Option<String> {
+    let said = version(&program(&state.state_dir, &provider)).await?;
+    said.split_whitespace()
+        .find(|word| word.starts_with(|first: char| first.is_ascii_digit()))
+        .map(str::to_owned)
+}
+
 async fn version(program: &str) -> Option<String> {
     let (program, args) = crate::bridge::client_program(program, &["--version".to_owned()]).ok()?;
     let output = tokio::time::timeout(

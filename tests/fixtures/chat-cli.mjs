@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Synthetic stdio protocol only. Never launches a shell, native agent, network request or model.
 import { createInterface } from 'node:readline';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 const codex=process.argv.includes('app-server');
 const log=value=>appendFileSync(process.env.TENDLY_CHAT_TEST_LOG,JSON.stringify(value)+'\n');
@@ -13,6 +13,9 @@ let turn=0,thread='fixture-thread',mode='',activeTurn,requestId,started=0;
 assert.equal(process.env.TENDLY_CHAT_TEST_INHERITED,'kept');
 process.stderr.write(process.env.TENDLY_SECRET_TEST_CREDENTIAL+' diagnostic must not reach the host\n');
 log({event:'args',args:process.argv.slice(2)});
+// The version it says it is, which a test may change between runs.
+const version=process.env.FIXTURE_CODEX_VERSION?readFileSync(process.env.FIXTURE_CODEX_VERSION,'utf8').trim():'0.167.0';
+if(process.argv.includes('--version')){if(process.env.FIXTURE_CODEX_VERSION)console.log('codex-cli '+version);process.exit(0);}
 
 // A synthetic budget distinct from the configured window. Only the
 // lifecycle test opts in, using non-sensitive environment sentinels.
@@ -37,10 +40,12 @@ function completed(status='completed') {
 for await(const line of createInterface({input:process.stdin})) {
   const message=JSON.parse(line);log(message);
   if(codex){
-    if(message.method==='initialize'){send({id:message.id,result:{userAgent:"tendly/0.167.0"}});continue;}
+    if(message.method==='initialize'){send({id:message.id,result:{userAgent:"tendly/"+version}});continue;}
     if(message.method==='initialized')continue;
     // A real app-server publishes its models and the levels each one supports.
     // The real app-server answers with `data`, and marks some entries hidden.
+    // Asked outside any session for what it knows by itself, it can be made to refuse.
+    if(message.method==='model/list'&&process.env.FIXTURE_CODEX_OWN_LIST==='none'&&process.env.CODEX_HOME?.includes('tendly-models-')){send({id:message.id,error:{code:-32603,message:'No list.'}});continue;}
     if(message.method==='model/list'){later(process.env.FIXTURE_CODEX_LIST_DELAY,{id:message.id,result:{data:[{id:'gpt-fixture',displayName:'Fixture',isDefault:true,defaultReasoningEffort:'low',serviceTiers:[{id:"priority",name:"Fast"}],supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'high'}]},{id:'gpt-plain'},{id:'gpt-hidden',hidden:true}],nextCursor:null}});continue;}
     // The launch's own flags are a layer beside the person's file, which
     // `FIXTURE_CODEX_EFFORT` stands for.

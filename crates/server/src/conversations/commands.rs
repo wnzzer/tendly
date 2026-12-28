@@ -797,6 +797,16 @@ async fn select_model(
     Path(id): Path<SessionId>,
     Json(input): Json<ModelInput>,
 ) -> Result<CommandAck> {
+    let lost = {
+        let session = session_record(&state, id).await?;
+        let model = input.model.as_deref().map(str::trim);
+        match (&session.endpoint_snapshot, model.filter(|m| !m.is_empty())) {
+            (Some(profile), Some(model)) => {
+                speed::lost_on(&state, &session, profile, Some(model), false).await?
+            }
+            _ => None,
+        }
+    };
     let _guard = state.operations.lock().await;
     let session = session_record(&state, id).await?;
     let model = input
@@ -842,6 +852,10 @@ async fn select_model(
     runtime
         .send(model_command(model.as_deref(), depth.as_ref()))
         .await?;
+    // A client refuses another model in the middle of a turn.
+    if let Some(why) = lost.filter(|_| runtime.idle()) {
+        speed::turn_off(&state, id, why).await?;
+    }
     Ok(accepted(None, false))
 }
 /// How tools get approved, for a session that is already running.
@@ -992,6 +1006,24 @@ async fn configuration(
         return Err(ApiError::bad("Invalid model identifier"));
     }
     crate::providers::validate_effort(input.effort.as_deref())?;
+    // Another endpoint clears Fast by itself; another model of this one does
+    // where it is known to be without it.
+    let lost = {
+        let session = session_record(&state, id).await?;
+        match input.endpoint_profile_id {
+            Some(pid) if Some(pid) == session.endpoint_profile_id => {
+                match db(&state, move |s| s.get_endpoint_profile(pid)).await? {
+                    Some(profile) => {
+                        let model = input.model.as_deref().filter(|m| !m.trim().is_empty());
+                        let model = model.or(profile.model.as_deref());
+                        speed::lost_on(&state, &session, &profile, model, true).await?
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        }
+    };
     let _guard = state.operations.lock().await;
     brain_switch::ensure_available(&state, id)?;
     let session = session_record(&state, id).await?;
@@ -1062,6 +1094,9 @@ async fn configuration(
         return Err(ApiError::conflict(
             "The session must be idle or stopped before changing its endpoint",
         ));
+    }
+    if let Some(why) = lost.filter(|_| switching.is_none()) {
+        speed::turn_off(&state, id, why).await?;
     }
     if let Some(pid) = switching {
         crate::preferences::remember_endpoint(&state, session.provider, pid).await;

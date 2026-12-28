@@ -129,9 +129,16 @@ pub fn list_url(profile: &EndpointProfile) -> Result<Url, ApiError> {
     url.set_path(&format!("{path}{suffix}"));
     Ok(url)
 }
+/// The tiers a row lists, none included, in either spelling.
+fn service_tiers(row: &Value) -> Option<&Vec<Value>> {
+    ["serviceTiers", "service_tiers"]
+        .iter()
+        .find_map(|key| row[*key].as_array())
+}
+
 /// An explicit Fast tier on this endpoint, never inferred from a model name.
 pub(crate) fn offers_fast(row: &Value) -> bool {
-    row["serviceTiers"].as_array().is_some_and(|tiers| {
+    service_tiers(row).is_some_and(|tiers| {
         tiers
             .iter()
             .any(|tier| tier["id"] == "priority" && tier["name"] == "Fast")
@@ -173,6 +180,15 @@ pub(crate) fn known_to_codex<'a, T>(
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
         (plain && !name.contains('/')).then(|| longest(name))?
     })
+}
+
+/// A Codex API endpoint's own list, whose rows may leave their tiers out.
+pub(crate) fn endpoint_models(value: Value, source: String) -> Result<ModelCatalog, ApiError> {
+    let mut catalog = parse_models(value, source)?;
+    for model in &mut catalog.models {
+        model.codex_fast_unstated = !model.reports_tiers;
+    }
+    Ok(catalog)
 }
 
 pub(crate) fn parse_models(value: Value, source_url: String) -> Result<ModelCatalog, ApiError> {
@@ -236,7 +252,7 @@ pub(crate) fn parse_models(value: Value, source_url: String) -> Result<ModelCata
             codex_fast: offers_fast(row),
             // Said only of an endpoint's own list (`fetch`).
             codex_fast_unstated: false,
-            reports_tiers: row["serviceTiers"].is_array(),
+            reports_tiers: service_tiers(row).is_some(),
             reports_efforts: row
                 .get("supportedReasoningEfforts")
                 .is_some_and(Value::is_array),
@@ -334,7 +350,7 @@ impl<T: Clone + Send + 'static> Revalidating<T> {
             .get(key)
             .map(|(_, value)| value.clone())
     }
-    fn store(&self, key: String, value: T) {
+    pub(crate) fn store(&self, key: String, value: T) {
         let mut entries = self.entries.lock().expect("revalidating cache");
         entries.retain(|_, (at, _)| at.elapsed() < self.keep);
         entries.insert(key, (tokio::time::Instant::now(), value));
@@ -351,8 +367,13 @@ pub fn catalog_cache() -> std::sync::Arc<Revalidating<ModelCatalog>> {
     Revalidating::new(CATALOG_FRESH, Duration::from_secs(24 * 3600))
 }
 
-fn cache_key(state: &crate::AppState, profile: &EndpointProfile) -> String {
+pub(crate) fn cache_key(state: &crate::AppState, profile: &EndpointProfile) -> String {
     let connection = crate::endpoint_health::Key::new(state, profile);
+    // An API endpoint's list is the connection's: a session on another of its
+    // models reads the one the endpoint gave, and sees it refreshed.
+    if codex_api(state, profile) {
+        return format!("codex-api:{connection:?}");
+    }
     format!(
         "{connection:?}:{}",
         serde_json::to_string(profile).unwrap_or_default()
@@ -715,12 +736,11 @@ async fn fetch(
         .shown_as
         .clone()
         .unwrap_or_else(|| url.to_string());
-    let mut catalog = parse_models(value, source)?;
-    if connection.profile.provider == tendly_domain::ProviderKind::Codex {
-        for model in &mut catalog.models {
-            model.codex_fast_unstated = !model.reports_tiers;
-        }
-    }
+    let catalog = if connection.profile.provider == tendly_domain::ProviderKind::Codex {
+        endpoint_models(value, source)?
+    } else {
+        parse_models(value, source)?
+    };
     if let Some((health, key, started)) = evidence {
         health.catalog(key, started, false);
     }

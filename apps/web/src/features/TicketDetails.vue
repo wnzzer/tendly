@@ -105,6 +105,8 @@ const options = ref<{
   catalog_error?: string;
   /** For a model the list does not name. */
   codex_fast_unstated?: boolean;
+  /** Its list could not be read, so Fast would not be sent. */
+  codex_fast_unread?: boolean;
 }>();
 const catalogError = ref("");
 const loading = ref(false);
@@ -133,6 +135,8 @@ const fastUnknown = computed(
 const offersFast = computed(
   () => fastUnstated.value || (!!fastModel.value && "codex_fast" in fastModel.value && !!fastModel.value.codex_fast),
 );
+/** Fast was on, and the model just picked is without it. */
+const fastDropped = ref(false);
 const speedRefresh = ref(0);
 watch(
   () => props.ticket,
@@ -155,6 +159,7 @@ watch(
       model.value = "";
       effort.value = "";
       fast.value = false;
+      fastDropped.value = false;
     }
     if (!id) return;
     try {
@@ -172,6 +177,7 @@ watch(
 function pickModel(id: string) {
   if (model.value !== id) effort.value = "";
   model.value = id;
+  fastDropped.value = (fast.value || fastDropped.value) && !offersFast.value;
   if (!offersFast.value) fast.value = false;
   modelChip.value?.close(true);
 }
@@ -708,10 +714,17 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
               :supported="loading ? undefined : offersFast"
               :unstated="fastUnstated"
               :unknown-model="fastUnknown"
+              :unread="options?.codex_fast_unread"
               :disabled="busy || loading"
-              @pick="fast = $event"
+              @pick="
+                fast = $event;
+                fastDropped = false;
+              "
             />
           </template>
+          <p v-if="fastDropped" class="td-hint" role="status">
+            {{ t("Fast was turned off: this model cannot use it.") }}
+          </p>
           <p v-if="profile && options && !efforts.length" class="td-hint">
             {{ t("Thinking depth is unavailable for this model.") }}
           </p>

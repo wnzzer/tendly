@@ -12,6 +12,10 @@ interface Speed {
   unstated: boolean;
   /** Codex drops Fast from the requests of a model it does not know. */
   unknown_model: boolean;
+  /** The endpoint's model list could not be read. */
+  unread: boolean;
+  /** Why the last turn was Standard though Fast was chosen for it. */
+  unsent?: string;
   sent_fast: boolean | null;
   failed: boolean;
   configuration_revision: number;
@@ -25,6 +29,7 @@ const props = defineProps<{
   supported?: boolean;
   unstated?: boolean;
   unknownModel?: boolean;
+  unread?: boolean;
   disabled?: boolean;
   refresh?: number;
 }>();
@@ -37,12 +42,31 @@ const fast = computed(() => (props.sessionId ? live.value?.fast : props.draft));
 const available = computed(() => (props.sessionId ? live.value?.supported : props.supported));
 const unstated = computed(() => available.value && (props.sessionId ? live.value?.unstated : props.unstated));
 const problem = computed(() => !!error.value || (fast.value && (available.value === false || live.value?.failed)));
-const next = computed(() => live.value?.busy && live.value.sent_fast !== fast.value);
+// What the running turn asked for is one thing, and what the next can ask for another.
+const next = computed(() => live.value?.busy && live.value.sent_fast !== (fast.value && !!available.value));
+const reason = computed(() => {
+  if (props.sessionId ? live.value?.unknown_model : props.unknownModel)
+    return t("Codex does not know this model, so Fast would not be sent.");
+  if (props.sessionId ? live.value?.unread : props.unread)
+    return t("This endpoint's model list could not be read, so Fast would not be sent.");
+  return t("Fast unavailable for this client or model.");
+});
+const requested = computed(() => {
+  const now = live.value;
+  if (!now) return "";
+  if (now.busy && now.sent_fast != null) {
+    return now.sent_fast ? t("Fast requested this turn.") : t("This turn uses Standard.");
+  }
+  if (now.busy) return "";
+  if (now.sent_fast) return t("Fast requested last turn.");
+  return now.unsent ? t("The last turn used Standard; Fast was not sent.") : "";
+});
 const label = computed(() => {
   if (error.value) return t("Speed unavailable");
   if (fast.value === undefined || (fast.value && available.value == null)) return "…";
-  if (problem.value) return live.value?.failed ? t("Fast failed") : t("Fast unavailable");
-  if (next.value) return fast.value ? t("Next turn · Fast") : t("Next turn · Standard");
+  if (fast.value && live.value?.failed) return t("Fast failed");
+  if (next.value) return fast.value && available.value ? t("Next turn · Fast") : t("Next turn · Standard");
+  if (problem.value) return t("Fast unavailable");
   if (fast.value && props.sessionId && !live.value?.sent_fast) return t("Next turn · Fast");
   return fast.value ? "Fast" : "Standard";
 });
@@ -150,30 +174,18 @@ watch(
         </button>
       </div>
       <p v-if="error" role="alert">{{ t(error) }}</p>
-      <p v-else-if="available === false" role="status">
-        {{
-          (sessionId ? live?.unknown_model : unknownModel)
-            ? t("Codex does not know this model, so Fast would not be sent. Using Standard.")
-            : t("Fast unavailable for this client or model. Using Standard.")
-        }}
-      </p>
-      <p v-else-if="available == null">{{ t("Checking Fast support…") }}</p>
-      <p v-else-if="problem" role="alert">
-        {{ t("Fast request failed. Choose Standard or check access before retrying.") }}
-      </p>
-      <p v-else-if="live?.busy" role="status">
-        {{ t("Changes apply next turn.") }}
-        {{
-          live.sent_fast === true
-            ? t("Fast requested this turn.")
-            : live.sent_fast === false
-              ? t("This turn uses Standard.")
-              : ""
-        }}
-      </p>
-      <p v-else-if="fast && live" role="status">
-        {{ live.sent_fast ? t("Fast requested last turn.") : t("Next turn · Fast") }}
-      </p>
+      <template v-else>
+        <p v-if="requested" class="speed-requested" role="status">{{ requested }}</p>
+        <p v-if="available === false" role="status">
+          {{ reason }} {{ sessionId ? t("The next turn uses Standard.") : t("Using Standard.") }}
+        </p>
+        <p v-else-if="available == null">{{ t("Checking Fast support…") }}</p>
+        <p v-else-if="problem" role="alert">
+          {{ t("Fast request failed. Choose Standard or check access before retrying.") }}
+        </p>
+        <p v-else-if="live?.busy" role="status">{{ t("Changes apply next turn.") }}</p>
+        <p v-else-if="fast && live && !live.sent_fast" role="status">{{ t("Next turn · Fast") }}</p>
+      </template>
       <p v-if="unstated">
         {{ t("This endpoint does not say whether it supports Fast. It decides whether Fast takes effect.") }}
       </p>

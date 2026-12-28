@@ -4523,6 +4523,12 @@ async fn fast_on_an_api_endpoint_is_the_persons_to_choose_when_it_says_nothing()
     // Fast is not kept for a model it would not be sent for.
     assert!(update(json!({ "codex_fast": true })).await && fast("PLAIN"));
     assert!(update(json!({ "model": "stranger" })).await && !fast("PLAIN"));
+    // Nor for one listed without it, and the answer says so.
+    assert!(update(json!({ "model": "silent", "codex_fast": true })).await && fast("PLAIN"));
+    let changes =
+        json!({ "action": "update", "ticket_id": plain, "changes": { "model": "without" } });
+    let answer = agent_call(&f, &token, "tendly_ticket", changes).await;
+    assert!(answer.to_string().contains("codex_fast_note") && !fast("PLAIN"));
     assert!(update(json!({ "model": "silent" })).await && !fast("PLAIN"));
     // The ticket's own form.
     let (status, body) = call(
@@ -4560,6 +4566,57 @@ async fn fast_on_an_api_endpoint_is_the_persons_to_choose_when_it_says_nothing()
     }
     let view = view_of(&f, &requirement).await;
     assert_eq!(view["tickets"][0]["codex_fast"], true);
+    // The coordinator sees no chat: a turn that was not Fast says why here.
+    let worker: SessionId = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let unsent = async || {
+        let mut found = Vec::new();
+        for (tool, arguments) in [
+            ("tendly_ticket", json!({ "action": "list" })),
+            (
+                "tendly_ticket",
+                json!({ "action": "get", "ticket_id": quiet }),
+            ),
+            (
+                "tendly_ticket",
+                json!({ "action": "get", "ticket_id": quiet, "fields": ["details"] }),
+            ),
+            (
+                "tendly_session",
+                json!({ "action": "result", "id": worker }),
+            ),
+        ] {
+            let answer = agent_call(&f, &token, tool, arguments).await;
+            assert_eq!(answer["isError"], false, "{answer}");
+            let text = answer.to_string();
+            found.push(
+                text.contains("codex_fast_unsent")
+                    && text.contains("Codex does not know this model"),
+            );
+        }
+        found
+    };
+    let note = |event: Value| {
+        f.state
+            .store
+            .append_conversation_event(worker, event)
+            .unwrap()
+    };
+    note(json!({ "type": "turn", "id": "a", "status": "running" }));
+    assert_eq!(unsent().await, [false; 4]);
+    note(json!({ "type": "error", "message": "Not sent",
+        "codex_speed": { "sent": "standard", "reason": "unknown_model" } }));
+    note(json!({ "type": "turn", "id": "a", "status": "completed" }));
+    assert_eq!(unsent().await, [true; 4]);
+    // Standard by choice needs no reason, and the next turn answers for itself.
+    f.state.store.set_codex_fast(worker, false).unwrap();
+    assert_eq!(unsent().await, [false; 4]);
+    f.state.store.set_codex_fast(worker, true).unwrap();
+    note(json!({ "type": "turn", "id": "b", "status": "running" }));
+    assert_eq!(unsent().await, [false; 4]);
     f.state.chats.shutdown().await;
 
     // A chat that is not running, by its own control.

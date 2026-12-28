@@ -349,6 +349,26 @@ impl Store {
              FROM sessions WHERE id=?1", [id.to_string()], |row| row.get(0))
     }
 
+    /// Why the last turn ran as Standard though Fast was chosen for it, as its
+    /// event says (`codex_speed`). Nothing once a later turn or another
+    /// configuration has begun.
+    pub fn codex_unsent(&self, id: SessionId) -> Result<Option<Value>> {
+        let record: Option<Option<String>> = self
+            .connection
+            .lock()
+            .expect("sqlite lock")
+            .query_row(
+                "SELECT json_extract(anchors,'$.codex_speed.codex_speed') FROM conversation_meta WHERE session_id=?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        record
+            .flatten()
+            .map(|record| serde_json::from_str(&record).map_err(conversion_error))
+            .transpose()
+    }
+
     pub fn set_codex_fast(&self, id: SessionId, fast: bool) -> Result<()> {
         let mut conn = self.connection.lock().expect("sqlite lock");
         let tx = conn.transaction()?;
@@ -631,7 +651,7 @@ impl Store {
             .collect::<Result<Vec<_>>>()?;
         let anchors: std::collections::BTreeMap<String, Value> =
             serde_json::from_str(&anchors).map_err(conversion_error)?;
-        for event in anchors.into_values() {
+        for (_, event) in anchors.into_iter().filter(|(key, _)| key != UNSENT) {
             if !events
                 .iter()
                 .any(|existing| existing["seq"] == event["seq"])
@@ -691,7 +711,9 @@ impl Store {
                 serde_json::from_str(&anchors).map_err(conversion_error)?;
             let start = first.unwrap_or(u64::MAX);
             let mut carried: Vec<Value> = anchors
-                .into_values()
+                .into_iter()
+                .filter(|(key, _)| key != UNSENT)
+                .map(|(_, event)| event)
                 .filter(|event| event["seq"].as_u64().is_some_and(|seq| seq < start))
                 .collect();
             carried.sort_by_key(|event| event["seq"].as_u64().unwrap_or(0));
@@ -1427,6 +1449,10 @@ fn known_as(receipts: &[String], content: &str) -> Option<bool> {
     (!receipts.is_empty()).then(|| receipts.contains(&hash))
 }
 
+/// The anchor of a turn that was not sent as Fast, though that was chosen
+/// ([`Store::codex_unsent`]). For that alone: a view shows the event itself.
+const UNSENT: &str = "codex_speed";
+
 pub(super) fn append(
     tx: &rusqlite::Transaction<'_>,
     id: SessionId,
@@ -1512,7 +1538,8 @@ pub(super) fn append(
             | "settings"
             | "approval"
             | "approval_resolved"
-    ) {
+    ) || event["codex_speed"].is_object()
+    {
         let encoded_anchors: String = tx.query_row(
             "SELECT anchors FROM conversation_meta WHERE session_id=?1",
             [id.to_string()],
@@ -1522,6 +1549,9 @@ pub(super) fn append(
             serde_json::from_str(&encoded_anchors).map_err(conversion_error)?;
         if kind == "configuration" {
             anchors.clear();
+        }
+        if kind == "turn" && event["status"] == "running" {
+            anchors.remove(UNSENT);
         }
         if kind == "exit" {
             anchors.retain(|key, _| !key.starts_with("approval:"));
@@ -1555,6 +1585,8 @@ pub(super) fn append(
                 "settings"
             };
             anchors.insert(key.into(), event.clone());
+        } else if kind == "error" {
+            anchors.insert(UNSENT.into(), event.clone());
         } else {
             anchors.insert(kind.into(), event.clone());
         }

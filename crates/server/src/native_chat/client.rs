@@ -32,6 +32,8 @@ pub trait NativeClient: Send + 'static {
     fn set_permission_mode(&mut self, mode: String);
     /// A message from the client that answers nothing it asked.
     fn notification(&mut self, message: Value);
+    /// The endpoint's model list was asked for, and the wait for it is over.
+    fn endpoint_read(&mut self, _turn: usize) {}
     /// What follows a reply, or a request that failed.
     fn settle(&mut self, then: Self::Then, result: Result<Value, String>);
     /// Answer a request; an `Err` is the bridge's throw inside its answer.
@@ -227,6 +229,7 @@ pub trait NativeClient: Send + 'static {
             Input::Interrupt => self.interrupt(),
             Input::Model(model, effort) => self.select_model(model, effort),
             Input::Permission(mode) => self.set_permission_mode(mode),
+            Input::Speed(turn) => self.endpoint_read(turn),
             _ => {}
         }
     }
