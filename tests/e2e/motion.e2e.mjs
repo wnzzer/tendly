@@ -117,3 +117,36 @@ test('a ticket added to a list comes in alone, and the first list does not', asy
   assert.equal(came.length, 1);
   assert.match(came[0], /刚加进来的工单/);
 });
+
+for (const [what, opener, layers] of [['picture', '打开图片', ['.lightbox']], ['sheet', '打开面板', ['.sheet-backdrop', '.bottom-sheet']]])
+  test(`a ${what} that was closed takes no clicks while it goes`, async t => {
+    const page = await open(t, 'scene=covers&bare');
+    const under = page.getByRole('button', { name: '下面的按钮' }), { x, y, width, height } = await under.boundingBox();
+    const cover = page.locator(layers[0]);
+    const settled = () => page.waitForFunction(layers => layers.every(layer => { const at = document.querySelector(layer); return at && !/enter/.test(at.className); }), layers);
+    // Open, it is what a click beside its content closes, and nothing under it is pressed.
+    await page.getByRole('button', { name: opener }).click();
+    await settled();
+    const away = await page.evaluate(() => document.elementFromPoint(innerWidth / 2, 20).className);
+    assert.equal(away, layers[0].slice(1));
+    await page.mouse.click(640, 20);
+    await cover.waitFor({ state: 'detached' });
+    assert.equal(await page.getByText('点到 0 次').count(), 1);
+    // Closed with Escape: where a click would land, asked as it sets out. Vue takes
+    // it away soon after, whatever holds the animation, so a click from here could come late.
+    await page.getByRole('button', { name: opener }).click();
+    await settled();
+    const point = [x + width / 2, y + height / 2];
+    assert.equal(await page.evaluate(([x, y]) => !!document.elementFromPoint(x, y).closest('.motion-under'), point), false, 'open, it covers the button');
+    await page.evaluate(({ layers, point }) => {
+      new MutationObserver((_, watching) => {
+        const leaving = layers.map(layer => document.querySelector(layer));
+        if (!leaving.every(layer => layer && /leave-active/.test(layer.className))) return;
+        watching.disconnect();
+        window.went = { hit: document.elementFromPoint(...point).textContent.trim(), fades: getComputedStyle(leaving[0]).transitionProperty };
+      }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['class'] });
+    }, { layers, point });
+    await page.keyboard.press('Escape');
+    await cover.waitFor({ state: 'detached' });
+    assert.deepEqual(await page.evaluate(() => window.went), { hit: '下面的按钮', fades: 'opacity' });
+  });

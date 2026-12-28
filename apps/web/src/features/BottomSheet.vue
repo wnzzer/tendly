@@ -176,6 +176,11 @@ defineExpose({ close });
 .sheet-rise-leave-active {
   transition: transform var(--duration-normal) var(--ease-out);
 }
+/* Closed already: what they still cover takes the taps. */
+.sheet-fade-leave-active,
+.sheet-rise-leave-active {
+  pointer-events: none;
+}
 .sheet-rise-enter-from,
 .sheet-rise-leave-to {
   transform: translateY(100%);

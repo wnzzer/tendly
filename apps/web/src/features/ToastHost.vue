@@ -299,6 +299,10 @@ watch(
     opacity var(--duration-normal),
     transform var(--duration-normal) var(--ease-out);
 }
+/* Gone already: what it still covers takes the clicks. */
+.toast-leave-active {
+  pointer-events: none;
+}
 .toast-enter-from,
 .toast-leave-to {
   opacity: 0;

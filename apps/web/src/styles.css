@@ -2054,6 +2054,10 @@ svg {
     transition: transform var(--duration-normal) var(--ease-out);
     box-shadow: var(--shadow-lg);
   }
+  /* Sliding out: what it still covers takes the taps. */
+  .sidebar:not(.drawer-open) {
+    pointer-events: none;
+  }
   .sidebar.drawer-open {
     transform: translateX(0);
   }

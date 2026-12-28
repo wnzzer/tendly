@@ -216,6 +216,8 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
   height: 26px;
   display: flex;
   align-items: center;
+  /* The knob is moved by a share of this width. */
+  container-type: inline-size;
 }
 .chat-effort-track {
   position: absolute;
@@ -262,27 +264,26 @@ const effortVivid = computed(() => effortVividAt(effortStops.value, effortIndex.
   opacity: 0;
   transition: opacity var(--duration-fast) ease;
 }
-/* As wide as the slider, so that a share of it is a distance it can be moved
-   by; the knob is at its left end. */
+/* No wider than the knob: moved along, a wider box would give the menu
+   something to scroll sideways to. */
 .chat-effort-thumb {
   --knob: 22px;
   /* The pulse's ring, 3px and 7px past the knob. */
   --ring: 1.273;
   --ring-wide: 1.636;
   position: absolute;
-  inset: calc(50% - var(--knob) / 2) 0 auto;
+  top: calc(50% - var(--knob) / 2);
+  left: 0;
+  width: var(--knob);
   height: var(--knob);
-  transform: translateX(calc((100% - var(--knob)) * var(--effort-fill)));
+  transform: translateX(calc((100cqw - var(--knob)) * var(--effort-fill)));
   transition: transform var(--duration-fast) ease;
 }
 .chat-effort-thumb::before,
 .chat-effort.vivid .chat-effort-thumb::after {
   content: "";
   position: absolute;
-  top: 0;
-  left: 0;
-  width: var(--knob);
-  height: var(--knob);
+  inset: 0;
   border-radius: 50%;
 }
 .chat-effort-thumb::before {

@@ -141,6 +141,10 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKey, true));
 .lightbox-leave-active {
   transition: opacity var(--duration-normal) var(--ease-out);
 }
+/* Closed already: what it still fades over takes the clicks. */
+.lightbox-leave-active {
+  pointer-events: none;
+}
 .lightbox-enter-from,
 .lightbox-leave-to {
   opacity: 0;

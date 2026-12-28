@@ -764,9 +764,16 @@ function submitRename() {
 .session-archive-quick > svg {
   color: var(--muted);
 }
+/* Cut at the sides only, for the swipe: a running mark's halo reaches past its
+   foot, over the next row. One that is leaving is cut all round (motion.css). */
 .sidebar-session-row {
   position: relative;
-  overflow: hidden;
+}
+.sidebar-session-row:not([data-leaving]) {
+  overflow-x: clip;
+}
+.sidebar-session-row:has(.status-badge.live) {
+  z-index: 1;
 }
 .sidebar-session-main {
   transition: transform var(--duration-fast) var(--ease-out);

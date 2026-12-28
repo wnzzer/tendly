@@ -5888,6 +5888,10 @@ function keydown(event: KeyboardEvent) {
     opacity var(--duration-fast),
     transform var(--duration-fast);
 }
+/* Gone already: what it still covers takes the clicks. */
+.chat-delivery-toast-leave-active {
+  pointer-events: none;
+}
 .chat-delivery-toast-enter-from,
 .chat-delivery-toast-leave-to {
   opacity: 0;
