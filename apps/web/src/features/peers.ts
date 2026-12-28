@@ -281,10 +281,15 @@ export function routeNotes(peer: Pick<Peer, "loopback_only" | "back_by_tailnet">
 }
 /** The addresses of a machine that did not do, for a line each: a key to translate, the address, and why. */
 export function unusedAddresses(
-  peer: Pick<Peer, "online" | "unused">,
+  peer: Pick<Peer, "online" | "unused" | "problem">,
 ): { key: string; at: { key: string; host: string }; problem: string }[] {
-  const key = peer.online ? "{address} is not used: {why}" : "Also tried {address}: {why}";
   return (peer.unused ?? []).flatMap(({ url, via, problem }) => {
+    // The row says the reason once; `problem` of a machine begins with its name.
+    const key = peer.online
+      ? "{address} is not used: {why}"
+      : peer.problem?.endsWith(problem)
+        ? "Also tried {address}: the same"
+        : "Also tried {address}: {why}";
     const at = reachedAt({ url, via });
     return at ? [{ key, at, problem }] : [];
   });

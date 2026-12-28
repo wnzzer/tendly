@@ -3660,6 +3660,7 @@ export const zhCN: Readonly<Record<string, string>> = {
     "这台机器没有监听内网，对方要连回这台机器，只能经 Tailscale。",
   "{address} is not used: {why}": "没有走{address}：{why}",
   "Also tried {address}: {why}": "也试过{address}：{why}",
+  "Also tried {address}: the same": "也试过{address}：情况相同",
   "This address answers, but does not accept this pairing. Either the pairing was removed or made anew there, or another machine has this address now. If the address is right, remove it here and pair again.":
     "这个地址有回应，但不认本机的配对。可能是那边移除过或重新配对过，也可能这个地址现在是另一台机器。如果地址没错，请在这里移除它，再重新配对。",
   "This address refused the connection (403). Tendly there may not be set to answer for this address (TENDLY_ALLOWED_ORIGINS), or a proxy in front of it refuses. Check both there.":

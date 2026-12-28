@@ -297,7 +297,13 @@ test("an address that did not do is named with why, whether the machine is reach
   });
   const [tried] = unusedAddresses({ online: false, unused });
   assert.equal(tried.key, "Also tried {address}: {why}");
-  for (const { key } of [other, tried]) assert.ok(zhCN[key], key);
+  const [same] = unusedAddresses({
+    online: false,
+    unused,
+    problem: "box cannot be reached: it did not answer in time",
+  });
+  assert.equal(same.key, "Also tried {address}: the same", "one reason for both is said once");
+  for (const { key } of [other, tried, same]) assert.ok(zhCN[key], key);
   assert.deepEqual(unusedAddresses({ online: true }), [], "an older server says nothing of it");
 });
 
