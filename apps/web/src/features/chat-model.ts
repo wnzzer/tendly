@@ -20,6 +20,8 @@ export interface NativeModel {
   efforts?: string[];
   isDefault?: boolean;
   codex_fast?: boolean;
+  /** The endpoint does not say whether it has Fast; it may still be asked for. */
+  codex_fast_unstated?: boolean;
 }
 /** What a native request reaches for, as the bridge describes it. */
 export interface ApprovalScope {

@@ -1933,6 +1933,16 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Next turn · Fast": "下一轮 · Fast",
   "Next turn · Standard": "下一轮 · Standard",
   "Fast unavailable for this client or model. Using Standard.": "当前客户端或模型未提供 Fast，使用 Standard。",
+  "Codex does not know this model and leaves Fast out of its requests. Using Standard.":
+    "Codex 不认识这个模型，发请求时会去掉 Fast，使用 Standard。",
+  "Codex does not know this model and leaves Fast out of its requests. Choose Standard.":
+    "Codex 不认识这个模型，发请求时会去掉 Fast，请选择 Standard。",
+  "Codex does not know this model and leaves Fast out of its requests. This turn uses Standard.":
+    "Codex 不认识这个模型，发请求时会去掉 Fast，本轮使用 Standard。",
+  "This endpoint does not say whether it supports Fast. It decides whether Fast takes effect.":
+    "这个接口没有说明是否支持 Fast，由接口决定是否生效。",
+  "The endpoint refused Fast. Choose Standard, then send the message again.":
+    "接口拒绝了 Fast，请切回 Standard 后重新发送。",
   "Checking Fast support…": "正在检查 Fast 支持情况…",
   "Fast request failed. Choose Standard or check access before retrying.":
     "Fast 请求失败，请改用 Standard 或检查权限后重试。",

@@ -89,6 +89,11 @@ pub async fn start_locked(state: &AppState, session: &Session) -> Result<Arc<Cha
     if session.provider == ProviderKind::Codex {
         let fast = db(state, move |store| store.codex_fast(id)).await?;
         speed.lock().expect("Codex speed").fast = fast;
+        // A turn queued at Fast needs the endpoint's word before it starts.
+        // Otherwise it is asked for when the control is first read.
+        if fast {
+            super::speed::ask_endpoint(state, session, &speed).await;
+        }
     }
     let adapter = match session.provider {
         ProviderKind::Pi => crate::pi_chat::adapter(&spec.env, &spec.env_remove),

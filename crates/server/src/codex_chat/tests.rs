@@ -465,6 +465,112 @@ fn codex_fast_requires_a_verified_protocol_and_the_selected_models_priority_tier
     }));
 }
 
+/// A client whose list is Codex's own, on an endpoint that says `others` of
+/// every model but `no-fast`.
+fn on_an_endpoint(
+    others: crate::ticket_models::FastTier,
+) -> (Codex, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+    use crate::ticket_models::{EndpointFast, FastTier};
+    let (mut codex, events) = in_a_turn();
+    codex.per_turn_speed = true;
+    codex.models = codex_models(&json!({"data":[
+        {"id":"gpt-6.3-astra","serviceTiers":[{"id":"priority","name":"Fast"}]},
+        {"id":"gpt-6.3-astra-lite","serviceTiers":[]},
+        {"id":"no-fast","serviceTiers":[{"id":"priority","name":"Fast"}]}
+    ]}));
+    codex
+        .speed
+        .lock()
+        .unwrap()
+        .set_endpoint(EndpointFast::fixture(&[("no-fast", FastTier::No)], others));
+    codex.core.turns[0].extra.fast = true;
+    (codex, events)
+}
+
+fn said(events: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) -> String {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| event["message"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn codex_fast_on_an_api_endpoint_is_sent_for_the_models_codex_knows() {
+    let (mut codex, mut events) = on_an_endpoint(crate::ticket_models::FastTier::Unstated);
+    // What 0.179 puts in the request, by the model's name.
+    for (model, sent, unknown) in [
+        ("gpt-6.3-astra", true, false),
+        ("gpt-6.3-astra-custom", true, false),
+        ("acme/gpt-6.3-astra", true, false),
+        ("a/b/gpt-6.3-astra", false, true),
+        ("my-private-model", false, true),
+        // The longest name it matches decides, and that one has no Fast.
+        ("gpt-6.3-astra-lite-2", false, false),
+        // The endpoint has listed its tiers, and Fast is not one.
+        ("no-fast", false, false),
+    ] {
+        codex.default_model = Some(model.into());
+        codex.update_speed_support();
+        let mut params = Map::new();
+        codex.turn_speed(0, &mut params);
+        let tier = if sent { "priority" } else { "default" };
+        assert_eq!(params["serviceTierForTurn"], tier, "{model}");
+        let speed = codex.speed.lock().unwrap().clone();
+        assert_eq!(speed.supported, Some(sent), "{model}");
+        assert_eq!(speed.sent_fast, Some(sent), "{model}");
+        assert_eq!(speed.unstated, sent, "{model}");
+        assert_eq!(speed.unknown_model, unknown, "{model}");
+        let said = said(&mut events);
+        assert_eq!(said.contains("uses Standard"), !sent, "{model}: {said}");
+        assert_eq!(said.contains("does not know"), unknown, "{model}: {said}");
+    }
+}
+
+#[test]
+fn codex_fast_of_an_account_goes_by_its_own_list_alone() {
+    let (mut codex, _events) = on_an_endpoint(crate::ticket_models::FastTier::Offered);
+    codex.speed.lock().unwrap().endpoint = None;
+    for (model, supported) in [
+        ("gpt-6.3-astra", true),
+        ("gpt-6.3-astra-custom", false),
+        ("my-private-model", false),
+    ] {
+        codex.default_model = Some(model.into());
+        codex.update_speed_support();
+        let speed = codex.speed.lock().unwrap().clone();
+        assert_eq!(speed.supported, Some(supported), "{model}");
+        assert!(!speed.unstated && !speed.unknown_model, "{model}");
+    }
+}
+
+#[test]
+fn a_refused_codex_fast_is_named_and_the_next_standard_turn_leaves_it_out() {
+    let (mut codex, mut events) = on_an_endpoint(crate::ticket_models::FastTier::Unstated);
+    codex.default_model = Some("gpt-6.3-astra".into());
+    codex.update_speed_support();
+    codex.turn_speed(0, &mut Map::new());
+    // As 0.179 reports a gateway's 400.
+    codex.on_notification(json!({"method":"turn/completed","params":{"threadId":"main","turn":{
+        "id":"t1","status":"failed","error":{"message":"{\"error\":{\"message\":\"Unsupported parameter: service_tier\"}}"}
+    }}}));
+    let told = said(&mut events);
+    assert!(told.contains("The endpoint refused Fast"), "{told}");
+    assert!(!told.contains("Unsupported parameter"), "{told}");
+    assert!(codex.speed.lock().unwrap().failed);
+    // Nothing was sent again by itself.
+    assert!(codex.core.active.is_none());
+
+    let turn = codex.core.open_turn("next".into());
+    let mut params = Map::new();
+    codex.turn_speed(turn, &mut params);
+    assert_eq!(params["serviceTierForTurn"], "default");
+    let speed = codex.speed.lock().unwrap().clone();
+    assert!(!speed.failed && speed.sent_fast == Some(false));
+    // Any other failure is not laid on the endpoint.
+    codex.speed.lock().unwrap().sent_fast = Some(true);
+    codex.failed_speed("stream disconnected");
+    assert!(said(&mut events).contains("Fast request failed"));
+}
+
 #[test]
 fn resumed_usage_is_a_baseline_until_the_new_turn_starts() {
     let (mut codex, mut received) = in_a_turn();

@@ -1,6 +1,7 @@
 //! One control for a Codex session and its current ticket, if any.
 use super::*;
-use crate::codex_chat::Speed;
+use crate::codex_chat::{SharedSpeed, Speed};
+use crate::ticket_models::FastTier;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +22,25 @@ pub(super) struct Status {
 fn codex_chat(session: &Session) -> bool {
     session.provider == ProviderKind::Codex
         && session.interaction_mode == InteractionMode::Structured
+}
+
+/// Tells a session on an API endpoint what that endpoint says of Fast. Once a
+/// launch: a list that cannot be read is not waited for again.
+pub(super) async fn ask_endpoint(state: &AppState, session: &Session, speed: &SharedSpeed) {
+    let Some(profile) = session
+        .endpoint_snapshot
+        .as_ref()
+        .filter(|profile| crate::model_catalog::codex_api(state, profile))
+    else {
+        return;
+    };
+    if speed.lock().expect("Codex speed").endpoint.is_some() {
+        return;
+    }
+    let endpoint = crate::ticket_models::options(state, profile)
+        .await
+        .endpoint_fast(profile);
+    speed.lock().expect("Codex speed").set_endpoint(endpoint);
 }
 
 fn live(runtime: &ChatRuntime, configuration_revision: u64) -> Status {
@@ -47,20 +67,22 @@ async fn status(state: &AppState, session: &Session) -> Result<Status> {
         });
     }
     if let Some(runtime) = state.chats.get(id).filter(|r| r.running()) {
+        ask_endpoint(state, session, &runtime.speed).await;
         return Ok(live(&runtime, configuration_revision));
     }
-    let supported = if let Some(profile) = &session.endpoint_snapshot {
+    let tier = if let Some(profile) = &session.endpoint_snapshot {
         crate::ticket_models::options(state, profile)
             .await
-            .supports_fast(profile.model.as_deref())
+            .fast(profile.model.as_deref())
     } else {
-        false
+        FastTier::No
     };
     let fast = db(state, move |s| s.codex_fast(id)).await?;
     Ok(Status {
         speed: Speed {
             fast,
-            supported: Some(supported),
+            supported: Some(tier != FastTier::No),
+            unstated: tier == FastTier::Unstated,
             ..Speed::default()
         },
         busy: false,
@@ -102,9 +124,11 @@ pub(super) async fn set(
         view = live(runtime, current.configuration_revision);
     }
     if input.fast && view.speed.supported != Some(true) {
-        return Err(ApiError::bad(
-            "This Codex client or model does not advertise Fast. Choose Standard.",
-        ));
+        return Err(ApiError::bad(if view.speed.unknown_model {
+            "Codex does not know this model and leaves Fast out of its requests. Choose Standard."
+        } else {
+            "This Codex client or model does not advertise Fast. Choose Standard."
+        }));
     }
     let _change = crate::orchestrator::CHANGES.lock().await;
     if let Some(ticket) = input.ticket_id

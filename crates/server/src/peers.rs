@@ -1388,11 +1388,13 @@ impl TicketHost {
             .model
             .as_deref()
             .or(endpoint["default_model"].as_str());
-        if ticket.codex_fast
-            && !model
-                .and_then(find)
-                .is_some_and(|entry| entry["codex_fast"] == true)
-        {
+        // An older machine never says `codex_fast_unstated`, and would refuse
+        // the ticket itself.
+        let fast = model.and_then(find).map_or_else(
+            || endpoint["codex_fast_unstated"] == true,
+            |entry| entry["codex_fast"] == true || entry["codex_fast_unstated"] == true,
+        );
+        if ticket.codex_fast && !fast {
             return Err(ApiError::bad(
                 "This endpoint and model do not advertise Codex Fast. Choose Standard.",
             ));
@@ -2687,6 +2689,33 @@ mod tests {
             "the default has none"
         );
         assert!(check(json!({ "model": "plain", "codex_fast": true })).is_err());
+        // An endpoint that says nothing of Fast, as this version reports one;
+        // 0.1.176 and older leave the field out and are refused as before.
+        let mut silent = json!({
+            "id": id, "name": "work", "provider": "codex", "usable": true, "default_model": null,
+            "models": [{ "id": "quiet", "codex_fast": false, "codex_fast_unstated": true },
+                { "id": "listed", "codex_fast": false }],
+            "codex_fast_unstated": true,
+        });
+        let fast = |endpoint: &Value, model: Value| {
+            let host = TicketHost {
+                name: "studio".into(),
+                endpoints: Ok(vec![endpoint.clone()]),
+            };
+            host.check(&ticket(json!({ "model": model, "codex_fast": true })))
+                .is_ok()
+        };
+        assert!(fast(&silent, json!("quiet")) && fast(&silent, json!(null)));
+        assert!(!fast(&silent, json!("listed")));
+        silent["models"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("codex_fast_unstated");
+        silent
+            .as_object_mut()
+            .unwrap()
+            .remove("codex_fast_unstated");
+        assert!(!fast(&silent, json!("quiet")) && !fast(&silent, json!(null)));
         assert!(check(json!({ "model": "other" })).is_err());
         assert!(check(json!({ "provider": "pi" })).is_err());
         assert!(check(json!({ "endpoint_id": Uuid::new_v4() })).is_err());

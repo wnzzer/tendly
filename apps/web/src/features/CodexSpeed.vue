@@ -8,6 +8,10 @@ import Icon from "./Icon.vue";
 interface Speed {
   fast: boolean;
   supported: boolean | null;
+  /** The endpoint does not say whether it has Fast. */
+  unstated: boolean;
+  /** Codex drops Fast from the requests of a model it does not know. */
+  unknown_model: boolean;
   sent_fast: boolean | null;
   failed: boolean;
   configuration_revision: number;
@@ -19,6 +23,7 @@ const props = defineProps<{
   /** The ticket form edits locally until the person saves it. */
   draft?: boolean;
   supported?: boolean;
+  unstated?: boolean;
   disabled?: boolean;
   refresh?: number;
 }>();
@@ -29,6 +34,7 @@ const saving = ref(false);
 const error = ref("");
 const fast = computed(() => (props.sessionId ? live.value?.fast : props.draft));
 const available = computed(() => (props.sessionId ? live.value?.supported : props.supported));
+const unstated = computed(() => available.value && (props.sessionId ? live.value?.unstated : props.unstated));
 const problem = computed(() => !!error.value || (fast.value && (available.value === false || live.value?.failed)));
 const next = computed(() => live.value?.busy && live.value.sent_fast !== fast.value);
 const label = computed(() => {
@@ -144,7 +150,11 @@ watch(
       </div>
       <p v-if="error" role="alert">{{ t(error) }}</p>
       <p v-else-if="available === false" role="status">
-        {{ t("Fast unavailable for this client or model. Using Standard.") }}
+        {{
+          live?.unknown_model
+            ? t("Codex does not know this model and leaves Fast out of its requests. Using Standard.")
+            : t("Fast unavailable for this client or model. Using Standard.")
+        }}
       </p>
       <p v-else-if="available == null">{{ t("Checking Fast support…") }}</p>
       <p v-else-if="problem" role="alert">
@@ -162,6 +172,9 @@ watch(
       </p>
       <p v-else-if="fast && live" role="status">
         {{ live.sent_fast ? t("Fast requested last turn.") : t("Next turn · Fast") }}
+      </p>
+      <p v-if="unstated">
+        {{ t("This endpoint does not say whether it supports Fast. It decides whether Fast takes effect.") }}
       </p>
       <p>{{ t("Fast uses more allowance or credits. Thinking depth stays the same.") }}</p>
     </div>

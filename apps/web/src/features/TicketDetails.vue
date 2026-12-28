@@ -103,6 +103,8 @@ const options = ref<{
   default_model?: string | null;
   efforts: string[];
   catalog_error?: string;
+  /** For a model the list does not name. */
+  codex_fast_unstated?: boolean;
 }>();
 const catalogError = ref("");
 const loading = ref(false);
@@ -121,8 +123,12 @@ const efforts = computed(
     options.value?.efforts ??
     [],
 );
+const fastModel = computed(
+  () => options.value?.models.find(entry => entry.id === (model.value || defaultModel.value)) ?? options.value,
+);
+const fastUnstated = computed(() => fastModel.value?.codex_fast_unstated === true);
 const offersFast = computed(
-  () => options.value?.models.find(entry => entry.id === (model.value || defaultModel.value))?.codex_fast === true,
+  () => fastUnstated.value || (!!fastModel.value && "codex_fast" in fastModel.value && !!fastModel.value.codex_fast),
 );
 const speedRefresh = ref(0);
 watch(
@@ -697,6 +703,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
               :ticket-id="ticket.id"
               :draft="fast"
               :supported="loading ? undefined : offersFast"
+              :unstated="fastUnstated"
               :disabled="busy || loading"
               @pick="fast = $event"
             />

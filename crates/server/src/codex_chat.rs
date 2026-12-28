@@ -718,7 +718,7 @@ impl Codex {
                 }
                 Err(message) => {
                     if self.core.active == Some(turn) {
-                        self.failed_speed();
+                        self.failed_speed(&message);
                     }
                     self.turn_failed(turn, &message);
                 }

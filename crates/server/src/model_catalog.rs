@@ -21,8 +21,15 @@ pub struct ModelEntry {
     pub efforts: Vec<String>,
     #[serde(skip)]
     pub reports_efforts: bool,
+    #[serde(skip)]
+    pub reports_tiers: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub codex_fast: bool,
+    /// A Codex endpoint that lists this model without saying anything of
+    /// service tiers, as a standard `/v1/models` does. Neither an offer of
+    /// Fast nor a refusal: the person may ask for it, and the endpoint decides.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub codex_fast_unstated: bool,
     /// The model this configuration resolves to when none is named. Reported so
     /// a session that has not started can offer that model's levels rather than
     /// guessing from the first row, or offering none at all.
@@ -131,6 +138,17 @@ pub(crate) fn offers_fast(row: &Value) -> bool {
     })
 }
 
+/// Whether this Codex profile runs against an address or key of its own, whose
+/// model list is the endpoint's and not the client's. The client's own list
+/// always states the tiers; an endpoint's usually does not.
+pub(crate) fn codex_api(state: &crate::AppState, profile: &EndpointProfile) -> bool {
+    profile.provider == tendly_domain::ProviderKind::Codex
+        && profile.native_config.is_none()
+        && crate::endpoint_network::connection(&state.state_dir, profile).is_ok_and(|connection| {
+            connection.profile.endpoint_url.is_some() || connection.secret.is_some()
+        })
+}
+
 pub(crate) fn parse_models(value: Value, source_url: String) -> Result<ModelCatalog, ApiError> {
     let rows = value
         .get("data")
@@ -190,6 +208,9 @@ pub(crate) fn parse_models(value: Value, source_url: String) -> Result<ModelCata
             name: name.into(),
             efforts,
             codex_fast: offers_fast(row),
+            // Said only of an endpoint's own list (`fetch`).
+            codex_fast_unstated: false,
+            reports_tiers: row["serviceTiers"].is_array(),
             reports_efforts: row
                 .get("supportedReasoningEfforts")
                 .is_some_and(Value::is_array),
@@ -610,7 +631,12 @@ async fn fetch(
         .shown_as
         .clone()
         .unwrap_or_else(|| url.to_string());
-    let catalog = parse_models(value, source)?;
+    let mut catalog = parse_models(value, source)?;
+    if connection.profile.provider == tendly_domain::ProviderKind::Codex {
+        for model in &mut catalog.models {
+            model.codex_fast_unstated = !model.reports_tiers;
+        }
+    }
     if let Some((health, key, started)) = evidence {
         health.catalog(key, started, false);
     }
@@ -735,6 +761,8 @@ pub(crate) fn parse_claude_models(value: Value) -> Result<ModelCatalog, ApiError
             efforts,
             reports_efforts: true,
             codex_fast: false,
+            codex_fast_unstated: false,
+            reports_tiers: false,
             // Codex marks the row its configuration resolves to; a catalog that
             // marks none leaves the field false rather than electing one.
             is_default: row
@@ -956,6 +984,59 @@ mod tests {
         assert_eq!(result.models.len(), 2);
         assert_eq!(result.models[0].id, "actual-model-a");
         server.await.unwrap();
+    }
+    /// An endpoint that offers Fast, one that lists tiers without it, and one
+    /// that says nothing are three answers; only a Codex endpoint gives the last.
+    #[tokio::test]
+    async fn an_endpoint_silent_on_fast_is_told_from_one_without_it() {
+        for (provider, silent) in [(ProviderKind::Codex, true), (ProviderKind::Pi, false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 8192];
+                assert!(socket.read(&mut buf).await.unwrap() > 0);
+                let body = r#"{"data":[
+                    {"id":"a-fast","serviceTiers":[{"id":"priority","name":"Fast"}]},
+                    {"id":"b-none","serviceTiers":[]},
+                    {"id":"c-other","serviceTiers":[{"id":"flex","name":"Flex"}]},
+                    {"id":"d-silent","object":"model"}]}"#;
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            });
+            let mut profile = profile(format!("http://{address}/v1"));
+            profile.provider = provider;
+            let result = fetch(&connection(profile, None), &direct(), None)
+                .await
+                .unwrap();
+            let said: Vec<_> = result
+                .models
+                .iter()
+                .map(|m| (m.codex_fast, m.codex_fast_unstated))
+                .collect();
+            assert_eq!(
+                said,
+                [
+                    (true, false),
+                    (false, false),
+                    (false, false),
+                    (false, silent)
+                ]
+            );
+            // Another version reads the old field alone, as it was.
+            let row = serde_json::to_value(&result.models[1]).unwrap();
+            assert_eq!(row, serde_json::json!({"id":"b-none","name":"b-none"}));
+            server.await.unwrap();
+        }
+        // The client's own list, as an account signed in to ChatGPT has it.
+        let packet = serde_json::json!({"id":2,"result":{"data":[{"id":"gpt-old"}]}});
+        let crate::adapters::CatalogStep::Done(Ok(own)) =
+            crate::adapters::agent(ProviderKind::Codex)
+                .unwrap()
+                .catalog_step(&packet, &mut 1)
+        else {
+            panic!("no list")
+        };
+        assert!(!own.models[0].codex_fast && !own.models[0].codex_fast_unstated);
     }
     #[test]
     fn url_and_alias_rules() {

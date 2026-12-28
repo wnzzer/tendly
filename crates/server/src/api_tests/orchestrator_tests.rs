@@ -4387,6 +4387,175 @@ async fn ticket_model_and_effort_follow_the_endpoint_through_dispatch_and_restar
     catalog.abort();
 }
 
+/// Every way to ask for Fast on an API endpoint takes the same three answers:
+/// offered, not stated (allowed, and marked), and listed without it (refused).
+#[tokio::test]
+async fn fast_on_an_api_endpoint_is_the_persons_to_choose_when_it_says_nothing() {
+    let (f, _, token, first, second) = stall_fixture().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let catalog = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(json!({ "object": "list", "data": [
+                    { "id": "offers", "serviceTiers": [{ "id": "priority", "name": "Fast" }] },
+                    { "id": "silent", "object": "model" },
+                    { "id": "without", "serviceTiers": [{ "id": "flex", "name": "Flex" }] },
+                ] }))
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+    let [first, spare]: [Uuid; 2] =
+        [first, second].map(|profile| profile["id"].as_str().unwrap().parse().unwrap());
+    for id in [first, spare] {
+        let mut profile = f.state.store.get_endpoint_profile(id).unwrap().unwrap();
+        profile.endpoint_url = Some(endpoint_url.clone());
+        profile.model = Some("silent".into());
+        f.state.store.update_endpoint_profile(&profile).unwrap();
+    }
+
+    let (status, options) = call(
+        f.app(),
+        "GET",
+        &format!("/api/endpoint-profiles/{first}/ticket-options"),
+        json!(null),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{options}");
+    let said: Vec<_> = options["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["codex_fast"].clone(), m["codex_fast_unstated"].clone()))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (json!(true), Value::Null),
+            (json!(false), json!(true)),
+            (json!(false), Value::Null)
+        ]
+    );
+
+    let spec = |key: &str, changes: Value| {
+        let mut spec = json!({
+            "key": key, "title": key, "task": "Do it", "provider": "codex",
+            "endpoint_id": first, "deliverable": "conclusion",
+        });
+        for (name, value) in changes.as_object().unwrap() {
+            spec[name] = value.clone();
+        }
+        spec
+    };
+    let refused = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "plan", "title": "Without",
+            "tickets": [spec("W", json!({ "model": "without", "codex_fast": true }))] }),
+    )
+    .await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(refused.to_string().contains("do not advertise Codex Fast"));
+
+    let (requirement, ids) = approved(
+        &f,
+        &token,
+        json!([
+            spec("QUIET", json!({ "codex_fast": true })),
+            spec("OFFERS", json!({ "model": "offers", "codex_fast": true })),
+            spec("PLAIN", json!({})),
+        ]),
+    )
+    .await;
+    let fast = |key: &str| {
+        let id = ids[key].parse().unwrap();
+        f.state.store.ticket(id).unwrap().unwrap().codex_fast
+    };
+    assert!(fast("QUIET") && fast("OFFERS"));
+    assert!(!fast("PLAIN"), "Standard unless asked");
+
+    let plain = &ids["PLAIN"];
+    let update = async |changes: Value| {
+        let arguments = json!({ "action": "update", "ticket_id": plain, "changes": changes });
+        agent_call(&f, &token, "tendly_ticket", arguments).await["isError"] == false
+    };
+    assert!(update(json!({ "codex_fast": true })).await && fast("PLAIN"));
+    assert!(update(json!({ "codex_fast": false })).await && !fast("PLAIN"));
+    assert!(!update(json!({ "model": "without", "codex_fast": true })).await);
+    // The ticket's own form.
+    let (status, body) = call(
+        f.app(),
+        "PUT",
+        &format!("/api/orchestrator/tickets/{plain}/executor"),
+        json!({ "provider": "codex", "endpoint_id": first, "codex_fast": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(fast("PLAIN"));
+    // Another endpoint starts at Standard again.
+    let (status, body) = call(
+        f.app(),
+        "PUT",
+        &format!("/api/orchestrator/tickets/{plain}/executor"),
+        json!({ "provider": "codex", "endpoint_id": spare }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!fast("PLAIN"));
+
+    crate::scheduler::pass(&f.state).await;
+    let quiet = &ids["QUIET"];
+    for (wanted, arguments) in [
+        (false, json!({ "codex_fast": false })),
+        (true, json!({ "codex_fast": true })),
+    ] {
+        let mut arguments = arguments;
+        arguments["action"] = json!("restart");
+        arguments["ticket_id"] = json!(quiet);
+        let restarted = agent_call(&f, &token, "tendly_ticket", arguments).await;
+        assert_eq!(restarted["isError"], false, "{restarted}");
+        assert_eq!(fast("QUIET"), wanted);
+    }
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][0]["codex_fast"], true);
+    f.state.chats.shutdown().await;
+
+    // A chat that is not running, by its own control.
+    for (model, supported, unstated) in [
+        ("silent", true, true),
+        ("offers", true, false),
+        ("without", false, false),
+        ("typed-by-hand", true, true),
+    ] {
+        let workspace = &f.state.store.list_workspaces().unwrap()[0];
+        let (status, chat) = call(
+            f.app(),
+            "POST",
+            &format!("/api/workspaces/{}/sessions", workspace.id),
+            json!({ "title": "Chat", "provider": "codex", "endpoint_profile_id": first,
+                "model": model, "interaction_mode": "structured" }),
+        )
+        .await;
+        assert!(status.is_success(), "{chat}");
+        let path = format!(
+            "/api/sessions/{}/conversation/speed",
+            chat["id"].as_str().unwrap()
+        );
+        let (_, speed) = call(f.app(), "GET", &path, json!(null)).await;
+        assert_eq!(speed["supported"], supported, "{model}: {speed}");
+        assert_eq!(speed["unstated"], unstated, "{model}: {speed}");
+        assert_eq!(speed["fast"], false, "{model}: {speed}");
+        let choice = json!({ "fast": true,
+            "configuration_revision": speed["configuration_revision"] });
+        let (status, speed) = call(f.app(), "PUT", &path, choice).await;
+        assert_eq!(status.is_success(), supported, "{model}: {speed}");
+    }
+    catalog.abort();
+}
+
 pub(super) fn reserve_balance(f: &Fixture, id: Uuid, remaining: f64, age_seconds: i64) {
     let checked_at = chrono::Utc::now() - chrono::Duration::seconds(age_seconds);
     let balance = json!({

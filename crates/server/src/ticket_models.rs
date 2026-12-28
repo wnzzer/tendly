@@ -9,7 +9,45 @@ pub(crate) struct Choice {
     id: String,
     name: String,
     codex_fast: bool,
+    /// The endpoint says nothing of Fast for this model (model_catalog.rs).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    codex_fast_unstated: bool,
     efforts: Vec<String>,
+}
+
+/// What an endpoint says of Fast for one model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FastTier {
+    Offered,
+    /// It says nothing: the person may ask, and the endpoint decides.
+    Unstated,
+    No,
+}
+
+/// What a Codex API endpoint says of Fast for each of its models, by the name
+/// the client runs them under.
+#[derive(Clone, Debug)]
+pub(crate) struct EndpointFast {
+    models: std::collections::HashMap<String, FastTier>,
+    others: FastTier,
+}
+
+impl EndpointFast {
+    #[cfg(test)]
+    pub(crate) fn fixture(models: &[(&str, FastTier)], others: FastTier) -> Self {
+        let models = models.iter().map(|(id, tier)| ((*id).into(), *tier));
+        Self {
+            models: models.collect(),
+            others,
+        }
+    }
+
+    pub(crate) fn of(&self, model: Option<&str>) -> FastTier {
+        model
+            .and_then(|model| self.models.get(model))
+            .copied()
+            .unwrap_or(self.others)
+    }
 }
 
 #[derive(Serialize)]
@@ -19,6 +57,9 @@ pub(crate) struct Options {
     efforts: Vec<String>,
     fetched_at: Option<DateTime<Utc>>,
     catalog_error: Option<String>,
+    /// The same for a model the list does not name, the default included.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    codex_fast_unstated: bool,
 }
 
 impl Options {
@@ -35,12 +76,34 @@ impl Options {
             .collect()
     }
 
-    pub(crate) fn supports_fast(&self, model: Option<&str>) -> bool {
-        model.or(self.default_model.as_deref()).is_some_and(|id| {
-            self.models
+    pub(crate) fn fast(&self, model: Option<&str>) -> FastTier {
+        let tier = |offered, unstated| match (offered, unstated) {
+            (true, _) => FastTier::Offered,
+            (_, true) => FastTier::Unstated,
+            _ => FastTier::No,
+        };
+        model
+            .or(self.default_model.as_deref())
+            .and_then(|id| self.models.iter().find(|choice| choice.id == id))
+            .map_or_else(
+                || tier(false, self.codex_fast_unstated),
+                |choice| tier(choice.codex_fast, choice.codex_fast_unstated),
+            )
+    }
+
+    /// For a running client, which goes by the names the aliases stand for.
+    pub(crate) fn endpoint_fast(&self, profile: &EndpointProfile) -> EndpointFast {
+        EndpointFast {
+            models: self
+                .models
                 .iter()
-                .any(|choice| choice.id == id && choice.codex_fast)
-        })
+                .map(|choice| {
+                    let runs = profile.model_aliases.get(&choice.id).unwrap_or(&choice.id);
+                    (runs.clone(), self.fast(Some(&choice.id)))
+                })
+                .collect(),
+            others: self.fast(Some("")),
+        }
     }
 
     fn efforts_for(&self, model: Option<&str>) -> &[String] {
@@ -92,6 +155,7 @@ pub(crate) async fn options(state: &AppState, profile: &EndpointProfile) -> Opti
     {
         ids.push(model.clone());
     }
+    let api = model_catalog::codex_api(state, profile);
     let key = crate::endpoint_health::Key::new(state, profile);
     let models = ids
         .into_iter()
@@ -102,9 +166,12 @@ pub(crate) async fn options(state: &AppState, profile: &EndpointProfile) -> Opti
         })
         .map(|id| {
             let entry = entries.iter().find(|entry| entry.id == id);
+            let runs = profile.model_aliases.get(&id).unwrap_or(&id);
+            let listed = entries.iter().find(|entry| entry.id == *runs);
             Choice {
                 codex_fast: profile.provider == ProviderKind::Codex
-                    && entry.is_some_and(|e| e.codex_fast),
+                    && listed.is_some_and(|e| e.codex_fast),
+                codex_fast_unstated: api && listed.is_none_or(|e| e.codex_fast_unstated),
                 name: entry.map_or_else(|| id.clone(), |entry| entry.name.clone()),
                 efforts: entry
                     .filter(|entry| entry.reports_efforts)
@@ -119,6 +186,7 @@ pub(crate) async fn options(state: &AppState, profile: &EndpointProfile) -> Opti
         efforts: fallback,
         fetched_at: catalog.as_ref().map(|catalog| catalog.fetched_at),
         catalog_error,
+        codex_fast_unstated: api,
     }
 }
 
@@ -186,7 +254,7 @@ pub(crate) async fn speed(
 ) -> Result<bool, ApiError> {
     if requested == Some(true)
         && (profile.provider != ProviderKind::Codex
-            || !options(state, profile).await.supports_fast(model))
+            || options(state, profile).await.fast(model) == FastTier::No)
     {
         return Err(ApiError::bad(
             "This endpoint and model do not advertise Codex Fast. Choose Standard.",
