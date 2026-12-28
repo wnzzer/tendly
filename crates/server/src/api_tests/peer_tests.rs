@@ -1489,10 +1489,7 @@ async fn two_machines_paired_over_another_way_find_the_lan_they_are_both_on() {
     // Served on every address, as `tendly --lan` does.
     let listener = listen(SocketAddr::from(([0, 0, 0, 0], 0))).await;
     let port = listener.local_addr().unwrap().port();
-    let there = Fixture::new(
-        SocketAddr::from(([0, 0, 0, 0], port)),
-        Some("there-token"),
-    );
+    let there = Fixture::new(SocketAddr::from(([0, 0, 0, 0], port)), Some("there-token"));
     let Some(lan) = crate::peer_route::listening_lan(&there.state.security) else {
         return; // This machine is on no LAN.
     };
@@ -1600,7 +1597,11 @@ async fn reached_another_way_it_says_what_is_wrong_with_the_lan_address() {
         (&json!(lan), &json!("lan")),
         "{peer}"
     );
-    assert!(unused["problem"].as_str().is_some_and(|why| !why.is_empty()));
+    assert!(
+        unused["problem"]
+            .as_str()
+            .is_some_and(|why| !why.is_empty())
+    );
     stop(server).await;
 }
 

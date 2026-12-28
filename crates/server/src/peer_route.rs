@@ -1230,9 +1230,8 @@ mod tests {
 
     #[test]
     fn a_network_has_the_addresses_its_prefix_names() {
-        let is = |own: &str, prefix, ip: &str| {
-            within(own.parse().unwrap(), prefix, ip.parse().unwrap())
-        };
+        let is =
+            |own: &str, prefix, ip: &str| within(own.parse().unwrap(), prefix, ip.parse().unwrap());
         assert!(is("192.168.0.5", 24, "192.168.0.254"));
         assert!(!is("192.168.0.5", 24, "192.168.1.5"));
         assert!(is("10.100.5.41", 22, "10.100.7.9"));
