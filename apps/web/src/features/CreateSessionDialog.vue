@@ -140,7 +140,8 @@ function setupSaved(workspace: Workspace) {
   editingSetup.value = false;
   emit("workspace", workspace);
 }
-const ephemeralSupported = computed(() => backendCapabilities.ephemeralSessions);
+/** Closing its window discards only a session of this machine: one on another would go on there unseen. */
+const ephemeralSupported = computed(() => backendCapabilities.ephemeralSessions && !props.machine);
 const environmentDrafts = ref(new Map<string, EnvironmentRow[]>());
 const environmentScope = computed(() => JSON.stringify([props.workspace.id, provider.value, profileId.value]));
 const environmentDraft = computed({

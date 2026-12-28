@@ -117,10 +117,16 @@ for (const [name, workspace, via] of [['mac', 'Shop', 'borrowed'], ['studio', 'F
     await dialog.locator('input[required]').fill(`made from box on ${name}`);
     await dialog.getByText('隔离任务', { exact: true }).click();
     await until(async () => (await dialog.locator('.session-place-fields select').innerText()).includes('main'), 10000, 'its branches');
+    // Closing a window here discards nothing there, so none that promises it is offered.
+    assert.equal(await dialog.getByText('临时窗口', { exact: true }).count(), 0);
     if (name === 'mac') await shoot(page, 'new-session-there');
     await dialog.getByText('当前目录', { exact: true }).click();
     await dialog.locator('.endpoint-picker-list label').first().click();
-    await dialog.locator('button[type=submit]').click();
+    const [asked] = await Promise.all([
+      page.waitForRequest(request => request.method() === 'POST' && /\/workspaces\/[^/]+\/sessions$/.test(new URL(request.url()).pathname)),
+      dialog.locator('button[type=submit]').click(),
+    ]);
+    assert.ok(!('ephemeral' in asked.postDataJSON()), 'nor asked for');
     await dialog.waitFor({ state: 'detached' });
 
     const pane = page.locator(`.remote-pane[data-machine="${name}"]`).filter({ visible: true });
@@ -128,6 +134,7 @@ for (const [name, workspace, via] of [['mac', 'Shop', 'borrowed'], ['studio', 'F
     await input.waitFor({ timeout: 20000 });
     const made = (await theirs.api('/sessions')).find(session => session.title === `made from box on ${name}`);
     assert.ok(made, 'it is on that machine');
+    assert.equal(made.ephemeral, false);
     assert.equal((await boxs.api('/sessions')).some(session => session.title === made.title), false);
 
     await input.fill('Look at `src/main.rs:2`');
