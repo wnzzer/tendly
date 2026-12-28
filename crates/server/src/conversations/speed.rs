@@ -178,35 +178,51 @@ async fn status(state: &AppState, session: &Session) -> Result<Status> {
     })
 }
 
-/// Why the Fast a session has cannot go with it to another model on the same
-/// API endpoint; none when it can, or may. `chosen` is a model as a person
-/// names it, else the id the client is asked for. May read lists: call it
-/// without the operations lock.
+/// Whether the Fast a session has can go with it to another model.
+pub(super) enum Lost {
+    /// It can, or may, or there is none.
+    No,
+    Because(&'static str),
+    /// The lists take longer than a switch waits.
+    Later(tokio::task::JoinHandle<crate::ticket_models::Options>),
+}
+
+/// The same for a model on the same API endpoint. `chosen` is a model as a
+/// person names it, else the id the client is asked for. May read lists: call
+/// it without the operations lock.
 pub(super) async fn lost_on(
     state: &AppState,
     session: &Session,
     profile: &tendly_domain::EndpointProfile,
     model: Option<&str>,
     chosen: bool,
-) -> Result<Option<&'static str>> {
+) -> Result<Lost> {
     let id = session.id;
     if !codex_chat(session)
         || !crate::model_catalog::codex_api(state, profile)
         || !db(state, move |s| s.codex_fast(id)).await?
     {
-        return Ok(None);
+        return Ok(Lost::No);
     }
-    // A switch does not wait long for a list: the turn itself is judged again.
-    let options = crate::ticket_models::options(state, profile);
-    let Ok(options) = tokio::time::timeout(Duration::from_secs(5), options).await else {
-        return Ok(None);
+    let mut reading = {
+        let (state, profile) = (state.clone(), profile.clone());
+        tokio::spawn(async move { crate::ticket_models::options(&state, &profile).await })
+    };
+    let options = match tokio::time::timeout(Duration::from_secs(5), &mut reading).await {
+        Ok(Ok(options)) => options,
+        Ok(Err(_)) => return Ok(Lost::No),
+        Err(_) => return Ok(Lost::Later(reading)),
     };
     let tier = if chosen {
         options.fast(model)
     } else {
         options.fast_as(model)
     };
-    Ok(match tier {
+    Ok(turned_off(tier).map_or(Lost::No, Lost::Because))
+}
+
+fn turned_off(tier: FastTier) -> Option<&'static str> {
+    match tier {
         FastTier::Unknown => Some(
             "Codex does not know this model, so Fast was turned off. The next turn uses Standard.",
         ),
@@ -214,12 +230,62 @@ pub(super) async fn lost_on(
             "This model does not offer Fast, so Fast was turned off. The next turn uses Standard.",
         ),
         _ => None,
-    })
+    }
+}
+
+/// What a switch to another model does to a session's Fast. Under the
+/// operations lock.
+pub(super) async fn lose(state: &AppState, session: &Session, lost: Lost) -> Result<()> {
+    match lost {
+        Lost::No => {}
+        Lost::Because(why) => turn_off(state, session.id, why).await?,
+        Lost::Later(reading) => decide_later(state, session, reading),
+    }
+    Ok(())
+}
+
+/// Judges the model a session has once the lists are there, after a switch
+/// that did not wait for them. A turn sent meanwhile was judged by itself.
+fn decide_later(
+    state: &AppState,
+    session: &Session,
+    reading: tokio::task::JoinHandle<crate::ticket_models::Options>,
+) {
+    let (state, id, endpoint) = (state.clone(), session.id, session.endpoint_profile_id);
+    tokio::spawn(async move {
+        let Ok(options) = reading.await else { return };
+        let _operations = state.operations.lock().await;
+        let Ok(session) = session_record(&state, id).await else {
+            return;
+        };
+        let Some(profile) = api_profile(&state, &session) else {
+            return;
+        };
+        if session.endpoint_profile_id != endpoint
+            || !db(&state, move |s| s.codex_fast(id)).await.unwrap_or(false)
+        {
+            return;
+        }
+        let why = match state.chats.get(id).filter(|r| r.running()) {
+            // The client knows which model it is on by now.
+            Some(runtime) => match runtime.speed.lock().expect("Codex speed").settle() {
+                Some(Err(Unsent::UnknownModel)) => turned_off(FastTier::Unknown),
+                Some(Err(Unsent::EndpointNoFast | Unsent::ClientModel)) => turned_off(FastTier::No),
+                _ => None,
+            },
+            None => turned_off(options.fast(profile.model.as_deref())),
+        };
+        if let Some(why) = why
+            && let Err(error) = turn_off(&state, id, why).await
+        {
+            tracing::warn!(error = %error.message, session = %id, "Fast stays chosen for a model without it");
+        }
+    });
 }
 
 /// Puts a session whose new model is without Fast back to Standard, and says
 /// so in its conversation. Under the operations lock.
-pub(super) async fn turn_off(state: &AppState, id: SessionId, why: &'static str) -> Result<()> {
+async fn turn_off(state: &AppState, id: SessionId, why: &'static str) -> Result<()> {
     {
         let _change = crate::orchestrator::CHANGES.lock().await;
         db(state, move |s| s.set_codex_fast(id, false)).await?;
@@ -232,6 +298,18 @@ pub(super) async fn turn_off(state: &AppState, id: SessionId, why: &'static str)
         .chats
         .publish(id, json!({"type":"codex_speed_changed"}));
     Ok(())
+}
+
+/// Whether the speed of this session is judged by the list read as `key`, and
+/// is to be asked for again when that changes.
+pub(super) async fn judged_by(state: &AppState, id: SessionId, key: &str) -> bool {
+    session_record(state, id).await.is_ok_and(|session| {
+        codex_chat(&session)
+            && session
+                .endpoint_snapshot
+                .as_ref()
+                .is_some_and(|profile| crate::model_catalog::judges(state, profile, key))
+    })
 }
 
 pub(super) async fn read(

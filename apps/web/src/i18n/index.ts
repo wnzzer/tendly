@@ -1940,6 +1940,14 @@ export const zhCN: Readonly<Record<string, string>> = {
   "The next turn uses Standard.": "下一轮使用 Standard。",
   "The last turn used Standard; Fast was not sent.": "上轮使用 Standard，Fast 没有发出。",
   "Fast was turned off: this model cannot use it.": "已从 Fast 切回 Standard：这个模型不能用 Fast。",
+  "Tickets on a paired machine do not support Fast yet. Choose Standard.":
+    "配对机器上的工单暂不支持 Fast，请选择 Standard。",
+  "Fast was turned off: tickets on a paired machine do not support Fast yet. The ticket now uses Standard.":
+    "配对机器上的工单暂不支持 Fast，已切回 Standard。",
+  "Fast was turned off: it would not be sent for this model, which has no Fast on this endpoint or is unknown to Codex. The ticket now uses Standard.":
+    "这个模型在当前接口上没有 Fast，或 Codex 不认识它，工单已从 Fast 切回 Standard。",
+  "Fast was turned off: it does not carry over to another endpoint. The ticket now uses Standard; set codex_fast to true to choose it there.":
+    "换到另一个接口时不沿用 Fast，工单已切回 Standard；需要的话可在新接口上重新选择 Fast。",
   "This model does not offer Fast, so Fast was turned off. The next turn uses Standard.":
     "这个模型未提供 Fast，已切回 Standard，下一轮使用 Standard。",
   "Codex does not know this model, so Fast was turned off. The next turn uses Standard.":

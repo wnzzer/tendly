@@ -294,6 +294,103 @@ async fn ticket_machine_refuses_what_a_ticket_elsewhere_cannot_do() {
     stop(other.server).await;
 }
 
+/// A run on another machine is not told of Fast, so no ticket there has it.
+#[tokio::test]
+async fn ticket_machine_refuses_fast_and_drops_the_one_a_ticket_had() {
+    const REFUSED: &str = "Tickets on a paired machine do not support Fast yet";
+    let f = here();
+    let (_, token) = brain_with_token(&f).await;
+    let other = there(&f, peers::Grant::Spawn).await;
+    let fast = json!({ "codex_fast": true });
+    let asks = with(remote(&f, &other, "A"), fast.clone());
+    refused(&plan(&f, &token, json!([asks.clone()])).await, REFUSED);
+
+    let tickets = json!([
+        with(remote(&f, &other, "A"), json!({ "codex_fast": false })),
+        ticket(&f, "B", &[], "conclusion"),
+        ticket(&f, "C", &[], "conclusion"),
+    ]);
+    let planned = tool_text(&plan(&f, &token, tickets).await);
+    let [a, b, c] = [0, 1, 2].map(|at| &planned["tickets"][at]["id"]);
+    let requirement = planned["requirement_id"].as_str().unwrap();
+    let add = json!({ "action": "add", "requirement_id": requirement,
+        "ticket": with(asks, json!({ "key": "D" })) });
+    let added = agent_call(&f, &token, "tendly_ticket", add).await;
+    refused(&added, REFUSED);
+    refused(&update(&f, &token, a, fast.clone()).await, REFUSED);
+    let endpoint = other.f.endpoint("codex");
+    let executor = json!({ "provider": "codex", "endpoint_id": endpoint, "codex_fast": true });
+    let path = format!("/api/orchestrator/tickets/{}/executor", a.as_str().unwrap());
+    let (code, said) = call(f.app(), "PUT", &path, executor).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{said}");
+    assert!(said.to_string().contains(REFUSED), "{said}");
+
+    // Moved there, one that had Fast here is Standard, and that is said.
+    let change = |id: &Value, change: &dyn Fn(&mut tendly_domain::Ticket)| {
+        let mut ticket = record(&f, id);
+        change(&mut ticket);
+        f.state.store.update_ticket(&ticket).unwrap();
+    };
+    change(b, &|ticket| ticket.codex_fast = true);
+    let go = json!({ "machine": other.id, "endpoint_id": endpoint });
+    refused(
+        &update(&f, &token, b, with(go.clone(), fast.clone())).await,
+        REFUSED,
+    );
+    let went = update(&f, &token, b, go).await;
+    assert_eq!(went["isError"], false, "{went}");
+    let note = tool_text(&went)["codex_fast_note"].to_string();
+    assert!(note.contains("tickets on a paired machine"), "{went}");
+    assert!(!record(&f, b).codex_fast);
+
+    // The same for one that has started, by the tool and by the page.
+    let worker = f
+        .state
+        .store
+        .create_session(record(&f, c).workspace_id, ProviderKind::Codex, "worker")
+        .unwrap();
+    change(c, &|ticket| {
+        ticket.codex_fast = true;
+        ticket.stage = TicketStage::Running;
+        ticket.session_id = Some(worker.id);
+    });
+    let go = json!({ "machine": other.id, "provider": "codex", "endpoint_id": endpoint });
+    let tool = with(go.clone(), json!({ "action": "restart", "ticket_id": c }));
+    let asked = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        with(tool, json!({ "codex_fast": true })),
+    );
+    refused(&asked.await, REFUSED);
+    assert!(record(&f, c).codex_fast && record(&f, c).machine.is_none());
+    let path = format!("/api/orchestrator/tickets/{}/restart", c.as_str().unwrap());
+    let (code, said) = call(f.app(), "POST", &path, with(go.clone(), fast)).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{said}");
+    let (code, said) = call(f.app(), "POST", &path, go.clone()).await;
+    assert_eq!(code, StatusCode::OK, "{said}");
+    let note = said["codex_fast_note"].to_string();
+    assert!(note.contains("tickets on a paired machine"), "{said}");
+    assert!(!record(&f, c).codex_fast && record(&f, c).machine == Some(other.id));
+
+    // One saved by a version that let it have Fast is not shown with it, and
+    // is sent out anew without anyone choosing a speed.
+    change(c, &|ticket| ticket.codex_fast = true);
+    let view = view_of(&f, requirement).await;
+    let shown = |view: &Value| {
+        let tickets = view["tickets"].as_array().unwrap();
+        let row = tickets.iter().find(|ticket| ticket["id"] == *c).unwrap();
+        row["codex_fast"].clone()
+    };
+    assert_eq!(shown(&view), false);
+    let list = tool_text(&agent_call(&f, &token, "tendly_ticket", json!({"action":"list"})).await);
+    assert_eq!(shown(&list["requirements"][0]), false);
+    let (code, said) = call(f.app(), "POST", &path, go).await;
+    assert_eq!(code, StatusCode::OK, "{said}");
+    assert!(!record(&f, c).codex_fast);
+    stop(other.server).await;
+}
+
 #[tokio::test]
 async fn ticket_machine_asks_that_machine_whether_it_takes_tickets() {
     let f = here();

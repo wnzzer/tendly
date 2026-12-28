@@ -804,7 +804,7 @@ async fn select_model(
             (Some(profile), Some(model)) => {
                 speed::lost_on(&state, &session, profile, Some(model), false).await?
             }
-            _ => None,
+            _ => speed::Lost::No,
         }
     };
     let _guard = state.operations.lock().await;
@@ -853,8 +853,8 @@ async fn select_model(
         .send(model_command(model.as_deref(), depth.as_ref()))
         .await?;
     // A client refuses another model in the middle of a turn.
-    if let Some(why) = lost.filter(|_| runtime.idle()) {
-        speed::turn_off(&state, id, why).await?;
+    if runtime.idle() {
+        speed::lose(&state, &session, lost).await?;
     }
     Ok(accepted(None, false))
 }
@@ -1018,10 +1018,10 @@ async fn configuration(
                         let model = model.or(profile.model.as_deref());
                         speed::lost_on(&state, &session, &profile, model, true).await?
                     }
-                    None => None,
+                    None => speed::Lost::No,
                 }
             }
-            _ => None,
+            _ => speed::Lost::No,
         }
     };
     let _guard = state.operations.lock().await;
@@ -1095,8 +1095,8 @@ async fn configuration(
             "The session must be idle or stopped before changing its endpoint",
         ));
     }
-    if let Some(why) = lost.filter(|_| switching.is_none()) {
-        speed::turn_off(&state, id, why).await?;
+    if switching.is_none() {
+        speed::lose(&state, &session, lost).await?;
     }
     if let Some(pid) = switching {
         crate::preferences::remember_endpoint(&state, session.provider, pid).await;

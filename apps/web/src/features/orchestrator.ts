@@ -542,6 +542,8 @@ export interface RequirementView {
   requirement: Requirement;
   tickets: Ticket[];
   progress: Progress;
+  /** In the answer to an action: why the ticket lost its Fast by it. */
+  codex_fast_note?: string;
   /** From the panel's brief list: long text is cut and a finished requirement's
    * tickets lack their reports and reviewer details; its page reads it in full. */
   brief?: boolean;
@@ -1054,6 +1056,7 @@ export interface TicketConfiguration {
   endpointId: string;
   model: string;
   effort: string;
+  /** Left out unless the person chose a speed: the server decides whether the ticket's own can go on. */
   codex_fast?: boolean;
 }
 

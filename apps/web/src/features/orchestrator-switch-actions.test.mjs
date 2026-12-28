@@ -67,6 +67,7 @@ async function openPane() {
       return new Promise(done =>
         held.push({
           path: url.pathname,
+          body: init.body && JSON.parse(init.body),
           answer: body => done(json(body)),
           refuse: message => done(json({ error: message }, 409)),
         }),
@@ -139,6 +140,28 @@ for (const [name, send] of [
     assert.equal(state.pending.size, 0, "the hold is let go");
     assert.equal(state.views[0].requirement.id, "r-b");
   });
+
+test("a speed nobody chose is left out, and the answer that it was dropped is shown", async () => {
+  const { toasts } = await compiled.load("features/toasts.ts");
+  toasts.splice(0);
+  const { state, held, shown } = await openPane();
+  const to = { provider: "codex", endpointId: "e", model: "", effort: "" };
+  const note =
+    "Fast was turned off: tickets on a paired machine do not support Fast yet. The ticket now uses Standard.";
+  void state.sendOutAnew(shown("a1"), to, "m");
+  assert.ok(!("codex_fast" in held[0].body));
+  held[0].answer({ ...view("r-a", [ticket("a1"), ticket("a2")]), codex_fast_note: note });
+  await settled();
+  assert.deepEqual(
+    toasts.map(({ message, tone }) => [message, tone]),
+    [["配对机器上的工单暂不支持 Fast，已切回 Standard。", "warn"]],
+  );
+  toasts.splice(0);
+  void state.sendOutAnew(shown("a2"), to, "m");
+  held[1].answer(view("r-a", [ticket("a1"), ticket("a2")]));
+  await settled();
+  assert.equal(toasts.length, 0);
+});
 
 test("reviews ended for another super agent leave no line in this one", async () => {
   const { state, held, show, shown } = await openPane();

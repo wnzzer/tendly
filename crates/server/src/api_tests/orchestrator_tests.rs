@@ -4666,6 +4666,165 @@ async fn fast_on_an_api_endpoint_is_the_persons_to_choose_when_it_says_nothing()
     catalog.abort();
 }
 
+/// An endpoint of one's own whose first answer waits for `held`, which runs
+/// before it is given; the requests after it are answered at once.
+async fn holding_list(
+    held: impl FnOnce() -> futures_util::future::BoxFuture<'static, ()> + Send + 'static,
+    early: Value,
+    late: Value,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let held = Arc::new(std::sync::Mutex::new(Some(held)));
+    let answer = move || {
+        let (held, early, late) = (held.lock().unwrap().take(), early.clone(), late.clone());
+        async move {
+            let Some(held) = held else {
+                return axum::Json(json!({ "data": [late] }));
+            };
+            held().await;
+            axum::Json(json!({ "data": [early] }))
+        }
+    };
+    let app = Router::new().route("/v1/models", axum::routing::get(answer));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, server)
+}
+
+/// The list a restart reads is held until another speed is saved with the
+/// worker that is being replaced, so the order is always the same.
+#[tokio::test]
+async fn a_restart_keeps_the_fast_or_standard_saved_while_it_is_on_its_way() {
+    // Whether it waits for quota, what the ticket had, what the restart asks
+    // for, what is saved meanwhile, and what the ticket has in the end.
+    for (queued, had, asked, saved, kept) in [
+        (false, true, None, false, false),
+        (true, true, None, false, false),
+        (false, true, Some(true), false, false),
+        (false, false, None, true, true),
+        (true, false, None, true, true),
+        (false, false, Some(false), true, false),
+        (false, false, Some(true), true, true),
+    ] {
+        let case = format!("queued {queued}, had {had}, asked {asked:?}, saved {saved}");
+        let (f, _, token, first, _) = stall_fixture().await;
+        let row = json!({ "id": "silent", "object": "model" });
+        let (url, plain) = holding_list(|| Box::pin(async {}), row.clone(), row.clone()).await;
+        let endpoint: Uuid = first["id"].as_str().unwrap().parse().unwrap();
+        let point_at = |url: String| {
+            let store = &f.state.store;
+            let mut profile = store.get_endpoint_profile(endpoint).unwrap().unwrap();
+            profile.endpoint_url = Some(url);
+            profile.model = Some("silent".into());
+            store.update_endpoint_profile(&profile).unwrap();
+        };
+        point_at(url);
+        let spec = json!({
+            "key": "A", "title": "A", "task": "Do it", "provider": "codex",
+            "endpoint_id": endpoint, "deliverable": "conclusion", "codex_fast": had,
+        });
+        let (_, ids) = approved(&f, &token, json!([spec])).await;
+        crate::scheduler::pass(&f.state).await;
+        let id = &ids["A"];
+        let ticket = || f.state.store.ticket(id.parse().unwrap()).unwrap().unwrap();
+        assert_eq!(ticket().codex_fast, had, "{case}");
+        let worker = ticket().session_id.expect("a worker");
+        let path = format!("/api/sessions/{worker}/conversation/speed");
+        let (_, speed) = call(f.app(), "GET", &path, Value::Null).await;
+
+        // The same endpoint at an address whose list is not read yet.
+        let answered = Arc::new(std::sync::Mutex::new(None));
+        let (app, state, seen) = (f.app(), f.state.clone(), answered.clone());
+        let save = move || -> futures_util::future::BoxFuture<'static, ()> {
+            Box::pin(async move {
+                let code = if saved {
+                    // The fixture's client has no Fast to choose by the route.
+                    state.store.set_codex_fast(worker, true).unwrap();
+                    StatusCode::OK
+                } else {
+                    let ticket = state.store.ticket_of_session(worker).unwrap().unwrap();
+                    let choice = json!({ "fast": false, "ticket_id": ticket.id,
+                        "configuration_revision": speed["configuration_revision"] });
+                    call(app, "PUT", &path, choice).await.0
+                };
+                *seen.lock().unwrap() = Some(code);
+            })
+        };
+        let (url, held) = holding_list(save, row.clone(), row).await;
+        point_at(url);
+        if queued {
+            reserve_balance(&f, endpoint, 5.0, 0);
+        }
+        let restart = format!("/api/orchestrator/tickets/{id}/restart");
+        let mut change = json!({});
+        if let Some(asked) = asked {
+            change["codex_fast"] = json!(asked);
+        }
+        let (code, view) = call(f.app(), "POST", &restart, change).await;
+        assert_eq!(code, StatusCode::OK, "{case}: {view}");
+        assert_eq!(*answered.lock().unwrap(), Some(StatusCode::OK), "{case}");
+        assert_eq!(ticket().stage == TicketStage::Queued, queued, "{case}");
+        assert_eq!(ticket().codex_fast, kept, "{case}");
+        if queued {
+            reserve_balance(&f, endpoint, 90.0, 0);
+            crate::scheduler::pass(&f.state).await;
+        }
+        let next = ticket().session_id.unwrap();
+        assert_ne!(next, worker, "{case}");
+        assert_eq!(ticket().codex_fast, kept, "{case}");
+        assert_eq!(f.state.store.codex_fast(next).unwrap(), kept, "{case}");
+        f.state.chats.shutdown().await;
+        plain.abort();
+        held.abort();
+    }
+}
+
+/// The first read of an endpoint's list is held until a later one has been
+/// answered: what it says then is old, wherever it is used.
+#[tokio::test]
+async fn model_catalog_read_earlier_and_answered_later_does_not_replace_a_newer_one() {
+    let (f, _, _, first, _) = stall_fixture().await;
+    let (begun, begins) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let hold = move || -> futures_util::future::BoxFuture<'static, ()> {
+        Box::pin(async move {
+            begun.send(()).unwrap();
+            released.await.unwrap();
+        })
+    };
+    let (url, server) = holding_list(
+        hold,
+        json!({ "id": "one", "object": "model" }),
+        json!({ "id": "one", "serviceTiers": [] }),
+    )
+    .await;
+    let endpoint: Uuid = first["id"].as_str().unwrap().parse().unwrap();
+    let mut profile = f
+        .state
+        .store
+        .get_endpoint_profile(endpoint)
+        .unwrap()
+        .unwrap();
+    profile.endpoint_url = Some(url);
+    let early = tokio::spawn({
+        let (state, profile) = (f.state.clone(), profile.clone());
+        async move { crate::model_catalog::discover_cached(&state, &profile).await }
+    });
+    begins.await.unwrap();
+    let silent = |list: &crate::model_catalog::ModelCatalog| list.models[0].codex_fast_unstated;
+    let refreshed = crate::model_catalog::refresh(&f.state, &profile)
+        .await
+        .unwrap();
+    assert!(!silent(&refreshed));
+    release.send(()).unwrap();
+    let early = early.await.unwrap().unwrap();
+    let kept = crate::model_catalog::cached(&f.state, &profile).unwrap();
+    assert!(!silent(&kept), "the older answer replaced the newer");
+    assert!(!silent(&early), "whoever waited for it was given the older");
+    f.state.chats.shutdown().await;
+    server.abort();
+}
+
 pub(super) fn reserve_balance(f: &Fixture, id: Uuid, remaining: f64, age_seconds: i64) {
     let checked_at = chrono::Utc::now() - chrono::Duration::seconds(age_seconds);
     let balance = json!({

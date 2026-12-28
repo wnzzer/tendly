@@ -286,13 +286,25 @@ pub(crate) fn parse_models(value: Value, source_url: String) -> Result<ModelCata
 }
 /// A value read from somewhere slow, kept: a fresh one is returned as it is,
 /// a stale one as it is while one refresh runs in the background, and only
-/// the first read for a key waits. A failed refresh keeps what was there.
+/// the first read for a key waits. A failed refresh keeps what was there, and
+/// so does one that began before the read that is kept: answers may cross.
 pub struct Revalidating<T> {
-    entries: std::sync::Mutex<std::collections::HashMap<String, (tokio::time::Instant, T)>>,
+    entries: std::sync::Mutex<std::collections::HashMap<String, Kept<T>>>,
     refreshing: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Numbers the reads in the order they begin.
+    reads: std::sync::atomic::AtomicU64,
+    /// The key of each value as it is kept.
+    changes: tokio::sync::broadcast::Sender<String>,
     fresh: Duration,
     /// An entry not read for this long is forgotten (an edited profile's).
     keep: Duration,
+}
+
+struct Kept<T> {
+    at: tokio::time::Instant,
+    /// The read it came from; see [`Revalidating::begin`].
+    read: u64,
+    value: T,
 }
 
 impl<T: Clone + Send + 'static> Revalidating<T> {
@@ -300,6 +312,8 @@ impl<T: Clone + Send + 'static> Revalidating<T> {
         std::sync::Arc::new(Self {
             entries: Default::default(),
             refreshing: Default::default(),
+            reads: Default::default(),
+            changes: tokio::sync::broadcast::channel(64).0,
             fresh,
             keep,
         })
@@ -315,7 +329,7 @@ impl<T: Clone + Send + 'static> Revalidating<T> {
             .lock()
             .expect("revalidating cache")
             .get(&key)
-            .cloned();
+            .map(|kept| (kept.at, kept.value.clone()));
         if let Some((at, value)) = cached {
             if at.elapsed() >= self.fresh
                 && self
@@ -325,9 +339,10 @@ impl<T: Clone + Send + 'static> Revalidating<T> {
                     .insert(key.clone())
             {
                 let cache = self.clone();
+                let read = self.begin();
                 tokio::spawn(async move {
                     if let Ok(value) = fetch().await {
-                        cache.store(key.clone(), value);
+                        cache.store(key.clone(), read, value);
                     }
                     cache
                         .refreshing
@@ -338,9 +353,9 @@ impl<T: Clone + Send + 'static> Revalidating<T> {
             }
             return Ok(value);
         }
+        let read = self.begin();
         let value = fetch().await?;
-        self.store(key, value.clone());
-        Ok(value)
+        Ok(self.store(key, read, value))
     }
     /// What is kept for `key`, fresh or not, without reading anything.
     pub fn peek(&self, key: &str) -> Option<T> {
@@ -348,12 +363,33 @@ impl<T: Clone + Send + 'static> Revalidating<T> {
             .lock()
             .expect("revalidating cache")
             .get(key)
-            .map(|(_, value)| value.clone())
+            .map(|kept| kept.value.clone())
     }
-    pub(crate) fn store(&self, key: String, value: T) {
-        let mut entries = self.entries.lock().expect("revalidating cache");
-        entries.retain(|_, (at, _)| at.elapsed() < self.keep);
-        entries.insert(key, (tokio::time::Instant::now(), value));
+    /// The number of a read that begins now, to store its answer with.
+    pub(crate) fn begin(&self) -> u64 {
+        1 + self
+            .reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Keeps what read number `read` answered, unless a later one has answered
+    /// already. Returns what is kept now.
+    pub(crate) fn store(&self, key: String, read: u64, value: T) -> T {
+        {
+            let mut entries = self.entries.lock().expect("revalidating cache");
+            entries.retain(|_, kept| kept.at.elapsed() < self.keep);
+            if let Some(kept) = entries.get(&key).filter(|kept| kept.read > read) {
+                return kept.value.clone();
+            }
+            let at = tokio::time::Instant::now();
+            let value = value.clone();
+            entries.insert(key.clone(), Kept { at, read, value });
+        }
+        let _ = self.changes.send(key);
+        value
+    }
+    /// The keys whose value is stored from now on.
+    pub(crate) fn changes(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.changes.subscribe()
     }
 }
 
@@ -397,6 +433,12 @@ pub async fn discover_cached(
         .await
 }
 
+/// Whether the list kept under `key` is one that the Fast of a session on this
+/// profile is judged by.
+pub(crate) fn judges(state: &crate::AppState, profile: &EndpointProfile, key: &str) -> bool {
+    key == cache_key(state, profile) || (key == codex_list_key(state) && codex_api(state, profile))
+}
+
 fn codex_list_key(state: &crate::AppState) -> String {
     let program = crate::clients::program(&state.state_dir, &tendly_domain::ProviderKind::Codex);
     format!("codex-own-list:{program}")
@@ -428,8 +470,8 @@ pub(crate) async fn codex_list(
             has_more: false,
             fetched_at: chrono::Utc::now(),
         };
-        state.model_catalog.store(key, none.clone());
-        none
+        // Numbered before any read: an answer that is there stays.
+        state.model_catalog.store(key, 0, none)
     });
     (!list.models.is_empty()).then_some(list)
 }
@@ -449,7 +491,8 @@ pub(crate) fn remember_codex_list(state: &crate::AppState, rows: Option<Value>) 
     match rows {
         Some(rows) => {
             let list = parse_models(rows, "fixture".into()).unwrap();
-            state.model_catalog.store(key, list);
+            let read = state.model_catalog.begin();
+            state.model_catalog.store(key, read, list);
         }
         None => drop(state.model_catalog.entries.lock().unwrap().remove(&key)),
     }
@@ -458,9 +501,10 @@ pub(crate) fn remember_codex_list(state: &crate::AppState, rows: Option<Value>) 
 /// Keep `catalog` as this profile's list, as a read would.
 #[cfg(test)]
 pub(crate) fn remember(state: &crate::AppState, profile: &EndpointProfile, catalog: ModelCatalog) {
+    let read = state.model_catalog.begin();
     state
         .model_catalog
-        .store(cache_key(state, profile), catalog);
+        .store(cache_key(state, profile), read, catalog);
 }
 
 /// The list last read for this profile, if any, without asking again.
@@ -473,9 +517,9 @@ pub async fn refresh(
     profile: &EndpointProfile,
 ) -> Result<ModelCatalog, ApiError> {
     let key = cache_key(state, profile);
+    let read = state.model_catalog.begin();
     let catalog = discover_inner(state, profile, true).await?;
-    state.model_catalog.store(key, catalog.clone());
-    Ok(catalog)
+    Ok(state.model_catalog.store(key, read, catalog))
 }
 
 /// Reads every profile's model list in the background as the server starts,
@@ -942,6 +986,25 @@ mod revalidating_tests {
             cache.get("p".into(), counted(&calls, "v4")).await,
             Ok("v2".into())
         );
+    }
+
+    #[tokio::test]
+    async fn an_answer_counts_from_when_it_was_asked_for_and_only_a_kept_one_is_told() {
+        let cache = Revalidating::new(Duration::from_secs(300), Duration::from_secs(3600));
+        let mut changes = cache.changes();
+        let keep = |read, value: &str| cache.store("p".into(), read, value.to_owned());
+        // What stands in for a failed read gives way to any answer, never the reverse.
+        let (early, late) = (cache.begin(), cache.begin());
+        assert_eq!(keep(0, "none"), "none");
+        assert_eq!(keep(late, "new"), "new");
+        assert_eq!(keep(early, "old"), "new");
+        assert_eq!(keep(0, "none"), "new");
+        assert_eq!(cache.peek("p").as_deref(), Some("new"));
+        assert_eq!(keep(cache.begin(), "newer"), "newer");
+        for _ in ["none", "new", "newer"] {
+            assert_eq!(changes.try_recv().unwrap(), "p");
+        }
+        assert!(changes.try_recv().is_err());
     }
 
     #[tokio::test(start_paused = true)]

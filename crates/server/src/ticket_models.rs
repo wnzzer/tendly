@@ -127,7 +127,8 @@ impl EndpointFast {
     #[cfg(test)]
     pub(crate) fn list(&self, rows: serde_json::Value) {
         let list = model_catalog::endpoint_models(rows, "fixture".into()).unwrap();
-        self.catalogs.store(self.key.clone(), list);
+        let read = self.catalogs.begin();
+        self.catalogs.store(self.key.clone(), read, list);
     }
 }
 

@@ -94,7 +94,12 @@ const endpoint = ref(
   props.destinations.some(profile => profile.id === props.ticket.endpoint_id) ? (props.ticket.endpoint_id ?? "") : "",
 );
 const model = ref(endpoint.value ? (props.ticket.model ?? "") : "");
-const fast = ref(!!endpoint.value && !!props.ticket.codex_fast);
+/** The speed the person chose here. Without one the ticket's own goes on, with its endpoint only, and is not sent. */
+const chosenFast = ref<boolean>();
+const fast = computed(
+  () =>
+    chosenFast.value ?? (!!endpoint.value && endpoint.value === props.ticket.endpoint_id && !!props.ticket.codex_fast),
+);
 const effort = ref(endpoint.value ? (props.ticket.effort ?? "") : "");
 const profile = computed(() => props.destinations.find(profile => profile.id === endpoint.value));
 const selected = computed(() => props.profiles.find(profile => profile.id === props.ticket.endpoint_id));
@@ -158,7 +163,7 @@ watch(
     if (previous) {
       model.value = "";
       effort.value = "";
-      fast.value = false;
+      chosenFast.value = undefined;
       fastDropped.value = false;
     }
     if (!id) return;
@@ -178,7 +183,8 @@ function pickModel(id: string) {
   if (model.value !== id) effort.value = "";
   model.value = id;
   fastDropped.value = (fast.value || fastDropped.value) && !offersFast.value;
-  if (!offersFast.value) fast.value = false;
+  // The form says so, and picking the first model again does not bring it back.
+  if (fast.value && !offersFast.value) chosenFast.value = false;
   modelChip.value?.close(true);
 }
 
@@ -189,7 +195,7 @@ function save() {
     endpointId: profile.value.id,
     model: model.value,
     effort: effort.value,
-    codex_fast: fast.value && offersFast.value,
+    codex_fast: chosenFast.value && offersFast.value,
   });
 }
 
@@ -426,10 +432,19 @@ function cancel() {
 const scrolled = ref(false);
 
 useModalDialog(dialog, () => `[data-menu-row][data-ticket="${props.ticket.id}"]`);
+/** What the next turn will use also depends on the endpoint's list, which changes without the ticket. */
+const SPEED_EVERY = 3000;
+let speedTimer: ReturnType<typeof setInterval> | undefined;
 onMounted(() => {
   document.addEventListener("pointerdown", outside, true);
+  speedTimer = setInterval(() => {
+    if (!document.hidden) speedRefresh.value++;
+  }, SPEED_EVERY);
 });
-onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true));
+onBeforeUnmount(() => {
+  document.removeEventListener("pointerdown", outside, true);
+  clearInterval(speedTimer);
+});
 </script>
 
 <template>
@@ -717,7 +732,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
               :unread="options?.codex_fast_unread"
               :disabled="busy || loading"
               @pick="
-                fast = $event;
+                chosenFast = $event;
                 fastDropped = false;
               "
             />

@@ -1384,48 +1384,7 @@ impl TicketHost {
                     .map_or_else(String::new, |error| format!(". {error}")),
             )));
         }
-        match self.fast_refusal(ticket) {
-            Some(why) => Err(ApiError::bad(why)),
-            None => Ok(None),
-        }
-    }
-
-    /// Why this ticket's Fast would not be sent there; none for Standard, and
-    /// where that machine or its endpoint is not known.
-    pub(crate) fn fast_refusal(&self, ticket: &tendly_domain::Ticket) -> Option<&'static str> {
-        use crate::ticket_models::FastTier;
-        let endpoint = self.endpoints.as_ref().ok()?.iter().find(|endpoint| {
-            ticket
-                .endpoint_id
-                .is_some_and(|id| endpoint["id"] == json!(id))
-        })?;
-        let row = ticket
-            .model
-            .as_deref()
-            .or(endpoint["default_model"].as_str())
-            .and_then(|model| {
-                endpoint["models"]
-                    .as_array()?
-                    .iter()
-                    .find(|entry| entry["id"] == model)
-            });
-        // An older machine never says `codex_fast_unstated`, and would refuse
-        // the ticket itself.
-        let fast = row.map_or_else(
-            || endpoint["codex_fast_unstated"] == true,
-            |entry| entry["codex_fast"] == true || entry["codex_fast_unstated"] == true,
-        );
-        if !ticket.codex_fast || fast {
-            return None;
-        }
-        let tier = if row.is_some_and(|entry| entry["codex_fast_unknown"] == true) {
-            FastTier::Unknown
-        } else if endpoint["codex_fast_unread"] == true {
-            FastTier::Unread
-        } else {
-            FastTier::No
-        };
-        Some(tier.refusal())
+        Ok(None)
     }
 }
 
@@ -2701,60 +2660,12 @@ mod tests {
             endpoints: Ok(vec![json!({
                 "id": id, "name": "work", "provider": "codex", "usable": true,
                 "default_model": "plain",
-                "models": [{ "id": "plain" }, { "id": "quick", "codex_fast": true }],
+                "models": [{ "id": "plain" }],
             })]),
         };
         let check = |changes: Value| host.check(&ticket(changes));
         assert_eq!(check(json!({})).unwrap(), None);
-        assert_eq!(
-            check(json!({ "model": "quick", "codex_fast": true })).unwrap(),
-            None
-        );
-        assert!(
-            check(json!({ "codex_fast": true })).is_err(),
-            "the default has none"
-        );
-        assert!(check(json!({ "model": "plain", "codex_fast": true })).is_err());
-        // An endpoint that says nothing of Fast, as this version reports one;
-        // 0.1.176 and older leave the field out and are refused as before.
-        let mut silent = json!({
-            "id": id, "name": "work", "provider": "codex", "usable": true, "default_model": null,
-            "models": [{ "id": "quiet", "codex_fast": false, "codex_fast_unstated": true },
-                { "id": "listed", "codex_fast": false },
-                { "id": "strange", "codex_fast": false, "codex_fast_unknown": true }],
-            "codex_fast_unstated": true,
-        });
-        let fast = |endpoint: &Value, model: Value| {
-            let host = TicketHost {
-                name: "studio".into(),
-                endpoints: Ok(vec![endpoint.clone()]),
-            };
-            host.check(&ticket(json!({ "model": model, "codex_fast": true })))
-                .is_ok()
-        };
-        assert!(fast(&silent, json!("quiet")) && fast(&silent, json!(null)));
-        assert!(!fast(&silent, json!("listed")));
-        let host = TicketHost {
-            name: "studio".into(),
-            endpoints: Ok(vec![silent.clone()]),
-        };
-        let strange = ticket(json!({ "model": "strange", "codex_fast": true }));
-        assert!(host.fast_refusal(&strange).is_some());
-        let standard = ticket(json!({ "model": "strange" }));
-        assert!(host.fast_refusal(&standard).is_none());
-        assert_eq!(
-            host.check(&strange).unwrap_err().message,
-            crate::ticket_models::UNKNOWN_MODEL
-        );
-        silent["models"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("codex_fast_unstated");
-        silent
-            .as_object_mut()
-            .unwrap()
-            .remove("codex_fast_unstated");
-        assert!(!fast(&silent, json!("quiet")) && !fast(&silent, json!(null)));
+        assert_eq!(check(json!({ "model": "plain" })).unwrap(), None);
         assert!(check(json!({ "model": "other" })).is_err());
         assert!(check(json!({ "provider": "pi" })).is_err());
         assert!(check(json!({ "endpoint_id": Uuid::new_v4() })).is_err());

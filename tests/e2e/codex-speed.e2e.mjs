@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { openBrowser, paneFor, setLayout, startGateway, until } from './harness.mjs';
+import { openPanel, openTicket, startRig } from './remote-rig.mjs';
 
 async function setup(t, env = {}) {
   const gateway = await startGateway({ env: () => ({ TENDLY_SECRET_OWN: 'fixture-only', ...env }) });
@@ -284,18 +285,25 @@ test('an API endpoint silent on Fast leaves it to the person, and one that rules
   assert.deepEqual(browser.errors, []);
 });
 
-/** An endpoint of one's own whose list a test changes: what it lists, how long it takes, whether it answers. */
+/** An endpoint of one's own whose list a test changes: what it lists, how long it takes, whether it answers. While `hold` is set an answer waits in `held` until it is called. */
 async function changing(t, api, more = {}) {
   const endpoint = { data: [
     { id: 'gpt-fixture', object: 'model' },
     { id: 'gpt-fixture-none', serviceTiers: [] },
     { id: 'gpt-fixture-flex', service_tiers: [{ id: 'flex', name: 'Flex' }] },
     { id: 'private-model', object: 'model' },
-  ], delay: 0, down: false };
-  const server = createServer((_, response) => setTimeout(() => {
+  ], delay: 0, down: false, hold: false, held: [], asked: 0 };
+  const server = createServer((_, response) => {
+    endpoint.asked++;
+    if (!endpoint.hold) return void setTimeout(() => answer(response, endpoint.data), endpoint.delay);
+    // What it would have said when it was asked.
+    const { data } = endpoint;
+    endpoint.held.push(() => answer(response, data));
+  });
+  const answer = (response, data) => {
     if (endpoint.down) return response.writeHead(500).end('{}');
-    response.setHeader('content-type', 'application/json').end(JSON.stringify({ object: 'list', data: endpoint.data }));
-  }, endpoint.delay));
+    response.setHeader('content-type', 'application/json').end(JSON.stringify({ object: 'list', data }));
+  };
   await new Promise(done => server.listen(0, '127.0.0.1', done));
   t.after(() => server.close());
   endpoint.profile = await api('/endpoint-profiles', { provider: 'codex', name: 'Own endpoint', endpoint_url: `http://127.0.0.1:${server.address().port}/v1`, secret_ref: 'env:TENDLY_SECRET_OWN', model: 'gpt-fixture', ...more });
@@ -494,4 +502,153 @@ test('what a client found out of a model stays known once it stops, until someth
   assert.equal((await speed(chat.id)).supported, true);
   assert.equal(await run.turn(chat.id, 'known'), 'priority');
   assert.deepEqual(browser.errors, []);
+});
+
+test('an old list that is answered last changes neither what the control says nor what is sent', async t => {
+  const all = await setup(t), { api, speed, gateway, pageFor, browser } = all, run = turns(all);
+  // Read one after the other as the gateway starts, the newest first: once this one is asked for, the other is done with.
+  const last = await changing(t, api, { name: 'Last' });
+  const endpoint = await changing(t, api);
+  const chat = await run.chat(endpoint.profile);
+  endpoint.hold = true;
+  last.asked = 0;
+  await gateway.restart();
+  await until(() => endpoint.held.length === 1, 15000, 'the list read at the start');
+  endpoint.hold = false;
+  const relist = async more => {
+    endpoint.data = [{ id: 'gpt-fixture', ...more }];
+    await api(`/endpoint-profiles/${endpoint.profile.id}/models`, {});
+  };
+  await relist({ serviceTiers: [] });
+  const page = await pageFor(paneFor('own', chat));
+  const control = page.locator('.chat-speed');
+  await control.locator('summary').click();
+  await control.getByText(/未提供 Fast。 下一轮使用 Standard。/).waitFor();
+  endpoint.held.shift()();
+  await until(() => last.asked > 0, 15000, 'the old answer to be taken');
+  assert.equal((await speed(chat.id)).supported, false);
+  assert.equal(await control.getByText(/未提供 Fast。 下一轮使用 Standard。/).count(), 1);
+  assert.equal(await run.turn(chat.id, 'after the old answer'), 'default');
+  // Read again with the page open, it says what the next turn will be, running or not.
+  for (const stop of [false, true]) {
+    if (stop) await api(`/sessions/${chat.id}/stop`, {});
+    await relist({});
+    await selected(control, true);
+    await relist({ serviceTiers: [] });
+    await control.getByText(/未提供 Fast。 下一轮使用 Standard。/).waitFor();
+    await relist({});
+    await selected(control, true);
+    assert.equal(await run.turn(chat.id, 'silent again'), 'priority');
+  }
+  assert.deepEqual(browser.errors, []);
+});
+
+test('a ticket restarted from its page without a word on speed keeps Fast only where it can, and says so', async t => {
+  const all = await setup(t), { api, board, browser } = all, run = turns(all);
+  const endpoint = await changing(t, api);
+  const plan = await planned(all, { endpoint_id: endpoint.profile.id });
+  await api(plan.path + '/approve', null);
+  await until(async () => (await plan.ticket()).activity === 'idle', 30000, 'worker');
+  const { id } = await plan.ticket();
+  const page = await board(plan.brain.id);
+  const details = page.locator('dialog.ticket-details[open]');
+  const restart = async () => {
+    await page.locator(`[data-ticket="${id}"] .openable`).click();
+    await details.locator('.td-status').waitFor();
+    if (!await details.locator('#td-configuration').count()) {
+      // In the menu, or the one loud button once its worker is held up.
+      const move = details.locator('button').filter({ hasText: '换端点续做' });
+      if (!await move.isVisible()) await details.locator('[aria-haspopup=menu]').click();
+      await move.click();
+    }
+    const [answer] = await Promise.all([
+      page.waitForResponse(response => response.url().endsWith('/restart')),
+      details.locator('[form=td-configuration]').click(),
+    ]);
+    assert.equal(answer.status(), 200, await answer.text());
+    assert.ok(!('codex_fast' in answer.request().postDataJSON()), answer.request().postData());
+    await details.waitFor({ state: 'detached' });
+  };
+  const settled = async before => { await until(async () => (await run.sent()).length > before && (await plan.ticket()).activity === 'idle', 30000, 'worker'); return (await run.sent()).at(-1); };
+  let before = (await run.sent()).length;
+  await restart();
+  assert.equal(await settled(before), 'priority');
+  assert.equal(await page.locator('.toast').count(), 0);
+
+  await page.locator(`[data-ticket="${id}"] .openable`).click();
+  await selected(details.locator('.ticket-speed'), true);
+  endpoint.data = [{ id: 'gpt-fixture', serviceTiers: [] }];
+  await api(`/endpoint-profiles/${endpoint.profile.id}/models`, {});
+  // The open page follows the list too.
+  await details.locator('.ticket-speed').getByText(/未提供 Fast。 下一轮使用 Standard。/).waitFor();
+  await details.getByRole('button', { name: '关闭', exact: true }).click();
+  before = (await run.sent()).length;
+  await restart();
+  await page.locator('.toast').getByText('这个模型在当前接口上没有 Fast，或 Codex 不认识它，工单已从 Fast 切回 Standard。').waitFor();
+  await shot(page, 'restart-dropped');
+  assert.equal(await settled(before), 'default');
+  assert.equal((await plan.ticket()).codex_fast, false);
+  await assert.rejects(api(`/orchestrator/tickets/${id}/restart`, { codex_fast: true }), /do not advertise Codex Fast/);
+  assert.deepEqual(browser.errors, []);
+});
+
+test('Fast goes off once a list slower than a change of model is there', async t => {
+  const all = await setup(t), { api, speed, gateway } = all, run = turns(all);
+  const endpoint = await changing(t, api);
+  const stopped = await run.chat(endpoint.profile), running = await run.chat(endpoint.profile);
+  endpoint.hold = true;
+  await gateway.restart();
+  await until(() => endpoint.held.length, 15000, 'the list read at the start');
+  await api(`/sessions/${running.id}/start`, {});
+  await Promise.all([
+    api(`/sessions/${stopped.id}/configuration`, { endpoint_profile_id: endpoint.profile.id, model: 'gpt-fixture-none', confirmed: true }, 'PATCH'),
+    api(`/sessions/${running.id}/conversation/model`, { model: 'gpt-fixture-none' }),
+  ]);
+  endpoint.hold = false;
+  for (const answer of endpoint.held.splice(0)) answer();
+  for (const { id } of [stopped, running]) {
+    await until(async () => !(await speed(id)).fast, 10000, 'Fast to go off');
+    assert.match(await run.said(id), /Fast was turned off/);
+    assert.equal(await run.turn(id, 'moved'), 'default');
+  }
+});
+
+test('a ticket on a paired machine has no Fast, and is sent out anew without one', async t => {
+  const rig = await startRig();
+  t.after(() => rig.close());
+  const { mine, theirs, there, line } = rig;
+  const { profile } = await changing(t, theirs.api, { secret_ref: undefined, environment: { FIXTURE_ENDPOINT: { kind: 'literal', value: '1' } } });
+  const ticket = { provider: 'codex', endpoint_id: profile.id, model: 'gpt-fixture-none', deliverable: 'conclusion', acceptance: [] };
+  await rig.plan('Paired', ticket);
+  await rig.settled('Paired', item => item.remote?.status === 'finished', 'the first worker');
+  const { id } = await rig.find('Paired');
+  const page = await openPanel(t, rig);
+  // As an earlier version left it, and with a worker that was interrupted.
+  await page.route(/\/api\/orchestrator\/requirements(\/[^/]+)?(\?|$)/, async route => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const response = await route.fetch(), json = await response.json();
+    for (const item of (json.requirements ?? [json]).flatMap(view => view.tickets ?? [])) if (item.id === id && item.remote) {
+      Object.assign(item, { activity: 'stopped', codex_fast: true });
+      Object.assign(item.remote, { status: 'interrupted', reason: 'restarted', can_continue: true });
+    }
+    await route.fulfill({ response, json });
+  });
+  await page.reload();
+  const dialog = await openTicket(page, id), actions = dialog.locator('[data-remote-actions]');
+  assert.equal(await dialog.locator('.ticket-speed').count(), 0);
+  await actions.getByRole('button', { name: '重派…' }).click();
+  await until(async () => await actions.locator('[data-anew-endpoint]').inputValue() === profile.id, 12000, 'its own endpoint');
+  const starts = () => line.asked.filter(call => call.endsWith('/start')).length, before = starts();
+  const [answer] = await Promise.all([
+    page.waitForResponse(response => response.url().endsWith('/restart')),
+    actions.locator('.there-buttons.end .primary').click(),
+  ]);
+  assert.equal(answer.status(), 200, await answer.text());
+  assert.ok(!('codex_fast' in answer.request().postDataJSON()));
+  await until(() => starts() > before, 30000, 'the next run');
+  await rig.settled('Paired', item => item.remote?.status === 'finished', 'the next worker');
+  const sent = (await readFile(join(there.home, 'clients.log'), 'utf8')).trim().split('\n').map(JSON.parse).filter(frame => frame.method === 'turn/start');
+  assert.ok(sent.length >= 2 && sent.every(frame => frame.params.serviceTierForTurn === 'default'));
+  assert.match(await rig.ask('Asked for', { ...ticket, model: 'gpt-fixture', codex_fast: true }), /do not support Fast yet/);
+  assert.equal(await rig.find('Asked for'), undefined);
 });

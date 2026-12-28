@@ -85,7 +85,7 @@ pub fn tool_definition() -> Value {
             "providers": { "type": "array", "uniqueItems": true, "items": { "type": "string", "enum": ProviderKind::AGENTS.map(|kind| kind.as_str()) }, "description": "Allowed clients including the primary; also filters explicit fallback endpoints." },
             "model": { "type": "string", "description": "A model from tendly_list endpoints; omit to use the endpoint configuration." },
             "effort": { "type": "string", "enum": crate::providers::EFFORT_LEVELS },
-            "codex_fast": { "type": "boolean", "description": "Request Codex Fast for this ticket only when the person asks. Uses more allowance. False selects Standard." },
+            "codex_fast": { "type": "boolean", "description": "Request Codex Fast for this ticket only when the person asks. Uses more allowance. False selects Standard. Not with machine." },
             "isolated": { "type": "boolean", "description": "A worktree and branch of its own. Default true for code." },
             "base": { "type": "string", "description": "Isolated ticket starting Git ref, such as origin/test, a local branch or a tag. Fetches before resolving. Omit to use the workspace's current branch." },
             "push_to": { "type": "array", "items": { "type": "string" }, "description": "What this isolated worker may push to origin. A short branch name (an existing branch, fast-forward only), or refs/tags/<name> to create that one new tag (it must not exist on origin yet; a tag is never moved or deleted; no wildcards). A tag push is publishing, so it makes the ticket R3. Default empty. Never use force, force-with-lease or delete." },
@@ -129,7 +129,7 @@ pub fn tool_definition() -> Value {
                 "resend": { "type": "string", "description": "continue: the id of a message that may not have arrived (remote.messages.uncertain), to send it once more as a new one instead of message." },
                 "model": { "type": "string", "description": "restart: a model from tendly_list endpoints; omit to use the endpoint configuration." },
                 "effort": { "type": "string", "enum": crate::providers::EFFORT_LEVELS },
-            "codex_fast": { "type": "boolean", "description": "Request Codex Fast for this ticket only when the person asks. Uses more allowance. False selects Standard." },
+            "codex_fast": { "type": "boolean", "description": "Request Codex Fast for this ticket only when the person asks. Uses more allowance. False selects Standard. Not with machine." },
                 "changes": { "type": "object", "description": "update: the ticket fields to change, as in a plan's tickets, except key. Specify workspace when there are multiple workspaces. Set fallback_endpoints to null to restore inference or providers to [] to remove the client restriction. Set model or effort to an empty string to use the endpoint setting, base to an empty string to clear it, push_to to [] to revoke pushes, and machine to an empty string to run it here again. A new machine needs a new endpoint_id." }
             },
             "required": ["action"],
@@ -930,27 +930,26 @@ async fn check_machine(
     hosts[&id].check(ticket)
 }
 
-/// Puts a ticket back to Standard where its machine refuses the Fast it had
-/// before, which nobody asked for again: as on an endpoint of this machine.
-async fn settle_fast(
-    state: &AppState,
-    ticket: &mut Ticket,
-    hosts: &mut Hosts,
-) -> Result<(), ApiError> {
-    let Some(id) = ticket.machine.filter(|_| ticket.codex_fast) else {
-        return Ok(());
-    };
-    if let std::collections::hash_map::Entry::Vacant(entry) = hosts.entry(id) {
-        entry.insert(Box::pin(crate::peers::ticket_host(state, id)).await?);
+/// The speed of a ticket that names a machine: always Standard, since a run
+/// there is not told of Fast. Asking for Fast is refused; one it had is dropped.
+fn fast_there(asked: Option<bool>) -> Result<bool, ApiError> {
+    if asked == Some(true) {
+        return Err(ApiError::bad(
+            "Tickets on a paired machine do not support Fast yet. Choose Standard.",
+        ));
     }
-    ticket.codex_fast = hosts[&id].fast_refusal(ticket).is_none();
-    Ok(())
+    Ok(false)
 }
 
 /// What to say of a ticket that lost its Fast without anyone choosing Standard.
 fn fast_note(before: &Ticket, after: &Ticket, asked: Option<bool>) -> Option<&'static str> {
     if asked.is_some() || !before.codex_fast || after.codex_fast {
         return None;
+    }
+    if after.machine.is_some() {
+        return Some(
+            "Fast was turned off: tickets on a paired machine do not support Fast yet. The ticket now uses Standard.",
+        );
     }
     let same = (before.provider, before.endpoint_id, before.machine)
         == (after.provider, after.endpoint_id, after.machine);
@@ -982,7 +981,7 @@ async fn new_ticket(
         .transpose()?;
     // Another machine's endpoint is looked up there, below.
     let codex_fast = if machine.is_some() {
-        input.codex_fast.unwrap_or(false)
+        fast_there(input.codex_fast)?
     } else {
         let profile = planned_endpoint(
             state,
@@ -1350,6 +1349,8 @@ fn ticket_view(
     if let Some(machine) = ticket.machine {
         // Null once it is no longer paired.
         view["machine_name"] = json!(state.peers.name_of(machine));
+        // One saved before Fast was refused there was started as Standard.
+        view["codex_fast"] = json!(false);
     }
     view["ref"] = json!(Ref::uuid(RefKind::Ticket, ticket.id));
     view["parent_ref"] = json!(Ref::uuid(RefKind::Requirement, ticket.requirement_id));
@@ -1864,7 +1865,7 @@ fn ticket_summary(
         "id": ticket.id, "ref": Ref::uuid(RefKind::Ticket, ticket.id), "requirement_id": ticket.requirement_id,
         "key": ticket.key, "title": preview(&ticket.title), "stage": ticket.stage,
         "provider": ticket.provider, "endpoint_id": ticket.endpoint_id,
-        "model": ticket.model, "codex_fast": ticket.codex_fast, "session_id": ticket.session_id,
+        "model": ticket.model, "codex_fast": ticket.codex_fast && ticket.machine.is_none(), "session_id": ticket.session_id,
         "review": ticket.review, "risk": ticket.tier(),
     });
     if let Some(machine) = ticket.machine {
@@ -2331,9 +2332,9 @@ async fn brain_call(
                 crate::scheduler::PAUSED_START
             )));
         }
-        let asked = to.codex_fast;
         let unchecked = check_elsewhere(state, &ticket, &mut to).await?;
-        let restarted = restart(state, ticket_id, to, "brain", RestartMode::Manual).await?;
+        let (restarted, fast_note) =
+            restart(state, ticket_id, to, "brain", RestartMode::Manual).await?;
         let mut answer = json!({
             "restarted": restarted.id, "key": restarted.key, "session_id": restarted.session_id,
             "requirement_id": restarted.requirement_id, "previous_session_id": ticket.session_id,
@@ -2341,7 +2342,7 @@ async fn brain_call(
             "model": restarted.model, "effort": restarted.effort, "codex_fast": restarted.codex_fast, "stage": restarted.stage,
             "warning": crate::quota_reserve::ticket_warning(state, &restarted).await,
         });
-        if let Some(note) = fast_note(&ticket, &restarted, asked) {
+        if let Some(note) = fast_note {
             answer["codex_fast_note"] = json!(note);
         }
         if let Some(note) =
@@ -2761,11 +2762,9 @@ async fn revise(
             ticket.effort = crate::app::optional(changes.effort);
         }
     }
-    if executor_asked && ticket.machine.is_some() {
-        // Looked up there, below, once the rest of the ticket is known.
-        ticket.codex_fast = changes
-            .codex_fast
-            .unwrap_or(!executor_changed && ticket.codex_fast);
+    if ticket.machine.is_some() {
+        // Its endpoint is looked up there, below, once the rest is known.
+        ticket.codex_fast = fast_there(changes.codex_fast)?;
     } else if executor_asked {
         let profile = planned_endpoint(
             state,
@@ -2858,11 +2857,7 @@ async fn revise(
     }
     machine_change(&before, &ticket)?;
     let unchecked = if executor_asked || executor_named {
-        let mut hosts = Hosts::new();
-        if changes.codex_fast.is_none() {
-            settle_fast(state, &mut ticket, &mut hosts).await?;
-        }
-        check_machine(state, &ticket, &mut hosts).await?
+        check_machine(state, &ticket, &mut Hosts::new()).await?
     } else {
         None
     };
@@ -3669,15 +3664,11 @@ async fn with_executor(
         ticket.effort = crate::app::optional(input.effort);
     }
     if ticket.machine.is_some() {
-        ticket.codex_fast = input.codex_fast.unwrap_or(!changed && ticket.codex_fast);
+        ticket.codex_fast = fast_there(input.codex_fast)?;
         ticket.provider = provider;
         ticket.endpoint_id = input.endpoint_id;
         ticket.updated_at = chrono::Utc::now();
-        let mut hosts = Hosts::new();
-        if input.codex_fast.is_none() {
-            settle_fast(state, &mut ticket, &mut hosts).await?;
-        }
-        let unchecked = check_machine(state, &ticket, &mut hosts).await?;
+        let unchecked = check_machine(state, &ticket, &mut Hosts::new()).await?;
         return Ok((ticket, unchecked));
     }
     let profile = check_endpoint(
@@ -3758,9 +3749,7 @@ fn moved_to(ticket: &Ticket, to: &RestartInput, machine: Uuid) -> Result<Ticket,
     }
     next.model = crate::app::optional(to.model.clone());
     next.effort = crate::app::optional(to.effort.clone());
-    next.codex_fast = to
-        .codex_fast
-        .unwrap_or(ticket.codex_fast && same && next.endpoint_id == ticket.endpoint_id);
+    next.codex_fast = fast_there(to.codex_fast)?;
     if let Some(why) = machine_refusal(&next) {
         return Err(ApiError::bad(why));
     }
@@ -3779,13 +3768,8 @@ async fn check_elsewhere(
         return Ok(None);
     };
     to.machine = Some(machine.to_string());
-    let mut next = moved_to(ticket, to, machine)?;
-    let mut hosts = Hosts::new();
-    if to.codex_fast.is_none() {
-        settle_fast(state, &mut next, &mut hosts).await?;
-        to.codex_fast = Some(next.codex_fast);
-    }
-    check_machine(state, &next, &mut hosts).await
+    let next = moved_to(ticket, to, machine)?;
+    check_machine(state, &next, &mut Hosts::new()).await
 }
 
 /// Tickets being restarted now: one restart of a ticket at a time.
@@ -3818,7 +3802,7 @@ pub(crate) async fn resume_restart(
     state: &AppState,
     ticket: &Ticket,
 ) -> Result<SessionId, ApiError> {
-    let restarted = restart(
+    let (restarted, _) = restart(
         state,
         ticket.id,
         RestartInput {
@@ -3837,6 +3821,30 @@ pub(crate) async fn resume_restart(
     restarted
         .session_id
         .ok_or_else(|| ApiError::internal("Restart has no worker"))
+}
+
+/// The speed a restart gives a ticket, worked out before the lock from the
+/// ticket as it was then. The worker it replaces can be given another in the
+/// meantime, and that was answered as saved.
+#[derive(Clone, Copy)]
+struct RestartFast {
+    /// What the restart itself asks for.
+    asked: Option<bool>,
+    was: bool,
+    /// Whether Fast may go along: asked for, or kept on the same endpoint.
+    carries: bool,
+}
+
+impl RestartFast {
+    /// The speed to save, where the ticket has `current` under the lock. One
+    /// saved meanwhile stands, except that Fast never overrides a Standard
+    /// this restart asks for.
+    fn now(self, current: bool) -> bool {
+        match self.asked {
+            Some(asked) if current == self.was || !asked => asked,
+            _ => current && self.carries,
+        }
+    }
 }
 
 enum RestartMode<'a> {
@@ -3925,6 +3933,7 @@ pub(crate) async fn check_restart(
         },
     )
     .await
+    .map(|(ticket, _)| ticket)
 }
 
 pub(crate) async fn automatic_restart(
@@ -3952,6 +3961,7 @@ pub(crate) async fn automatic_restart(
         },
     )
     .await
+    .map(|(ticket, _)| ticket)
 }
 
 /// What a worker is told of the work it takes over when the person sent it
@@ -3996,13 +4006,14 @@ pub(crate) async fn handed_over(
     .await
 }
 
+/// With the ticket, what is to be said if it lost its Fast by this.
 async fn restart(
     state: &AppState,
     id: TicketId,
     to: RestartInput,
     by: &str,
     mode: RestartMode<'_>,
-) -> Result<Ticket, ApiError> {
+) -> Result<(Ticket, Option<&'static str>), ApiError> {
     let dispatching = !matches!(mode, RestartMode::Manual);
     // The scheduler already holds PASS while resuming a queued worker.
     let _pass = if dispatching {
@@ -4081,7 +4092,7 @@ async fn restart(
         .session_id
         .is_some_and(|seen| Some(seen) != ticket.session_id)
     {
-        return Ok(ticket);
+        return Ok((ticket, None));
     }
     if let Some(machine) = target {
         return restart_elsewhere(state, ticket, to, machine, rework, review_dispatch).await;
@@ -4154,14 +4165,18 @@ async fn restart(
     }
     let effort = crate::app::optional(to.effort);
     crate::ticket_models::validate(state, &profile, model.as_deref(), effort.as_deref()).await?;
-    let codex_fast = crate::ticket_models::speed(
-        state,
-        &profile,
-        model.as_deref(),
-        to.codex_fast,
-        ticket.endpoint_id == Some(endpoint) && ticket.codex_fast,
-    )
-    .await?;
+    let codex_fast = RestartFast {
+        asked: to.codex_fast,
+        was: ticket.codex_fast,
+        carries: crate::ticket_models::speed(
+            state,
+            &profile,
+            model.as_deref(),
+            to.codex_fast.filter(|fast| *fast),
+            ticket.endpoint_id == Some(endpoint),
+        )
+        .await?,
+    };
     let launch_effort =
         crate::ticket_models::launch_effort(state, &profile, model.as_deref(), effort.clone())
             .await;
@@ -4230,6 +4245,7 @@ async fn restart(
         if current.stage != ticket.stage || current.session_id != ticket.session_id {
             return Err(ApiError::conflict("The ticket changed while restarting"));
         }
+        let before = current.clone();
         if rework {
             reopen_for_rework(&mut current);
         }
@@ -4242,14 +4258,15 @@ async fn restart(
         current.endpoint_id = Some(endpoint);
         current.model = model;
         current.effort = effort;
-        current.codex_fast = codex_fast;
+        current.codex_fast = codex_fast.now(before.codex_fast);
         current.stall = None;
         let queued = save_ticket(state, current).await?;
         drop(_change);
         drop(review_dispatch);
         settling::stop_reviewer_session(state, &ticket, reviewer).await;
         crate::scheduler::wake();
-        return Ok(queued);
+        let note = fast_note(&before, &queued, codex_fast.asked);
+        return Ok((queued, note));
     }
     let reused = previous.as_ref().and_then(|old| {
         old.checkout_path
@@ -4355,6 +4372,8 @@ async fn restart(
             .and_then(|session| session.endpoint_profile_id)
             .or(ticket.endpoint_id),
     );
+    let note = std::sync::OnceLock::new();
+    let noted = &note;
     let started = crate::agent_sessions::start_in(
         state,
         ticket.workspace_id,
@@ -4376,6 +4395,7 @@ async fn restart(
                 db(state, move |store| store.delete_session(session)).await?;
                 return Err(ApiError::conflict("The ticket changed while restarting"));
             }
+            let before = current.clone();
             current.restarts.push(tendly_domain::Restart {
                 from_session_id: from.0,
                 from_provider: from.1,
@@ -4397,9 +4417,10 @@ async fn restart(
             current.endpoint_id = Some(endpoint);
             current.model = model;
             current.effort = effort;
-            current.codex_fast = codex_fast;
+            current.codex_fast = codex_fast.now(before.codex_fast);
             current.stall = None;
-            save_ticket(state, current).await?;
+            let saved = save_ticket(state, current).await?;
+            let _ = noted.set(fast_note(&before, &saved, codex_fast.asked));
             drop(_change);
             drop(review_dispatch);
             drop(reservation);
@@ -4410,7 +4431,7 @@ async fn restart(
     .await;
     crate::scheduler::wake();
     started?;
-    ticket_record(state, id).await
+    Ok((ticket_record(state, id).await?, note.into_inner().flatten()))
 }
 
 /// Put a ticket in the queue for another machine, or for the one it was on as
@@ -4424,7 +4445,7 @@ async fn restart_elsewhere(
     machine: Uuid,
     rework: bool,
     review_dispatch: Option<crate::verifier::ReviewDispatch>,
-) -> Result<Ticket, ApiError> {
+) -> Result<(Ticket, Option<&'static str>), ApiError> {
     moved_to(&ticket, &to, machine)?;
     let reviewer = if rework {
         crate::verifier::session_of(state, &ticket, AgentRole::Reviewer).await
@@ -4437,7 +4458,7 @@ async fn restart_elsewhere(
     {
         state.chats.stop(old).await?;
     }
-    let queued = {
+    let (queued, note) = {
         let _change = CHANGES.lock().await;
         let current = ticket_record(state, ticket.id).await?;
         if current.stage != ticket.stage || current.session_id != ticket.session_id {
@@ -4449,7 +4470,9 @@ async fn restart_elsewhere(
         }
         next.stage = TicketStage::Queued;
         next.stall = None;
-        save_ticket(state, next).await?
+        let queued = save_ticket(state, next).await?;
+        let note = fast_note(&current, &queued, to.codex_fast);
+        (queued, note)
     };
     drop(review_dispatch);
     settling::stop_reviewer_session(state, &ticket, reviewer).await;
@@ -4457,7 +4480,7 @@ async fn restart_elsewhere(
     crate::scheduler::started(ticket.id);
     crate::remote_dispatch::open_gates();
     crate::scheduler::wake();
-    Ok(queued)
+    Ok((queued, note))
 }
 
 /// The person moves a started ticket to another client, endpoint or machine.
@@ -4475,15 +4498,14 @@ async fn restart_route(
             .unwrap_or_default()
     };
     let was = ticket_record(&state, id).await?;
-    let asked = to.codex_fast;
     let unchecked = check_elsewhere(&state, &was, &mut to).await?;
-    let ticket = restart(&state, id, to, "person", RestartMode::Manual).await?;
+    let (ticket, fast_note) = restart(&state, id, to, "person", RestartMode::Manual).await?;
     let (requirement, tickets) = load(&state, ticket.requirement_id).await?;
     let mut view = person_view(&state, &requirement, &tickets).await?;
     if let Some(note) = crate::remote_dispatch::restarted_note(&state, &was, &ticket).await? {
         view["restart"] = json!({ "note": note, "warning": unchecked });
     }
-    if let Some(note) = fast_note(&was, &ticket, asked) {
+    if let Some(note) = fast_note {
         view["codex_fast_note"] = json!(note);
     }
     Ok(Json(view))

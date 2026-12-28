@@ -833,8 +833,10 @@ pub(crate) async fn list(
                 view["default_model"] = choices["default_model"].clone();
                 view["models_fetched_at"] = choices["fetched_at"].clone();
                 view["catalog_error"] = choices["catalog_error"].clone();
-                if choices["codex_fast_unstated"] == true {
-                    view["codex_fast_unstated"] = json!(true);
+                for said in ["codex_fast_unstated", "codex_fast_unread"] {
+                    if choices[said] == true {
+                        view[said] = json!(true);
+                    }
                 }
                 view["balance"] = crate::balances::summary(state, profile.id).await?;
                 view["quota"] = accounts
