@@ -2585,23 +2585,34 @@ async fn a_machine_reached_directly_needs_no_link_and_gives_up_the_one_it_has() 
 }
 
 #[tokio::test]
-async fn an_older_version_is_asked_again_after_ten_minutes_and_told_apart() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+async fn an_older_version_is_asked_again_after_ten_minutes_or_once_it_was_updated() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let mut lent = Lent::new("control").await;
     lent.as_before();
     let there = lent.there.app();
     stop(std::mem::replace(&mut lent.server, tokio::spawn(async {}))).await;
     let asked = Arc::new(AtomicUsize::new(0));
     let count = asked.clone();
+    let updated = Arc::new(AtomicBool::new(false));
+    let is_new = updated.clone();
     let app = there.layer(axum::middleware::from_fn(
         move |request: Request<Body>, next: axum::middleware::Next| {
-            let count = count.clone();
+            let (count, is_new) = (count.clone(), is_new.clone());
             async move {
                 if request.uri().path() == "/api/peer/link" {
                     count.fetch_add(1, Ordering::SeqCst);
                     return axum::response::IntoResponse::into_response(StatusCode::NOT_FOUND);
                 }
-                next.run(request).await
+                let hello = request.uri().path() == "/api/peer/hello";
+                let answer = next.run(request).await;
+                if !hello || is_new.load(Ordering::SeqCst) {
+                    return answer;
+                }
+                // An older one does not say what it speaks.
+                let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await;
+                let mut said: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+                said.as_object_mut().unwrap().remove("channel").unwrap();
+                axum::response::IntoResponse::into_response(axum::Json(said))
             }
         },
     ));
@@ -2624,6 +2635,14 @@ async fn an_older_version_is_asked_again_after_ten_minutes_and_told_apart() {
     assert!(times(1)());
     pass(61).await;
     until("the next question", times(2)).await;
+    until("the answer", || standing.lacks(id)).await;
+
+    // Updated, it is asked as soon as it is heard from.
+    listed(&lent.mac).await;
+    assert!(times(2)());
+    updated.store(true, Ordering::SeqCst);
+    listed(&lent.mac).await;
+    until("the question to the new one", times(3)).await;
 
     // And one that calls here without keeping links is said to be older.
     let hello = |speaks: &'static str| {

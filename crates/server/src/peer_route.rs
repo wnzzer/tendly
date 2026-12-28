@@ -906,6 +906,7 @@ pub(crate) fn introduce(state: &AppState, peer: &Peer, answer: &mut Value) {
     answer["url"] = json!(crate::peers::own_url(state));
     // The person set it, so it goes before every other.
     answer["set"] = json!(crate::peers::configured_url().is_some());
+    answer["channel"] = json!(crate::peer_link::SPEAKS);
     match told(state, peer) {
         Told::At(lan) => answer["lan"] = json!(lan),
         Told::Never => answer["lan"] = Value::Null,
@@ -987,6 +988,9 @@ pub(crate) fn consider_answer(state: &AppState, peer: &Peer, route: &Route, answ
     // What anyone on the network could have written is not taken at its word.
     if plain(&route.base) && !route.proved {
         return;
+    }
+    if answer["channel"].as_u64() >= Some(crate::peer_link::SPEAKS) {
+        state.peers.standing().updated(peer.id);
     }
     if answer.get("lan").is_some_and(Value::is_null) {
         consider(state, peer, "");

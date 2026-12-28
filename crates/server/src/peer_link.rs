@@ -143,6 +143,14 @@ impl Standing {
     pub(crate) fn lacks(&self, id: Uuid) -> bool {
         self.of(id, |kept| kept.lacks).unwrap_or(false)
     }
+    /// It says by now that it keeps links: one taken for too old is asked again
+    /// at once, not when its time comes.
+    pub(crate) fn updated(&self, id: Uuid) {
+        if self.lacks(id) {
+            self.with(id, |kept| kept.lacks = false);
+            self.stir();
+        }
+    }
     /// Whether it called as a version without links; `lately`, just now.
     pub(crate) fn older(&self, id: Uuid, lately: bool) -> bool {
         self.of(id, |kept| {
@@ -551,6 +559,7 @@ async fn rest(
     stirred: &mut watch::Receiver<()>,
 ) -> bool {
     let until = Instant::now() + wait;
+    let lacked = state.peers.standing().lacks(peer.id);
     let mut lookout = Lookout::new(peer.addresses(), wall());
     loop {
         tokio::select! {
@@ -562,7 +571,8 @@ async fn rest(
             }
             _ = stirred.changed() => {
                 let now = state.peers.get(peer.id);
-                if now.is_none_or(|now| now.stance() != peer.stance()) {
+                let updated = lacked && !state.peers.standing().lacks(peer.id);
+                if updated || now.is_none_or(|now| now.stance() != peer.stance()) {
                     return true;
                 }
             }
