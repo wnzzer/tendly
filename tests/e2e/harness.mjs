@@ -13,6 +13,7 @@ import { chromium } from 'playwright-core';
 const ROOT = resolve(import.meta.dirname, '../..');
 const FIXTURES = join(ROOT, 'tests/fixtures');
 const TOKEN = 'e2e-local-token';
+const BUILT = process.env.TENDLY_E2E_SERVER ?? join(ROOT, 'target/debug/tendly-server');
 
 function freePort() {
   return new Promise((done, fail) => {
@@ -39,7 +40,7 @@ export const outside = () => Object.fromEntries(Object.entries(process.env).filt
  * name it is opened at (two gateways on one machine need two, or their cookies
  * would be one), `server` another build of it, and `env(base)` adds to its environment.
  */
-export async function startGateway({ host = '127.0.0.1', server = process.env.TENDLY_E2E_SERVER ?? join(ROOT, 'target/debug/tendly-server'), env = () => ({}) } = {}) {
+export async function startGateway({ host = '127.0.0.1', server = BUILT, env = () => ({}) } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'tendly-e2e-'));
   const bin = join(home, 'bin'), workspace = join(home, 'workspace');
   await mkdir(bin); await mkdir(workspace); await mkdir(join(home, 'home'));
@@ -53,6 +54,7 @@ export async function startGateway({ host = '127.0.0.1', server = process.env.TE
   git('add', '.'); git('-c', 'user.name=e2e', '-c', 'user.email=e2e@example.invalid', 'commit', '-qm', 'Initial');
   const port = await freePort(), base = `http://${host}:${port}`;
   const output = [];
+  let extra = {};
   const launch = async () => spawn(server, ['serve'], {
     cwd: home,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -73,6 +75,7 @@ export async function startGateway({ host = '127.0.0.1', server = process.env.TE
       TENDLY_CHAT_TEST_INHERITED: 'kept',
       TENDLY_NO_FANS: '1',
       ...env(base),
+      ...extra,
     },
   });
   let child, exited;
@@ -103,6 +106,8 @@ export async function startGateway({ host = '127.0.0.1', server = process.env.TE
     async restart() { await down(); await up(); },
     /** Its two halves, for what happens while it is away. */
     down, up, kill,
+    /** What it runs from the next start on: `build` with the page built into it, or without one this build. */
+    become(build) { server = build ?? BUILT; extra = build ? { TENDLY_WEB_DIR: undefined } : {}; },
     async stop() {
       process.off('exit', orphan);
       await down();
