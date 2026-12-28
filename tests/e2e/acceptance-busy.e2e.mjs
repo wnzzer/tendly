@@ -374,6 +374,8 @@ test('no list or menu accepts a ticket whose check failed: its details ask first
   await reason.getByRole('button', { name: '仍然验收' }).click();
   await delivered('R2');
   assert.deepEqual(desk.sent.map(({ force, reason }) => ({ force, reason })), [{ force: true, reason: 'The file is made later' }]);
+  // Delivered there before the page has its answer: until then Escape is for the question on top.
+  await desk.page.locator('dialog[open]:not(.ticket-details)').waitFor({ state: 'detached' });
   await desk.page.keyboard.press('Escape');
   await desk.details.waitFor({ state: 'detached' });
   assert.equal(await (await desk.menu(await inPanel(desk, 'R3'))).getByText('仍然验收').count(), 0);

@@ -82,7 +82,8 @@ test('a slow send shows the message at once, and it stays one and the same row',
     await pane.locator('.chat-working').waitFor({ state: 'detached' });
     assert.equal(await message.locator('.chat-outgoing').count(), 0);
     assert.equal(await message.getAttribute('data-same'), 'yes', 'the row was not replaced by another');
-    assert.equal((await message.boundingBox()).height, before.height, 'nor changed its height');
+    // The same height is not always measured the same to the last digit.
+    assert.ok(Math.abs((await message.boundingBox()).height - before.height) < 0.1, 'nor changed its height');
     const { counts, first, frame } = await rowsSeen(page);
     assert.deepEqual(counts.filter((count, index) => index || count), [1], 'never gone, never twice');
     assert.ok(frame <= 2, `shown in frame ${frame}`);
