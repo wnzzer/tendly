@@ -40,7 +40,8 @@ async function start(home, server, web) {
   const child = spawn(server, ['serve'], {
     cwd: home, stdio: ['ignore', 'pipe', 'pipe'],
     env: {
-      ...process.env,
+      // Not what is meant for another Tendly: its TENDLY_STATE_DIR would go before TENDLY_HOME.
+      ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('TENDLY_'))),
       HOME: join(home, 'home'), TENDLY_HOME: join(home, 'state'), TENDLY_ADDR: `127.0.0.1:${port}`, TENDLY_TOKEN: TOKEN,
       ...(web ? { TENDLY_WEB_DIR: web } : {}),
       TENDLY_CLAUDE_BIN: await fixture('claude-cli.mjs'), TENDLY_PI_BIN: await fixture('pi-cli.mjs'), TENDLY_CODEX_BIN: await fixture('chat-cli.mjs'),

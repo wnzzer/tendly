@@ -28,6 +28,13 @@ async function fixture(dir, name) {
 }
 
 /**
+ * This process's environment without what is meant for another Tendly. Run by
+ * one, as an acceptance command is, it has that one's TENDLY_STATE_DIR, which
+ * goes before TENDLY_HOME: the gateway here would open the person's own state.
+ */
+export const outside = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('TENDLY_') || key.startsWith('TENDLY_E2E_')));
+
+/**
  * Starts a gateway; `stop()` ends it and removes what it wrote. `host` is the
  * name it is opened at (two gateways on one machine need two, or their cookies
  * would be one), `server` another build of it, and `env(base)` adds to its environment.
@@ -50,7 +57,7 @@ export async function startGateway({ host = '127.0.0.1', server = process.env.TE
     cwd: home,
     stdio: ['ignore', 'pipe', 'pipe'],
     env: {
-      ...process.env,
+      ...outside(),
       // Its own home too: the clients' logs and settings it reads are not this machine's.
       HOME: join(home, 'home'),
       TENDLY_HOME: join(home, 'state'),

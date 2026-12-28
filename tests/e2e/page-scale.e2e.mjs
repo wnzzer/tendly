@@ -9,8 +9,7 @@ import { openBrowser, paneFor, row, setLayout, startGateway, until } from './har
 
 let gateway, browser, chat;
 before(async () => {
-  process.env.TENDLY_SHELL ??= '/bin/sh';
-  gateway = await startGateway();
+  gateway = await startGateway({ env: () => ({ TENDLY_SHELL: '/bin/sh' }) });
   browser = await openBrowser(gateway, { width: 1440, height: 900 });
   const { api } = browser;
   const workspace = await api('/workspaces', { name: 'E2E', root_path: gateway.workspace });

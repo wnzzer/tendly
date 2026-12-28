@@ -3,7 +3,7 @@
 // this file covers the rest of the layout keys, the mouse, persistence, two
 // pages on one canvas, narrow windows, and what a terminal does in a pane.
 //
-// Terminals run a plain bash (TENDLY_SHELL, set before the gateway starts) so
+// Terminals run a plain bash (TENDLY_SHELL) so
 // the prompt is "$ " whatever the person's own shell prints.
 import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -20,9 +20,8 @@ before(async () => {
   const shell = join(shellDir, 'bash.sh');
   await writeFile(shell, '#!/bin/sh\nPS1="$ " BASH_SILENCE_DEPRECATION_WARNING=1 exec /bin/bash --norc --noprofile "$@"\n');
   await chmod(shell, 0o755);
-  process.env.TENDLY_SHELL = shell;
   // No locale either, as a server started by launchd has none: a terminal still has to take Chinese.
-  gateway = await startGateway({ env: () => ({ LANG: undefined, LC_ALL: undefined, LC_CTYPE: undefined }) });
+  gateway = await startGateway({ env: () => ({ TENDLY_SHELL: shell, LANG: undefined, LC_ALL: undefined, LC_CTYPE: undefined }) });
   browser = await openBrowser(gateway, { width: 2400, height: 1000 });
 });
 afterEach(() => browser.reset());

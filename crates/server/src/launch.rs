@@ -13,6 +13,16 @@ use tendly_domain::{
 };
 use tendly_runtime::SpawnSpec;
 
+/// Keep this server's state directory from what is started with `env`: a Tendly
+/// started there, by a test say, must choose its own.
+pub(crate) fn withhold_state_dir(env: &mut BTreeMap<String, String>, env_remove: &mut Vec<String>) {
+    let key = "TENDLY_STATE_DIR";
+    env.remove(key);
+    if !env_remove.iter().any(|removed| removed == key) {
+        env_remove.push(key.into());
+    }
+}
+
 /// Resolve the recorded checkout and build configuration away from async I/O.
 /// This prepares a launch without starting a process.
 pub async fn prepare(state: &AppState, session: &Session) -> Result<SpawnSpec, ApiError> {
@@ -222,13 +232,9 @@ fn build_with_window(
         spec.env_remove.push("TENDLY_STATE_DIR".into());
     }
     if role == Some(AgentRole::Worker) {
-        // A child Tendly server must choose its own state. The worker's MCP
-        // connection uses the URL and session token injected by equip below.
-        let key = "TENDLY_STATE_DIR";
-        spec.env.remove(key);
-        if !spec.env_remove.iter().any(|removed| removed == key) {
-            spec.env_remove.push(key.into());
-        }
+        // The worker's MCP connection uses the URL and session token injected
+        // by equip below.
+        withhold_state_dir(&mut spec.env, &mut spec.env_remove);
     }
     // Last, so no session environment override can replace the session's own
     // identity with another's.

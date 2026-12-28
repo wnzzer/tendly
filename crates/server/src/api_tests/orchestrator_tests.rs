@@ -2297,6 +2297,64 @@ async fn check_target_of_acceptance_commands_is_the_isolated_checkouts_own() {
     }
 }
 
+/// A Tendly that an acceptance command starts must not open this one's state.
+/// What the command prints tells only where the tests run with the variable set.
+#[cfg(unix)]
+#[tokio::test]
+async fn acceptance_commands_are_not_given_this_servers_state_directory() {
+    let (f, brain, token, _, _) = stall_fixture().await;
+    let (requirement, ids) = approved(
+        &f,
+        &token,
+        json!([{
+            "key": "A",
+            "title": "Look",
+            "task": "Look",
+            "provider": "codex",
+            "endpoint_id": f.endpoint("codex"),
+            "acceptance": [{
+                "label": "State",
+                "kind": "command",
+                "run": "printenv TENDLY_STATE_DIR || echo state-unset",
+            }],
+        }]),
+    )
+    .await;
+    let ticket: Uuid = ids["A"].parse().unwrap();
+    let mut record = f.state.store.ticket(ticket).unwrap().unwrap();
+    for session in [None, Some(brain)] {
+        record.session_id = session;
+        let context = crate::orchestrator::ticket_check_context(&f.state, &record)
+            .await
+            .unwrap();
+        assert!(!context.env.contains_key("TENDLY_STATE_DIR"));
+        assert!(
+            context
+                .env_remove
+                .iter()
+                .any(|key| key == "TENDLY_STATE_DIR")
+        );
+    }
+
+    crate::scheduler::pass(&f.state).await;
+    let view = view_of(&f, &requirement).await;
+    let worker: Uuid = view["tickets"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    super::conversation_tests::wait_event(&f, worker, "turn", Some("completed")).await;
+    let reported = agent_call(
+        &f,
+        &token_of(&f, worker),
+        "tendly_report",
+        json!({ "state": "ready", "summary": "Looked" }),
+    )
+    .await;
+    assert_eq!(reported["isError"], false, "{reported}");
+    assert_eq!(command_output(&f, &requirement).await, "state-unset");
+}
+
 /// A local origin with an existing test branch that is one commit ahead of main.
 fn ticket_origin(f: &Fixture) -> PathBuf {
     let repo = f.path.join("repo");
