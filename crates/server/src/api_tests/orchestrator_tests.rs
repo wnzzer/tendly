@@ -2871,9 +2871,10 @@ async fn tickets_can_add_and_update_branch_options_before_start() {
     assert_eq!(view["tickets"][1]["push_to"], json!([]));
 }
 
-/// The requirement's view once ticket `index` is held up.
+/// The requirement's view once ticket `index` is held up. Its passes wait for
+/// those of the tests beside it, so only a hang is given up on.
 async fn wait_stalled(f: &Fixture, requirement: &str, index: usize) -> Value {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             crate::scheduler::pass(&f.state).await;
             let view = view_of(f, requirement).await;
