@@ -4402,6 +4402,8 @@ async fn fast_on_an_api_endpoint_is_the_persons_to_choose_when_it_says_nothing()
                     { "id": "offers", "serviceTiers": [{ "id": "priority", "name": "Fast" }] },
                     { "id": "silent", "object": "model" },
                     { "id": "without", "serviceTiers": [{ "id": "flex", "name": "Flex" }] },
+                    { "id": "stranger", "serviceTiers": [{ "id": "priority", "name": "Fast" }] },
+                    { "id": "quiet-stranger", "object": "model" },
                 ] }))
             }),
         );
@@ -4413,8 +4415,25 @@ async fn fast_on_an_api_endpoint_is_the_persons_to_choose_when_it_says_nothing()
         let mut profile = f.state.store.get_endpoint_profile(id).unwrap().unwrap();
         profile.endpoint_url = Some(endpoint_url.clone());
         profile.model = Some("silent".into());
+        profile
+            .model_aliases
+            .insert("nickname".into(), "silent-2".into());
+        profile
+            .model_aliases
+            .insert("disguise".into(), "private".into());
         f.state.store.update_endpoint_profile(&profile).unwrap();
     }
+    // What Codex sends Fast for, whatever the endpoint has.
+    let priority = json!([{ "id": "priority", "name": "Fast" }]);
+    crate::model_catalog::remember_codex_list(
+        &f.state,
+        Some(json!({ "data": [
+            { "id": "offers", "serviceTiers": priority },
+            { "id": "silent", "serviceTiers": priority },
+            { "id": "without", "serviceTiers": priority },
+            { "id": "tierless", "serviceTiers": [] },
+        ] })),
+    );
 
     let (status, options) = call(
         f.app(),
@@ -4424,20 +4443,19 @@ async fn fast_on_an_api_endpoint_is_the_persons_to_choose_when_it_says_nothing()
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{options}");
-    let said: Vec<_> = options["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| (m["codex_fast"].clone(), m["codex_fast_unstated"].clone()))
-        .collect();
-    assert_eq!(
-        said,
-        [
-            (json!(true), Value::Null),
-            (json!(false), json!(true)),
-            (json!(false), Value::Null)
-        ]
-    );
+    for (id, offered, unstated, unknown) in [
+        ("offers", true, false, false),
+        ("silent", false, true, false),
+        ("without", false, false, false),
+        ("stranger", false, false, true),
+        ("quiet-stranger", false, false, true),
+    ] {
+        let rows = options["models"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(row["codex_fast"], offered, "{row}");
+        assert_eq!(row["codex_fast_unstated"] == true, unstated, "{row}");
+        assert_eq!(row["codex_fast_unknown"] == true, unknown, "{row}");
+    }
 
     let spec = |key: &str, changes: Value| {
         let mut spec = json!({
@@ -4459,6 +4477,22 @@ async fn fast_on_an_api_endpoint_is_the_persons_to_choose_when_it_says_nothing()
     .await;
     assert_eq!(refused["isError"], true, "{refused}");
     assert!(refused.to_string().contains("do not advertise Codex Fast"));
+    for model in ["stranger", "quiet-stranger"] {
+        let refused = agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({ "action": "plan", "title": "Unknown",
+                "tickets": [spec("U", json!({ "model": model, "codex_fast": true }))] }),
+        )
+        .await;
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains("Codex does not know this model")
+        );
+    }
 
     let (requirement, ids) = approved(
         &f,
@@ -4485,6 +4519,11 @@ async fn fast_on_an_api_endpoint_is_the_persons_to_choose_when_it_says_nothing()
     assert!(update(json!({ "codex_fast": true })).await && fast("PLAIN"));
     assert!(update(json!({ "codex_fast": false })).await && !fast("PLAIN"));
     assert!(!update(json!({ "model": "without", "codex_fast": true })).await);
+    assert!(!update(json!({ "model": "stranger", "codex_fast": true })).await);
+    // Fast is not kept for a model it would not be sent for.
+    assert!(update(json!({ "codex_fast": true })).await && fast("PLAIN"));
+    assert!(update(json!({ "model": "stranger" })).await && !fast("PLAIN"));
+    assert!(update(json!({ "model": "silent" })).await && !fast("PLAIN"));
     // The ticket's own form.
     let (status, body) = call(
         f.app(),
@@ -4524,12 +4563,23 @@ async fn fast_on_an_api_endpoint_is_the_persons_to_choose_when_it_says_nothing()
     f.state.chats.shutdown().await;
 
     // A chat that is not running, by its own control.
-    for (model, supported, unstated) in [
-        ("silent", true, true),
-        ("offers", true, false),
-        ("without", false, false),
-        ("typed-by-hand", true, true),
+    for (model, supported, unstated, unknown) in [
+        ("silent", true, true, false),
+        ("offers", true, false, false),
+        ("without", false, false, false),
+        ("stranger", false, false, true),
+        ("typed-by-hand", false, false, true),
+        ("silent-typed-by-hand", true, true, false),
+        ("tierless", false, false, false),
+        // An alias goes by the model it stands for.
+        ("nickname", true, true, false),
+        ("disguise", false, false, true),
+        // Codex's own list could not be had: it is said once the turn is sent.
+        ("unjudged", true, true, false),
     ] {
+        if model == "unjudged" {
+            crate::model_catalog::remember_codex_list(&f.state, None);
+        }
         let workspace = &f.state.store.list_workspaces().unwrap()[0];
         let (status, chat) = call(
             f.app(),
@@ -4547,11 +4597,14 @@ async fn fast_on_an_api_endpoint_is_the_persons_to_choose_when_it_says_nothing()
         let (_, speed) = call(f.app(), "GET", &path, json!(null)).await;
         assert_eq!(speed["supported"], supported, "{model}: {speed}");
         assert_eq!(speed["unstated"], unstated, "{model}: {speed}");
+        assert_eq!(speed["unknown_model"], unknown, "{model}: {speed}");
         assert_eq!(speed["fast"], false, "{model}: {speed}");
         let choice = json!({ "fast": true,
             "configuration_revision": speed["configuration_revision"] });
         let (status, speed) = call(f.app(), "PUT", &path, choice).await;
         assert_eq!(status.is_success(), supported, "{model}: {speed}");
+        let named = speed.to_string().contains("Codex does not know this model");
+        assert_eq!(named, unknown, "{model}: {speed}");
     }
     catalog.abort();
 }

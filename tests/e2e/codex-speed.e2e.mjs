@@ -213,6 +213,16 @@ test('a ticket on an API endpoint silent on Fast can be given it, and starts wit
   const editor = page.locator('.ticket-speed');
   await selected(editor, false);
   await editor.getByText('这个接口没有说明是否支持 Fast，由接口决定是否生效。').waitFor();
+  // A model Codex does not know: Fast would be left out, so it cannot be chosen.
+  const pickModel = async name => {
+    await page.locator('#td-configuration .chat-model summary').click();
+    await page.locator('#td-configuration .chat-model').getByText(name, { exact: true }).last().click();
+  };
+  await pickModel('private-model');
+  await editor.getByText('Codex 不认识这个模型，Fast 不会发出，使用 Standard。').waitFor();
+  assert.ok(await choice(editor, true).isDisabled());
+  await shot(page, 'unknown-ticket');
+  await pickModel('gpt-fixture');
   await choice(editor, true).click();
   await selected(editor, true);
   await shot(page, 'own-ticket');
@@ -248,6 +258,17 @@ test('an API endpoint silent on Fast leaves it to the person, and one that rules
   await until(async () => (await speed(chat.id)).sent_fast === false && !(await speed(chat.id)).busy);
   const tiers = async () => (await log()).filter(f => f.method === 'turn/start').map(f => f.params.serviceTierForTurn);
   assert.deepEqual(await tiers(), ['priority', 'default']);
+  // Before a first message too: Codex's own list tells, and nothing can be chosen.
+  const unknown = await api('/workspaces/' + workspace.id + '/sessions', { provider: 'codex', interaction_mode: 'structured', title: 'Unknown', endpoint_profile_id: profile.id, model: 'private-model' });
+  const other = await pageFor(paneFor('unknown', unknown));
+  const stopped = other.locator('.chat-speed');
+  await stopped.locator('summary').click();
+  await stopped.getByText('Codex 不认识这个模型，Fast 不会发出，使用 Standard。').waitFor();
+  assert.ok(await choice(stopped, true).isDisabled());
+  await selected(stopped, false);
+  assert.equal((await speed(unknown.id)).unknown_model, true);
+  await shot(other, 'unknown-model');
+  await other.close();
   // Codex would drop the tier of a model it does not know: said, not shown as on.
   const model = async (id, text) => {
     await api('/sessions/' + chat.id + '/conversation/model', { model: id });

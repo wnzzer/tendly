@@ -58,42 +58,21 @@ impl Speed {
             .map(|endpoint| endpoint.of(client.model.as_deref()));
         let supported = match tier {
             None => client.offers,
-            Some(tier) => client.sends && tier != FastTier::No,
+            Some(tier) => client.sends && tier.allowed(),
         };
         self.supported = Some(supported);
         self.unstated = supported && tier == Some(FastTier::Unstated);
-        self.unknown_model = client.unknown && tier.is_some_and(|tier| tier != FastTier::No);
+        self.unknown_model = client.unknown && tier.is_some_and(FastTier::allowed);
     }
-}
-
-/// The row Codex takes a model's metadata from: the longest listed name it
-/// starts with, else the same without one leading `namespace/`. A model that
-/// matches none is run, but a tier asked for it is silently left out of the
-/// request (seen in 0.179, `find_model_from_candidates`).
-fn known_as<'a>(models: &'a [Value], model: &str) -> Option<&'a Value> {
-    let longest = |model: &str| {
-        models
-            .iter()
-            .filter_map(|row| Some((row["id"].as_str()?, row)))
-            .filter(|(id, _)| model.starts_with(id))
-            .max_by_key(|(id, _)| id.len())
-            .map(|(_, row)| row)
-    };
-    longest(model).or_else(|| {
-        let (namespace, name) = model.split_once('/')?;
-        let plain = !namespace.is_empty()
-            && namespace
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-        (plain && !name.contains('/')).then(|| longest(name))?
-    })
 }
 
 impl Codex {
     pub(super) fn update_speed_support(&self) {
         let model = self.selected_model();
         let models = self.models.as_deref().unwrap_or_default();
-        let known = model.as_deref().and_then(|model| known_as(models, model));
+        let known = model.as_deref().and_then(|model| {
+            crate::model_catalog::known_to_codex(models, |row| row["id"].as_str(), model)
+        });
         let fast = |row: &Value| self.per_turn_speed && row["codex_fast"] == true;
         let mut speed = self.speed.lock().expect("Codex speed");
         speed.client = Some(Client {
@@ -128,7 +107,7 @@ impl Codex {
         }
         if requested && !fast {
             self.core.error(if unknown_model {
-                "Codex does not know this model and leaves Fast out of its requests. This turn uses Standard."
+                "Codex does not know this model, so Fast was not sent. This turn uses Standard."
             } else {
                 "Fast is unavailable for this Codex client or model. This turn uses Standard."
             });

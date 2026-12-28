@@ -1395,9 +1395,14 @@ impl TicketHost {
             |entry| entry["codex_fast"] == true || entry["codex_fast_unstated"] == true,
         );
         if ticket.codex_fast && !fast {
-            return Err(ApiError::bad(
-                "This endpoint and model do not advertise Codex Fast. Choose Standard.",
-            ));
+            let unknown = model
+                .and_then(find)
+                .is_some_and(|entry| entry["codex_fast_unknown"] == true);
+            return Err(ApiError::bad(if unknown {
+                crate::ticket_models::UNKNOWN_MODEL
+            } else {
+                "This endpoint and model do not advertise Codex Fast. Choose Standard."
+            }));
         }
         Ok(None)
     }
@@ -2694,7 +2699,8 @@ mod tests {
         let mut silent = json!({
             "id": id, "name": "work", "provider": "codex", "usable": true, "default_model": null,
             "models": [{ "id": "quiet", "codex_fast": false, "codex_fast_unstated": true },
-                { "id": "listed", "codex_fast": false }],
+                { "id": "listed", "codex_fast": false },
+                { "id": "strange", "codex_fast": false, "codex_fast_unknown": true }],
             "codex_fast_unstated": true,
         });
         let fast = |endpoint: &Value, model: Value| {
@@ -2707,6 +2713,15 @@ mod tests {
         };
         assert!(fast(&silent, json!("quiet")) && fast(&silent, json!(null)));
         assert!(!fast(&silent, json!("listed")));
+        let host = TicketHost {
+            name: "studio".into(),
+            endpoints: Ok(vec![silent.clone()]),
+        };
+        let strange = ticket(json!({ "model": "strange", "codex_fast": true }));
+        assert_eq!(
+            host.check(&strange).unwrap_err().message,
+            crate::ticket_models::UNKNOWN_MODEL
+        );
         silent["models"][0]
             .as_object_mut()
             .unwrap()

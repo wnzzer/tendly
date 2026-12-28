@@ -99,8 +99,9 @@ async fn status(state: &AppState, session: &Session) -> Result<Status> {
     Ok(Status {
         speed: Speed {
             fast,
-            supported: Some(tier != FastTier::No),
+            supported: Some(tier.allowed()),
             unstated: tier == FastTier::Unstated,
+            unknown_model: tier == FastTier::Unknown,
             ..Speed::default()
         },
         busy: false,
@@ -143,7 +144,7 @@ pub(super) async fn set(
     }
     if input.fast && view.speed.supported != Some(true) {
         return Err(ApiError::bad(if view.speed.unknown_model {
-            "Codex does not know this model and leaves Fast out of its requests. Choose Standard."
+            crate::ticket_models::UNKNOWN_MODEL
         } else {
             "This Codex client or model does not advertise Fast. Choose Standard."
         }));

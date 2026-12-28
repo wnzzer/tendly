@@ -24,6 +24,7 @@ const props = defineProps<{
   draft?: boolean;
   supported?: boolean;
   unstated?: boolean;
+  unknownModel?: boolean;
   disabled?: boolean;
   refresh?: number;
 }>();
@@ -151,8 +152,8 @@ watch(
       <p v-if="error" role="alert">{{ t(error) }}</p>
       <p v-else-if="available === false" role="status">
         {{
-          live?.unknown_model
-            ? t("Codex does not know this model and leaves Fast out of its requests. Using Standard.")
+          (sessionId ? live?.unknown_model : unknownModel)
+            ? t("Codex does not know this model, so Fast would not be sent. Using Standard.")
             : t("Fast unavailable for this client or model. Using Standard.")
         }}
       </p>

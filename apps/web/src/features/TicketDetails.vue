@@ -127,6 +127,9 @@ const fastModel = computed(
   () => options.value?.models.find(entry => entry.id === (model.value || defaultModel.value)) ?? options.value,
 );
 const fastUnstated = computed(() => fastModel.value?.codex_fast_unstated === true);
+const fastUnknown = computed(
+  () => !!fastModel.value && "codex_fast_unknown" in fastModel.value && !!fastModel.value.codex_fast_unknown,
+);
 const offersFast = computed(
   () => fastUnstated.value || (!!fastModel.value && "codex_fast" in fastModel.value && !!fastModel.value.codex_fast),
 );
@@ -704,6 +707,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", outside, true)
               :draft="fast"
               :supported="loading ? undefined : offersFast"
               :unstated="fastUnstated"
+              :unknown-model="fastUnknown"
               :disabled="busy || loading"
               @pick="fast = $event"
             />

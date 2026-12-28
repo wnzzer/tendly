@@ -149,6 +149,32 @@ pub(crate) fn codex_api(state: &crate::AppState, profile: &EndpointProfile) -> b
         })
 }
 
+/// The row Codex takes a model's metadata from: the longest listed name it
+/// starts with, else the same without one leading `namespace/`. A model that
+/// matches none is run, but a tier asked for it is silently left out of the
+/// request (seen in 0.179, `find_model_from_candidates`).
+pub(crate) fn known_to_codex<'a, T>(
+    rows: &'a [T],
+    id: impl Fn(&T) -> Option<&str>,
+    model: &str,
+) -> Option<&'a T> {
+    let longest = |model: &str| {
+        rows.iter()
+            .filter_map(|row| Some((id(row)?.len(), row)))
+            .filter(|(_, row)| id(row).is_some_and(|id| model.starts_with(id)))
+            .max_by_key(|(length, _)| *length)
+            .map(|(_, row)| row)
+    };
+    longest(model).or_else(|| {
+        let (namespace, name) = model.split_once('/')?;
+        let plain = !namespace.is_empty()
+            && namespace
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        (plain && !name.contains('/')).then(|| longest(name))?
+    })
+}
+
 pub(crate) fn parse_models(value: Value, source_url: String) -> Result<ModelCatalog, ApiError> {
     let rows = value
         .get("data")
@@ -348,6 +374,64 @@ pub async fn discover_cached(
             discover_inner(&state, &profile, true).await
         })
         .await
+}
+
+fn codex_list_key(state: &crate::AppState) -> String {
+    let program = crate::clients::program(&state.state_dir, &tendly_domain::ProviderKind::Codex);
+    format!("codex-own-list:{program}")
+}
+
+/// The models the installed Codex knows by itself, which is also what it goes
+/// by on an API endpoint. None when it cannot say, which is not asked again
+/// until the answer is due anyway.
+#[cfg(not(test))]
+pub(crate) async fn codex_list(
+    state: &crate::AppState,
+    profile: &EndpointProfile,
+) -> Option<ModelCatalog> {
+    let network = Network::of(&state.state_dir, profile).ok()?;
+    let directory = state.state_dir.clone();
+    let key = codex_list_key(state);
+    let read = state
+        .model_catalog
+        .clone()
+        .get(key.clone(), move || async move {
+            let client = crate::adapters::agent(tendly_domain::ProviderKind::Codex)?;
+            unconfigured_models(&directory, client, &network).await
+        })
+        .await;
+    let list = read.unwrap_or_else(|_| {
+        let none = ModelCatalog {
+            models: Vec::new(),
+            source_url: String::new(),
+            has_more: false,
+            fetched_at: chrono::Utc::now(),
+        };
+        state.model_catalog.store(key, none.clone());
+        none
+    });
+    (!list.models.is_empty()).then_some(list)
+}
+
+/// A test says what its Codex knows; the one installed here is not asked.
+#[cfg(test)]
+pub(crate) async fn codex_list(
+    state: &crate::AppState,
+    _profile: &EndpointProfile,
+) -> Option<ModelCatalog> {
+    state.model_catalog.peek(&codex_list_key(state))
+}
+
+#[cfg(test)]
+pub(crate) fn remember_codex_list(state: &crate::AppState, rows: Option<Value>) {
+    let key = codex_list_key(state);
+    match rows {
+        Some(rows) => {
+            let list = parse_models(rows, "fixture".into()).unwrap();
+            state.model_catalog.store(key, list);
+        }
+        None => drop(state.model_catalog.entries.lock().unwrap().remove(&key)),
+    }
 }
 
 /// Keep `catalog` as this profile's list, as a read would.
