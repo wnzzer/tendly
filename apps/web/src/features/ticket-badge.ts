@@ -1,4 +1,11 @@
-import { acceptanceStatus, isWorking, ticketAttention, workingAfterDelivery, type Ticket } from "./orchestrator";
+import {
+  acceptanceStatus,
+  checksUnderWay,
+  isWorking,
+  ticketAttention,
+  workingAfterDelivery,
+  type Ticket,
+} from "./orchestrator";
 import { remoteTrouble } from "./ticket-remote";
 
 /**
@@ -9,7 +16,7 @@ import { remoteTrouble } from "./ticket-remote";
  * telling teal from amber: a hollow ring (queued; with clock hands when it only waits for a free slot or
  * quota), a ring with a gap that turns
  * (starting), a solid dot (running), a hollow dot (idle between turns), a half
- * dot (a verifier is reviewing), "!" (needs you), "–" (blocked), "×" (could
+ * dot (a verifier is reviewing, or checks are running), "!" (needs you), "–" (blocked), "×" (could
  * not start), "✓" (delivered) and "⊘" (cancelled). Only the two kinds that say
  * something is moving -- `starting` and `running`, and `review` while its
  * verifier works -- are animated, and not at all under reduced motion.
@@ -93,6 +100,7 @@ export function ticketBadge(ticket: Ticket): TicketBadge {
     default:
       return badge("waiting");
   }
+  if (checksUnderWay(ticket)) return { ...badge("review", true), labelKey: "Running checks" };
   // Only waiting for a slot or quota: a ring with clock hands, neutral, nothing to do.
   if (ticket.stage === "queued") return badge(ticket.waiting_for ? "lined" : "queued");
   // On another machine: running for all anyone knows, and nothing moves that nobody sees.

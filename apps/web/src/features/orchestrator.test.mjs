@@ -748,6 +748,7 @@ test("ticket acceptance routes row clicks to details while any condition is unme
   for (const [kind, status] of [
     ["command", "failed"],
     ["command", "running"],
+    ["command", "pending"],
     ["person", "pending"],
   ]) {
     const acceptance = [{ kind, status, met: false }];
@@ -762,6 +763,61 @@ test("ticket acceptance routes row clicks to details while any condition is unme
     row: "accept",
     force: false,
   });
+});
+
+test("work whose running checks are all that is left waits for nobody", () => {
+  const check = (status, extra) => ({ label: "Tests", kind: "command", status, met: status === "passed", ...extra });
+  const person = met => ({ label: "Read", kind: "person", met, status: met ? "passed" : "pending" });
+  const review = (status, extra) => ({ label: "Cross-review", kind: "review", status, met: false, ...extra });
+  const at = (acceptance, extra) => ticket("A", "review", { activity: "idle", session_id: "s", acceptance, ...extra });
+  const settle = { action: "settle", confirm: false };
+  const ids = item => {
+    const { primary, menu } = ticketRowActions(item, { session: true });
+    return [primary?.id, ...menu.map(action => action.id)];
+  };
+
+  for (const acceptance of [
+    [check("running"), check("running"), check("running")],
+    [check("passed"), check("running")],
+    // The person has confirmed theirs already.
+    [person(true), check("running")],
+    // A review that is still to begin follows by itself.
+    [check("running"), review("pending")],
+  ]) {
+    const item = at(acceptance, { settle });
+    const view = { requirement: requirement("active"), tickets: [item], progress: progress({ review: 1 }, 1) };
+    assert.equal(ticketAttention(item), undefined);
+    assert.deepEqual(ticketStatus(item), { tone: "run", label: "Running checks", waiting: false, running: true });
+    assert.deepEqual(attention([view]), []);
+    assert.equal(counts(view).waiting, 0);
+    // Nothing to press but what was behind the menu before.
+    assert.deepEqual(ids(item), ["conditions", "settle", "recheck", "force", "message", "cancel"]);
+    assert.equal(isPillAction(ticketRowActions(item, { session: true }).primary), false);
+    assert.deepEqual(ticketAcceptanceActions(item), { row: "details", force: true });
+  }
+
+  for (const acceptance of [
+    [person(false), check("running")],
+    [check("failed"), check("running")],
+    // Not running, as after a restart: accepting or rechecking is what starts it again.
+    [check("pending")],
+    [check("pending"), check("running")],
+    [check("running"), review("failed")],
+    [check("running"), review("pending", { output: "No verifier could review this: none" })],
+    [check("running"), check("skipped")],
+    [check("passed")],
+    [],
+  ]) {
+    const item = at(acceptance);
+    assert.equal(ticketAttention(item)?.kind, "ready", JSON.stringify(acceptance));
+    assert.equal(ticketStatus(item).label, "Waiting for your review");
+    assert.ok(ticketAcceptanceActions(item));
+  }
+
+  // A cross-review going on reads as before, and so does work sent back.
+  assert.equal(ticketStatus(at([check("running"), review("running")])).label, "Under review");
+  assert.equal(ticketStatus(at([check("running")], { activity: "working" })).label, "Running");
+  assert.equal(ticketAttention(at([check("running")], { approvals: [{ title: "Run it" }] })).kind, "approval");
 });
 
 // The panel's native-chat number is the server's, shown beside the slots; the

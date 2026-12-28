@@ -1151,6 +1151,25 @@ export const workingAfterDelivery = (ticket: Ticket) =>
   ticket.stage === "delivered" &&
   (isWorking(ticket) || ticket.activity === "waiting_for_approval" || !!ticket.approvals?.length);
 
+/**
+ * Whether only automated checks that are running now stand between handed-over
+ * work and its delivery: nothing to do until they end. The server says
+ * "running" of a command or file only while it runs one; a check left behind by
+ * a restart comes as "pending" and is not started again by itself, so that one,
+ * like a failed one or an open confirmation, stays the person's.
+ */
+export function checksUnderWay(ticket: Ticket): boolean {
+  if (ticket.stage !== "review" || !ticket.acceptance?.length) return false;
+  if (isWorking(ticket) || ticket.approvals?.length || reviewInProgress(ticket)) return false;
+  if (ticket.acceptance.some(condition => acceptanceStatus(condition) === "skipped")) return false;
+  const unmet = unmetConditions(ticket.acceptance);
+  // A review that has not begun and has nothing to say yet follows by itself.
+  const follows = ({ condition, status }: UnmetCondition) =>
+    condition.kind === "review" && status === "pending" && !condition.output && !reviewFailure(condition);
+  const running = unmet.filter(({ condition, status }) => condition.kind !== "person" && status === "running");
+  return running.length > 0 && unmet.every(entry => running.includes(entry) || follows(entry));
+}
+
 /** What a ticket needs from the person now, if anything. */
 export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: string } | undefined {
   if (ticket.stage === "cancelled") return undefined;
@@ -1176,6 +1195,7 @@ export function ticketAttention(ticket: Ticket): { kind: AttentionKind; text: st
   // Handed over, but the brain sent it back to work: nothing to accept until it hands over again.
   if (ticket.stage === "review" && isWorking(ticket)) return undefined;
   if (ticket.stage === "review" && ticket.review_report_confirmed && reviewInProgress(ticket)) return undefined;
+  if (checksUnderWay(ticket)) return undefined;
   if (ticket.stage === "review")
     return { kind: "ready", text: ticket.delivery_report?.summary ?? report?.summary ?? "" };
   if (ticket.stage !== "running") return undefined;
@@ -1307,6 +1327,7 @@ export const RISK_TIER_LABEL: Record<RiskTier, string> = {
 export function ticketAcceptanceActions(ticket: Ticket): { row: "accept" | "details"; force: boolean } | undefined {
   if (
     ticketAttention(ticket)?.kind !== "ready" &&
+    !checksUnderWay(ticket) &&
     !(ticket.stage === "review" && ticket.review_report_confirmed && reviewInProgress(ticket))
   )
     return undefined;
@@ -1431,7 +1452,8 @@ function localRowActions(ticket: Ticket, context: { session: boolean }): RowActi
     return rows(undefined, ROW.executor);
   }
   if (ticket.stall?.pending_failover && !need) return rows(undefined, swap, ...open);
-  switch (need?.kind) {
+  // Checks under way keep the menu of work to accept: overriding, settling and rechecking stay possible.
+  switch (need?.kind ?? (checksUnderWay(ticket) ? "ready" : undefined)) {
     case "approval":
       return rows(undefined, ...open);
     case "reserve":
@@ -1633,6 +1655,7 @@ export function ticketStatus(ticket: Ticket): TicketStatus {
   ) {
     return { tone: "danger", label: "Review blocked", waiting: true, running: false };
   }
+  if (checksUnderWay(ticket)) return { tone: "run", label: "Running checks", waiting: false, running: true };
   if (workingAfterDelivery(ticket)) {
     return { tone: "run", label: "Working after delivery", waiting: need?.kind === "approval", running: true };
   }
