@@ -289,8 +289,14 @@ pub(crate) struct Channel {
 enum Closed {
     /// Nothing took the connection, or it went quiet.
     Unreachable(String),
-    /// It takes channels, and not with the key of this pairing.
+    /// It answered the handshake, and not with the key of this pairing.
     Stranger,
+    /// It took the connection for a channel, and hung up without a word. One
+    /// that does not hold the pairing does just that; so does one that is
+    /// stopped just then, or a proxy that gives up.
+    HungUp,
+    /// The connection for a channel broke before the two knew each other.
+    Broken,
     /// It answered the request for a channel with this status, below 500.
     NoChannel(StatusCode),
     /// Something took the connection that does not speak as Tendly does.
@@ -315,6 +321,9 @@ impl Miss {
     }
 }
 
+/// Why the address tried last did not do when the time for all was over.
+const RAN_OUT: &str = "the time for trying this machine's addresses ran out before this one answered. Try again. If it stays so, check the network between the two machines, and that Tendly is running there.";
+
 impl From<String> for Miss {
     fn from(why: String) -> Self {
         Miss { why, weight: 0 }
@@ -334,6 +343,14 @@ impl From<Closed> for Miss {
         let (weight, why) = match closed {
             Closed::Unreachable(why) => (0, why),
             Closed::Down(status) => (1, down(status)),
+            Closed::Broken => (
+                1,
+                "the connection broke while the two machines were checking each other, so no key was sent. Try again. If it stays so, check the network between them, and that Tendly keeps running there.".into(),
+            ),
+            Closed::HungUp => (
+                2,
+                "what answers at its address hung up before it proved to be the paired machine, so no key was sent. Either the connection was cut, or the pairing was removed there. Try again first. If it stays so, look on that machine, in Settings → Machines, whether this one is listed. Only if it is not, remove it here and pair again.".into(),
+            ),
             Closed::Foreign => (
                 2,
                 "something answered at its address, but not as Tendly does, so no key was sent. Check the address, and what uses that port there.".into(),
@@ -402,12 +419,29 @@ impl Channel {
         let mut buffer = vec![0; MESSAGE];
         let length = noise
             .write_message(&[], &mut buffer)
-            .map_err(|_| Closed::Stranger)?;
+            .map_err(|_| Closed::Unreachable("its key is not readable".into()))?;
         let first = Bytes::copy_from_slice(&buffer[..length]);
         let sent = socket.send(tungstenite::Message::Binary(first)).await;
-        sent.map_err(|_| Closed::Stranger)?;
-        let Some(Ok(tungstenite::Message::Binary(answer))) = socket.next().await else {
-            return Err(Closed::Stranger);
+        sent.map_err(|_| Closed::Broken)?;
+        let answer = loop {
+            match socket.next().await {
+                Some(Ok(tungstenite::Message::Binary(answer))) => break answer,
+                // A proxy on the way may keep the connection alive with these.
+                Some(Ok(tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_))) => {}
+                None
+                | Some(Ok(tungstenite::Message::Close(_)))
+                | Some(Err(
+                    tungstenite::Error::ConnectionClosed
+                    | tungstenite::Error::AlreadyClosed
+                    | tungstenite::Error::Protocol(
+                        tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+                    ),
+                )) => return Err(Closed::HungUp),
+                Some(Err(tungstenite::Error::Io(_) | tungstenite::Error::Tls(_))) => {
+                    return Err(Closed::Broken);
+                }
+                Some(_) => return Err(Closed::Foreign),
+            }
         };
         noise
             .read_message(&answer, &mut buffer)
@@ -961,7 +995,12 @@ async fn ask(
         // Only at the address it was paired with, and only as it said itself
         // that it is older. Not because of how this went.
         Err(closed) => {
-            if !matches!(closed, Closed::Unreachable(_)) && is_older(state, peer.id, base) {
+            // One that takes a connection for a channel is not.
+            let older = matches!(
+                closed,
+                Closed::NoChannel(_) | Closed::Foreign | Closed::Down(_)
+            );
+            if older && is_older(state, peer.id, base) {
                 return Ok(None);
             }
             Err(closed.into())
@@ -990,6 +1029,8 @@ pub(crate) struct Walk<'a> {
     put_off: VecDeque<String>,
     /// Each address that did not do so far, and why, in the order tried.
     misses: Vec<(String, Miss)>,
+    /// The address being tried.
+    trying: Option<String>,
 }
 
 impl<'a> Walk<'a> {
@@ -1002,6 +1043,7 @@ impl<'a> Walk<'a> {
             put_off: VecDeque::new(),
             peer,
             misses: Vec::new(),
+            trying: None,
         }
     }
 
@@ -1026,6 +1068,7 @@ impl<'a> Walk<'a> {
                 Some(Seen::Older)
                     if recent && !last_resort && is_older(self.state, self.peer.id, &base) =>
                 {
+                    self.trying = Some(base.clone());
                     return Some(route(None));
                 }
                 // No one waits for an address that was not there a moment ago
@@ -1042,6 +1085,7 @@ impl<'a> Walk<'a> {
                 }
                 _ => {}
             }
+            self.trying = Some(base.clone());
             // A certificate says who answers there.
             if !plain(&base) {
                 return Some(route(None));
@@ -1083,6 +1127,25 @@ impl<'a> Walk<'a> {
             local_toward(base),
         );
         self.misses.push((base.to_owned(), miss));
+    }
+
+    /// The time for all addresses together is over. What is known of them stays:
+    /// the one being tried did not get to answer, and those put off had failed
+    /// a moment ago. That says nothing new of any address, so nothing is kept.
+    pub(crate) fn ran_out(&mut self) {
+        let trying = self.trying.take();
+        for base in self.put_off.drain(..).chain(trying.clone()) {
+            if self.misses.iter().any(|(known, _)| *known == base) {
+                continue;
+            }
+            let line = self.state.peers.lines().get(self.peer.id, &base);
+            let miss = match line.map(|line| line.seen) {
+                Some(Seen::Bad(Some(miss))) => miss,
+                _ if trying.as_ref() == Some(&base) => Miss::from(RAN_OUT.to_owned()),
+                _ => continue,
+            };
+            self.misses.push((base, miss));
+        }
     }
 
     /// A call there was answered: what failed there before is over.

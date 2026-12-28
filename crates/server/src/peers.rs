@@ -1015,13 +1015,13 @@ async fn tried_call(
     limit: Duration,
 ) -> std::result::Result<(Value, Route), Missed> {
     let again = method == reqwest::Method::GET;
-    let ask = || {
+    let ask = |until| {
         walked(
             state,
             peer,
             method.clone(),
             path,
-            limit,
+            Time { each: limit, until },
             again,
             |base, channel, request| {
                 Box::pin(async move { answered(&base, channel, request, body).await })
@@ -1030,9 +1030,9 @@ async fn tried_call(
     };
     let (answer, route) =
         if again && limit == GLANCE && matches!(path, "/api/peer/hello" | "/api/peer/sessions") {
-            probe(ask).await?
+            probe(|until| ask(Some(until))).await?
         } else {
-            ask().await?
+            ask(None).await?
         };
     if let Some(peer) = state.peers.get(peer.id) {
         peer_route::consider_answer(state, &peer, &route, &answer);
@@ -1041,38 +1041,43 @@ async fn tried_call(
 }
 
 /// Only for read-only probes. A refusal, including a failed identity check,
-/// is an answer. If the retry runs out of time, keep the first diagnosis.
-async fn probe<T, E, F>(ask: impl Fn() -> F) -> std::result::Result<T, E>
+/// is an answer. `ask` ends by the time it is given, and says then what it knows
+/// so far. If the retry runs out of time, keep the first diagnosis.
+async fn probe<T, E, F>(ask: impl Fn(tokio::time::Instant) -> F) -> std::result::Result<T, E>
 where
-    E: From<Failure> + AsRef<Failure>,
+    E: AsRef<Failure>,
     F: Future<Output = std::result::Result<T, E>>,
 {
-    let deadline = tokio::time::Instant::now() + PROBE_BUDGET;
-    let first = tokio::time::timeout_at(deadline, ask())
-        .await
-        .map_err(|_| Failure::Unreachable {
-            why: "no route answered within the probe deadline".into(),
-            sent: true,
-        })?;
+    let until = tokio::time::Instant::now() + PROBE_BUDGET;
+    let over = || tokio::time::Instant::now() >= until;
     let away = |missed: &E| matches!(missed.as_ref(), Failure::Unreachable { .. });
-    if first.as_ref().is_err_and(away) {
-        tokio::time::timeout_at(deadline, ask())
-            .await
-            .unwrap_or(first)
-    } else {
+    let first = ask(until).await;
+    if over() || !first.as_ref().is_err_and(away) {
+        return first;
+    }
+    let second = ask(until).await;
+    if over() && second.as_ref().is_err_and(away) {
         first
+    } else {
+        second
     }
 }
 
+/// How long a call may take: at one address, and by when all of them are tried.
+struct Time {
+    each: Duration,
+    until: Option<tokio::time::Instant>,
+}
+
 /// Make a call at the first address of `peer` that takes it, with `make`
-/// sending the request and reading what comes back, all within `limit`.
+/// sending the request and reading what comes back, all within `time`.
 /// `again` says that a call which may have arrived can be made once more.
 async fn walked<'a, T>(
     state: &AppState,
     peer: &Peer,
     method: reqwest::Method,
     path: &str,
-    limit: Duration,
+    time: Time,
     again: bool,
     make: impl Fn(
         String,
@@ -1086,11 +1091,24 @@ async fn walked<'a, T>(
     let mut walk = Walk::new(state, peer);
     let mut may_have_arrived = false;
     // On the heap: the handshakes in it are more than a deep caller's stack holds.
-    while let Some(mut route) = Box::pin(walk.next()).await {
+    loop {
+        let next = Box::pin(walk.next());
+        let next = match time.until {
+            Some(until) => tokio::time::timeout_at(until, next).await,
+            None => Ok(next.await),
+        };
+        let mut route = match next {
+            Ok(Some(route)) => route,
+            Ok(None) => break,
+            Err(_) => {
+                walk.ran_out();
+                break;
+            }
+        };
         let url = format!("{}{path}", route.base.trim_end_matches('/'));
         let mut request = CLIENT
             .request(method.clone(), url)
-            .timeout(limit)
+            .timeout(time.each)
             .bearer_auth(&route.secret);
         // Read again: the handshake just made may have said where it is.
         let told = state
@@ -1103,7 +1121,15 @@ async fn walked<'a, T>(
             Some(Told::Unknown) | None => {}
         }
         let channel = route.channel.take();
-        let outcome = tokio::time::timeout(limit, make(route.base.clone(), channel, request)).await;
+        let own = tokio::time::Instant::now() + time.each;
+        let end = time.until.map_or(own, |until| until.min(own));
+        let making = make(route.base.clone(), channel, request);
+        let outcome = tokio::time::timeout_at(end, making).await;
+        if outcome.is_err() && end < own {
+            may_have_arrived = true;
+            walk.ran_out();
+            break;
+        }
         let outcome = outcome.unwrap_or_else(|_| {
             Err(Failure::Unreachable {
                 why: NO_REPLY.into(),
@@ -1199,7 +1225,10 @@ pub(crate) async fn on_run<T: Send>(
         &peer,
         method,
         path,
-        limit,
+        Time {
+            each: limit,
+            until: None,
+        },
         true,
         |base, channel, mut request| {
             Box::pin(async move {
@@ -1507,6 +1536,13 @@ async fn glance(state: &AppState, peer: Peer) -> Value {
             out["url"] = json!(route.base);
             let via = state.peers.via(&peer, &route.base);
             out["via"] = json!(via);
+            // Where its window opens too, for a browser that does not get to
+            // the address this machine reaches it at.
+            if via != "tailnet"
+                && let Some(url) = tailnet_address(&peer)
+            {
+                out["tailnet_url"] = json!(url);
+            }
             // Why it is not reached on the LAN, when it said so itself.
             out["loopback_only"] =
                 json!(via == "tailnet" && peer_route::says_loopback_only(&route, &hello));
@@ -1932,6 +1968,16 @@ async fn all_sessions(State(state): State<AppState>) -> Json<Value> {
 struct OpenInput {
     #[serde(default)]
     session_id: Option<SessionId>,
+    /// At its Tailscale address, as the person chose: this machine cannot tell
+    /// whether their browser gets to the LAN one.
+    #[serde(default)]
+    over_tailnet: bool,
+}
+
+/// The Tailscale address of a paired machine, if it has one.
+fn tailnet_address(peer: &Peer) -> Option<String> {
+    let mut all = peer.addresses().into_iter();
+    all.find(|url| peer_route::kind(url) == "tailnet")
 }
 
 /// Whether a browser that came here over the tailnet is on the LAN that `base`
@@ -1967,6 +2013,14 @@ async fn open(
     Json(input): Json<OpenInput>,
 ) -> Result<Json<Value>> {
     let peer = paired(&state, id)?;
+    let tailnet = tailnet_address(&peer);
+    if input.over_tailnet && tailnet.is_none() {
+        return Err(ApiError::conflict(format!(
+            "{} has no Tailscale address this machine knows of.",
+            peer.name
+        )));
+    }
+    // One of its own each time: a ticket is good once.
     let (answer, route) = call_by(
         &state,
         &peer,
@@ -1982,16 +2036,11 @@ async fn open(
     // The browser goes there itself. One that came here over the tailnet may
     // be nowhere near the LAN this machine reaches it on: it is sent there only
     // when it is known to be on that LAN as well.
-    let elsewhere = via.is_some()
-        && peer.set.as_ref() != Some(&route.base)
-        && !browser_on_lan(&headers, &route.base).await;
-    let base = elsewhere
-        .then(|| {
-            let mut all = peer.addresses().into_iter();
-            all.find(|url| peer_route::kind(url) == "tailnet")
-        })
-        .flatten()
-        .unwrap_or(route.base);
+    let elsewhere = input.over_tailnet
+        || via.is_some()
+            && peer.set.as_ref() != Some(&route.base)
+            && !browser_on_lan(&headers, &route.base).await;
+    let base = tailnet.filter(|_| elsewhere).unwrap_or(route.base);
     let page = input
         .session_id
         .map(|session| format!("session/{session}"))
@@ -2016,7 +2065,11 @@ async fn discover(State(state): State<AppState>) -> Result<Json<Value>> {
         let paired = &paired;
         async move {
             let url = crate::tailscale::url(&machine.name);
-            let health = probe(|| send(&url, reqwest::Method::GET, "/api/health", None, GLANCE)).await;
+            let health = probe(|until| {
+                let left = until.saturating_duration_since(tokio::time::Instant::now());
+                send(&url, reqwest::Method::GET, "/api/health", None, GLANCE.min(left))
+            })
+            .await;
             let tendly = health
                 .as_ref()
                 .ok()

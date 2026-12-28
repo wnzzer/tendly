@@ -23,6 +23,8 @@ export interface Peer {
   url: string | null;
   /** What that address is; not from an older server. */
   via?: "lan" | "tailnet" | "other" | null;
+  /** Its Tailscale address, while it is reached at another one; not from an older server. */
+  tailnet_url?: string;
   /** It said that it listens on loopback only, which is why it is reached over Tailscale. */
   loopback_only?: boolean;
   /** The two share a LAN, but this machine listens on loopback only: Tailscale is the only way back there may be. */
@@ -134,10 +136,11 @@ export const regrantPeer = (id: string, grant: Grant) =>
   request<Peer>(`/peers/${encodeURIComponent(id)}`, json("PUT", { grant }));
 export const removePeer = (id: string) => request<void>(`/peers/${encodeURIComponent(id)}`, json("DELETE"));
 export const peerSessions = (id: string) => request<RemoteSessions>(`/peers/${encodeURIComponent(id)}/sessions`);
-export const openPeer = (id: string, sessionId?: string) =>
+/** `overTailnet`: at its Tailscale address, and not at the one this machine reaches it at. A ticket of its own each time. */
+export const openPeer = (id: string, sessionId?: string, overTailnet = false) =>
   request<{ url: string }>(
     `/peers/${encodeURIComponent(id)}/open`,
-    json("POST", sessionId ? { session_id: sessionId } : {}),
+    json("POST", { ...(sessionId && { session_id: sessionId }), ...(overTailnet && { over_tailnet: true }) }),
   );
 /** Its own window, at this session, signed in by a ticket good once. Opened first so no popup blocker takes it. */
 export async function openPeerWindow(id: string, sessionId?: string) {

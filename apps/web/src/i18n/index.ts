@@ -3663,6 +3663,14 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Also tried {address}: the same": "也试过{address}：情况相同",
   "This address answers, but does not accept this pairing. Either the pairing was removed or made anew there, or another machine has this address now. If the address is right, remove it here and pair again.":
     "这个地址有回应，但不认本机的配对。可能是那边移除过或重新配对过，也可能这个地址现在是另一台机器。如果地址没错，请在这里移除它，再重新配对。",
+  "This address took the connection, then hung up before it showed which machine it is. Either the connection was cut, or the pairing was removed there. Check again first. If it stays so, look in Settings → Machines on that machine: only if this one is not listed there, remove it here and pair again.":
+    "这个地址接受了连接，但还没确认身份就断开了。可能是连接中断，也可能是那边已移除与本机的配对。请先重新检查；如果还是这样，到那台机器的「设置 → 机器」里看有没有本机；确实没有，再在这里移除它并重新配对。",
+  "The connection broke while the two machines were checking each other. Check again. If it stays so, check the network between them, and that Tendly keeps running there.":
+    "两台机器互相确认身份时，连接中断了。请重新检查；如果还是这样，检查两台机器之间的网络，以及那边的 Tendly 是否一直在运行。",
+  "The time for trying its addresses ran out before this one answered. Check again. If it stays so, check the network between the two machines, and that Tendly is running there.":
+    "依次尝试它的各个地址时，总时间用完了，这个地址还没有回应。请重新检查；如果还是这样，检查两台机器之间的网络，以及那边的 Tendly 是否在运行。",
+  "Open over Tailscale": "经 Tailscale 打开",
+  "For a browser that cannot open its address on the LAN": "浏览器打不开它的内网地址时用这个",
   "This address refused the connection (403). Tendly there may not be set to answer for this address (TENDLY_ALLOWED_ORIGINS), or a proxy in front of it refuses. Check both there.":
     "这个地址拒绝了连接（403）。可能是那边的 Tendly 没有允许用这个地址访问（TENDLY_ALLOWED_ORIGINS），也可能是前面的代理拒绝了。请在那边检查这两处。",
   "What answers at this address cannot make a secure connection. It is an older Tendly, or not Tendly at all. Update Tendly there, and check the address.":

@@ -95,6 +95,39 @@ test('paired over the LAN, the other machine shows and uses the LAN address, not
   assert.doesNotMatch(await row.innerText(), /ts\.net/);
 });
 
+test('where the browser does not get to the LAN address, its window opens over Tailscale', { skip }, async () => {
+  const [peer] = (await mine.api('/peers')).peers;
+  await mine.api(`/peers/${peer.id}`, { grant: 'control' }, 'PUT');
+  const page = await machinesPage(theirs, there);
+  const row = await rowSaying(page, 'mac-here', /经 Tailscale 打开/);
+  await shoot(page, 'open-over-tailscale');
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await row.locator('.machine-name small').evaluate(at => at.scrollWidth <= at.clientWidth), true, 'the address is readable on a phone');
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  const onLan = `http://${lan}:${new URL(here.base).port}/`, onTailnet = 'https://mac-here.tail0.ts.net/';
+  // The two machines share the LAN; this browser gets nothing from that port.
+  const context = page.context();
+  await context.route(url => url.href.startsWith(onLan), route => route.abort('connectionrefused'));
+  await context.route(url => url.href.startsWith(onTailnet), route => route.fulfill({ contentType: 'text/html', body: 'its window' }));
+  const press = async button => {
+    const [asked, tab] = await Promise.all([page.waitForResponse(/\/open$/), context.waitForEvent('page'), button.click()]);
+    return { url: (await asked.json()).url, tab };
+  };
+  const first = await press(row.getByRole('button', { name: '打开它的窗口' }));
+  assert.ok(first.url.startsWith(onLan), 'the LAN goes first');
+  await first.tab.waitForTimeout(500);
+  assert.doesNotMatch(await first.tab.locator('body').innerText().catch(() => ''), /its window/);
+  const second = await press(row.locator('[data-over-tailnet]'));
+  await second.tab.waitForURL(url => url.href.startsWith(onTailnet));
+  assert.equal(await second.tab.locator('body').innerText(), 'its window');
+  // The ticket is one of its own, good still, and once.
+  const ticket = second.url.split('#tendly-ticket=')[1];
+  assert.notEqual(ticket, first.url.split('#tendly-ticket=')[1]);
+  const signIn = () => fetch(here.base + '/api/auth', { method: 'POST', headers: { 'content-type': 'application/json', 'x-tendly-client': 'web' }, body: JSON.stringify({ ticket }) });
+  assert.deepEqual([(await signIn()).status, (await signIn()).status], [200, 401]);
+  await Promise.all([first.tab.close(), second.tab.close()]);
+});
+
 /** The row of `name` on `page`, once it says `said`. */
 async function rowSaying(page, name, said) {
   const row = page.locator('.machine-row').filter({ has: page.locator('.machine-name strong', { hasText: name }) });

@@ -248,9 +248,16 @@ const REFUSED = [
   "studio cannot be reached: what answers at its address takes no secure channel (404), so no key was sent. It is an older Tendly, or something else. Update Tendly there, and check the address.",
   "studio cannot be reached: something answered at its address, but not as Tendly does, so no key was sent. Check the address, and what uses that port there.",
   "studio cannot be reached: something at its address answered 502, so Tendly is likely not running behind it. Start Tendly there.",
+  "studio could not be verified: what answers at its address hung up before it proved to be the paired machine, so no key was sent. Either the connection was cut, or the pairing was removed there. Try again first. If it stays so, look on that machine, in Settings → Machines, whether this one is listed. Only if it is not, remove it here and pair again.",
+  "studio cannot be reached: the connection broke while the two machines were checking each other, so no key was sent. Try again. If it stays so, check the network between them, and that Tendly keeps running there.",
+  "studio cannot be reached: the time for trying this machine's addresses ran out before this one answered. Try again. If it stays so, check the network between the two machines, and that Tendly is running there.",
 ];
 test("each way an address can fail is said in its own words", () => {
   assert.equal(new Set(REFUSED.map(why => machineProblem(why, zh).text)).size, REFUSED.length);
+  for (const why of REFUSED) assert.equal(machineProblem(why, zh).original, "", why);
+  // Two things it may be, and removing it comes last.
+  const cut = machineProblem(REFUSED[5], zh).text;
+  assert.match(cut, /连接中断.*已移除.*先重新检查.*有没有本机.*再在这里移除/);
 });
 
 test("why a machine did not do it is said in the page's language, and unknown words are only folded away", () => {

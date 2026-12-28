@@ -456,10 +456,10 @@ async function toggleSessions(peer: Peer) {
  * The other machine's own window, signed in by a ticket good once. The tab is
  * opened before the ticket is asked for, so no popup blocker takes it.
  */
-async function openWindow(peer: Peer, sessionId?: string) {
+async function openWindow(peer: Peer, sessionId?: string, overTailnet = false) {
   const tab = window.open("", "_blank");
   try {
-    const { url } = await openPeer(peer.id, sessionId);
+    const { url } = await openPeer(peer.id, sessionId, overTailnet);
     if (tab) {
       tab.opener = null;
       tab.location.href = url;
@@ -600,6 +600,16 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
                 </button>
                 <button v-if="peer.granted === 'control'" type="button" class="small-button" @click="openWindow(peer)">
                   <Icon name="arrow" :size="12" />{{ t("Open its window") }}
+                </button>
+                <button
+                  v-if="peer.granted === 'control' && peer.tailnet_url"
+                  type="button"
+                  class="small-button"
+                  data-over-tailnet
+                  :title="t('For a browser that cannot open its address on the LAN')"
+                  @click="openWindow(peer, undefined, true)"
+                >
+                  {{ t("Open over Tailscale") }}
                 </button>
               </div>
             </div>
@@ -1119,6 +1129,16 @@ const STATE_LABELS = { online: "Reachable", offline: "Unreachable", "one-way": "
 }
 .machine-buttons svg.turned {
   transform: rotate(90deg);
+}
+/* Beside its buttons there is no room for the address in use. */
+@media (max-width: 480px) {
+  .machine-line {
+    flex-wrap: wrap;
+  }
+  .machine-line .machine-buttons {
+    flex: 0 0 100%;
+    flex-wrap: wrap;
+  }
 }
 .machine-problem {
   margin: 0 0 0 19px;
