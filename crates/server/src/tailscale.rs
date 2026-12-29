@@ -32,6 +32,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use tendly_runtime::process;
 use tokio::{io::AsyncReadExt, process::Command};
 
 /// The HTTPS port on the tailnet name. One is enough, and 443 is the one that
@@ -222,12 +223,23 @@ fn consent_link(output: &str) -> Option<String> {
 /// prints a link and then waits indefinitely; the link is the useful part, so
 /// the wait ends as soon as it shows up.
 async fn tailscale(args: &[&str], limit: Duration) -> std::result::Result<String, Problem> {
-    let program = program();
-    let mut command = Command::new(&program);
-    // The gateway runs without a console on Windows; without this every call
-    // would flash one up.
-    #[cfg(windows)]
-    command.creation_flags(tendly_runtime::process::CREATE_NO_WINDOW);
+    run(&program(), args, limit).await
+}
+
+/// [`tailscale`], with the program named.
+///
+/// What is started is often not the client itself: the macOS app installs
+/// `/usr/local/bin/tailscale` as a shell script that runs it. So a call leads a
+/// process group of its own and is given up on as one. Killing only the script
+/// left the client behind, and with Tailscale stuck, one more every minute.
+async fn run(
+    program: &str,
+    args: &[&str],
+    limit: Duration,
+) -> std::result::Result<String, Problem> {
+    let mut command = Command::new(program);
+    // On Windows this also keeps a console from flashing up with every call.
+    process::own_group(command.as_std_mut());
     let mut child = command
         .args(args)
         .kill_on_drop(true)
@@ -236,9 +248,10 @@ async fn tailscale(args: &[&str], limit: Duration) -> std::result::Result<String
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => not_installed(&program),
+            std::io::ErrorKind::NotFound => not_installed(program),
             _ => Problem::new("failed", format!("Could not run {program:?}: {error}")),
         })?;
+    let mut group = process::OwnedGroup::new(child.id());
     let output = Arc::new(Mutex::new(String::new()));
     let readers: Vec<_> = [
         child
@@ -271,11 +284,13 @@ async fn tailscale(args: &[&str], limit: Duration) -> std::result::Result<String
     let deadline = Instant::now() + limit;
     let status = loop {
         if let Some(status) = child.try_wait().ok().flatten() {
+            group.release();
             break Some(status);
         }
         if Instant::now() >= deadline
             || consent_link(&output.lock().expect("tailscale output")).is_some()
         {
+            group.finish();
             let _ = child.kill().await;
             break None;
         }
@@ -1161,6 +1176,76 @@ mod tests {
             (other.code, other.detail.as_str()),
             ("failed", "something unexpected")
         );
+    }
+
+    /// Stands in for the macOS app's `tailscale`: a script whose client says
+    /// `says` and then never ends. Returns the folder it is in, the script and
+    /// where it writes the client's pid.
+    #[cfg(unix)]
+    fn wrapper_around_a_stuck_client(says: &str) -> (PathBuf, String, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tendly-tailscale-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("tailscale");
+        let pid = dir.join("client.pid");
+        std::fs::write(
+            &script,
+            format!(
+                "sleep 600 &\necho $! > '{0}.new'\nmv '{0}.new' '{0}'\necho '{says}'\nwait\n",
+                pid.display()
+            ),
+        )
+        .unwrap();
+        (dir, script.to_string_lossy().into_owned(), pid)
+    }
+
+    #[cfg(unix)]
+    async fn within_a_minute(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn assert_client_ends(pid: &Path) {
+        let pid: libc::pid_t = std::fs::read_to_string(pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(pid > 1);
+        within_a_minute("the client outlived the call", || {
+            // SAFETY: signal 0 only asks whether the process is there.
+            unsafe { libc::kill(pid, 0) != 0 }
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn giving_up_on_a_call_ends_the_client_behind_its_wrapper() {
+        let link = "https://login.tailscale.com/f/serve?node=abc";
+        let (dir, script, pid) = wrapper_around_a_stuck_client(link);
+        let problem = run("/bin/sh", &[&script], Duration::from_secs(60))
+            .await
+            .unwrap_err();
+        assert_eq!(problem.link.as_deref(), Some(link));
+        assert_client_ends(&pid).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn abandoning_a_call_ends_the_client_behind_its_wrapper() {
+        let (dir, script, pid) = wrapper_around_a_stuck_client("");
+        let call =
+            tokio::spawn(async move { run("/bin/sh", &[&script], Duration::from_secs(600)).await });
+        within_a_minute("the client never started", || pid.exists()).await;
+        call.abort();
+        let _ = call.await;
+        assert_client_ends(&pid).await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
