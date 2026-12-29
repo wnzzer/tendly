@@ -242,7 +242,10 @@ test("scripts wait as long as the styles move", async () => {
 
 test("a loop only moves or fades, and nothing new lays the page out on every frame", async () => {
   const root = new URL("../", dir);
-  const names = (await readdir(root, { recursive: true })).filter(name => /\.(vue|css)$/.test(name));
+  // Windows lists them with backslashes; LAYS_OUT names them with slashes.
+  const names = (await readdir(root, { recursive: true }))
+    .map(name => name.replaceAll("\\", "/"))
+    .filter(name => /\.(vue|css)$/.test(name));
   const found = {};
   for (const name of names) {
     const css = (await readFile(new URL(name, root), "utf8")).replace(/\/\*[\s\S]*?\*\//g, "");
