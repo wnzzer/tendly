@@ -544,6 +544,18 @@ async fn a_restart_leaves_a_run_interrupted_until_told_to_go_on() {
     let said = |text: &str| said.iter().filter(|event| event["text"] == text).count();
     assert_eq!(said("One more thing"), 1, "in the order they were sent");
 
+    // The message that waited is a turn of its own, over at once. The restart is
+    // to cut off the one after it, so that one has to be at work first.
+    let started = std::time::Instant::now();
+    loop {
+        crate::scheduler::pass(&rig.there.state).await;
+        let view = rig.view(run).await;
+        if view["queued_messages"] == 0 && view["status"] == "running" {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "still {view}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     // After another restart it can still be cancelled and cleaned up.
     rig.restart(database, true).await;
     let view = rig.view(run).await;
