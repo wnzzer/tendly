@@ -1709,3 +1709,177 @@ fn upgrading_from_50_keeps_everything_and_can_be_opened_again() {
         assert_eq!(broken, 0);
     }
 }
+
+/// Every row of every table, and every schema object but the tickets table's
+/// own text, to compare a database before and after an upgrade.
+fn contents(connection: &Connection) -> Vec<String> {
+    let objects: Vec<(String, String, Option<String>)> = connection
+        .prepare("SELECT type, name, sql FROM sqlite_schema ORDER BY type, name")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_>>()
+        .unwrap();
+    let mut found = Vec::new();
+    for (kind, name, sql) in objects {
+        if name != "tickets" {
+            found.push(format!("{kind} {name}: {sql:?}"));
+        }
+        if kind != "table" {
+            continue;
+        }
+        let mut statement = connection
+            .prepare(&format!("SELECT * FROM \"{name}\""))
+            .unwrap();
+        let columns = statement.column_count();
+        let rows = statement
+            .query_map([], |row| {
+                (0..columns)
+                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .unwrap();
+        for row in rows {
+            found.push(format!("{name} row: {:?}", row.unwrap()));
+        }
+    }
+    found
+}
+
+/// Put back the tickets table as 0026 wrote it, without `release`: what every
+/// database up to 0.1.179 has, new or upgraded.
+fn without_release(connection: &Connection) {
+    connection
+        .execute_batch(
+            "PRAGMA writable_schema=ON;
+             UPDATE sqlite_schema SET sql=replace(sql, ', ''release'')', ')')
+             WHERE type='table' AND name='tickets';
+             PRAGMA writable_schema=RESET;",
+        )
+        .unwrap();
+    let sql: String = connection
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='tickets'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        sql.contains("CHECK (deliverable IN ('code', 'file', 'conclusion', 'external'))"),
+        "{sql}"
+    );
+}
+
+fn plan_of(store: &Store) -> (Requirement, Ticket) {
+    let workspace = store.create_workspace("fixture", "/fixture").unwrap();
+    let brain = store
+        .create_session(workspace.id, ProviderKind::ClaudeCode, "Brain")
+        .unwrap();
+    let requirement = Requirement {
+        id: Uuid::new_v4(),
+        brain_session_id: brain.id,
+        title: "Ship it".to_owned(),
+        goal: "Released".to_owned(),
+        priority: 0,
+        status: RequirementStatus::Active,
+        acceptance: Vec::new(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let first = ticket(&requirement, workspace.id, "A");
+    store
+        .create_plan(&requirement, std::slice::from_ref(&first))
+        .unwrap();
+    (requirement, first)
+}
+
+#[test]
+fn every_deliverable_can_be_stored() {
+    let store = Store::open(":memory:").unwrap();
+    let (requirement, first) = plan_of(&store);
+    // With and without a scope: only the deliverable ever mattered.
+    for scope in [Vec::new(), vec!["src/".to_owned()]] {
+        for deliverable in [
+            Deliverable::Code,
+            Deliverable::File,
+            Deliverable::Conclusion,
+            Deliverable::External,
+            Deliverable::Release,
+        ] {
+            let key = format!("{deliverable:?}-{}", scope.len());
+            let mut next = ticket(&requirement, first.workspace_id, &key);
+            next.deliverable = deliverable;
+            next.scope = scope.clone();
+            store
+                .add_ticket(&next)
+                .unwrap_or_else(|error| panic!("{key}: {error}"));
+            let stored = store.ticket(next.id).unwrap().unwrap();
+            assert_eq!(stored.deliverable, deliverable);
+        }
+    }
+}
+
+#[test]
+fn an_older_database_takes_release_tickets_and_keeps_everything_it_had() {
+    let store = Store::open(":memory:").unwrap();
+    let (requirement, mut first) = plan_of(&store);
+    let worker = store
+        .create_session(first.workspace_id, ProviderKind::Codex, "Worker")
+        .unwrap();
+    first.session_id = Some(worker.id);
+    first.stage = TicketStage::Running;
+    store.update_ticket(&first).unwrap();
+    let connection = store.connection.into_inner().unwrap();
+    // What refers to a ticket, and would go with it if the table were dropped.
+    connection
+        .execute(
+            "INSERT INTO ticket_progress_notes (ticket_id, done, updated_at) VALUES (?1, 'Half', '')",
+            [first.id.to_string()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO ticket_worktrees (id, path, workspace_id, ticket_id, branch, base, base_commit, created_at)
+             VALUES ('w', '/w', ?1, ?2, 'b', 'main', 'c', '')",
+            [first.workspace_id.to_string(), first.id.to_string()],
+        )
+        .unwrap();
+    without_release(&connection);
+    let before = contents(&connection);
+
+    let mut release = ticket(&requirement, first.workspace_id, "B");
+    release.deliverable = Deliverable::Release;
+    // The upgrade, and the same database opened again after it.
+    let mut connection = connection;
+    for _ in 0..2 {
+        let store = Store::open_connection(connection).unwrap();
+        connection = store.connection.into_inner().unwrap();
+        assert_eq!(contents(&connection), before);
+    }
+    for check in ["integrity_check", "foreign_key_check"] {
+        let problems: Vec<String> = connection
+            .prepare(&format!("PRAGMA {check}"))
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap();
+        assert!(problems.is_empty() || problems == ["ok"], "{problems:?}");
+    }
+    // Still a check: what is no deliverable is refused.
+    connection
+        .execute("UPDATE tickets SET deliverable='parcel'", [])
+        .unwrap_err();
+    // And the schema can no longer be written by hand.
+    connection
+        .execute("UPDATE sqlite_schema SET sql=sql", [])
+        .unwrap_err();
+
+    let store = Store::open_connection(connection).unwrap();
+    store.add_ticket(&release).unwrap();
+    first.deliverable = Deliverable::Release;
+    store.update_ticket(&first).unwrap();
+    let stored = store.ticket(first.id).unwrap().unwrap();
+    assert_eq!(stored.deliverable, Deliverable::Release);
+    assert_eq!(stored.session_id, Some(worker.id));
+}

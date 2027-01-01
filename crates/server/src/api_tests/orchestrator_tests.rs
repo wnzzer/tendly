@@ -2848,6 +2848,85 @@ async fn push_to_tags_must_name_one_exact_tag() {
 }
 
 #[tokio::test]
+async fn a_release_ticket_can_be_added_and_planned() {
+    let (f, _, token, _, _) = stall_fixture().await;
+    let (requirement, _) =
+        approved(&f, &token, json!([ticket(&f, "first", &[], "conclusion")])).await;
+    let release = |key: &str, depends_on: &[&str]| {
+        let mut input = ticket(&f, key, depends_on, "release");
+        input["isolated"] = json!(true);
+        input["base"] = json!("feature");
+        input["push_to"] = json!(["feature"]);
+        input["risk"] = json!("R3");
+        input["scope"] = json!(["src/"]);
+        input
+    };
+    // A scope alone is no trouble; a release is one with or without it.
+    let mut scoped = ticket(&f, "scoped", &[], "external");
+    scoped["scope"] = json!(["src/"]);
+    for input in [
+        scoped,
+        ticket(&f, "bare", &[], "release"),
+        release("full", &["first"]),
+    ] {
+        let added = agent_call(
+            &f,
+            &token,
+            "tendly_ticket",
+            json!({ "action": "add", "requirement_id": requirement, "ticket": input }),
+        )
+        .await;
+        assert_eq!(added["isError"], false, "{}: {added}", input["key"]);
+    }
+    let view = view_of(&f, &requirement).await;
+    assert_eq!(view["tickets"][3]["deliverable"], "release");
+    assert_eq!(view["tickets"][3]["scope"], json!(["src/"]));
+
+    let (planned, _) = approved(&f, &token, json!([release("A", &[])])).await;
+    let view = view_of(&f, &planned).await;
+    assert_eq!(view["tickets"][0]["deliverable"], "release");
+}
+
+#[tokio::test]
+async fn a_ticket_the_database_refuses_says_which_rule_refused_it() {
+    let mut f = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let database = f.path.join("narrow.sqlite");
+    f.state.store = Arc::new(Store::open(&database).unwrap());
+    let (_, token) = brain_with_token(&f).await;
+    let (requirement, _) = approved(&f, &token, json!([ticket(&f, "A", &[], "code")])).await;
+    // A table that lags behind the deliverables the server knows.
+    let conn = rusqlite::Connection::open(&database).unwrap();
+    let schema: i64 = conn
+        .query_row("PRAGMA schema_version", [], |row| row.get(0))
+        .unwrap();
+    conn.execute_batch(&format!(
+        "PRAGMA writable_schema=ON;
+         UPDATE sqlite_schema SET sql=replace(sql, ', ''external''', '')
+         WHERE type='table' AND name='tickets';
+         PRAGMA schema_version={};
+         PRAGMA writable_schema=OFF;",
+        schema + 1
+    ))
+    .unwrap();
+    drop(conn);
+    let added = agent_call(
+        &f,
+        &token,
+        "tendly_ticket",
+        json!({ "action": "add", "requirement_id": requirement,
+                "ticket": ticket(&f, "B", &[], "external") }),
+    )
+    .await;
+    assert_eq!(added["isError"], true, "{added}");
+    let said = added.to_string();
+    assert!(
+        said.contains("The database refused this change: CHECK constraint failed: deliverable"),
+        "{said}"
+    );
+    assert!(!said.contains("see server logs"), "{said}");
+}
+
+#[tokio::test]
 async fn tickets_can_add_and_update_branch_options_before_start() {
     let (f, _, token, _, _) = stall_fixture().await;
     let (requirement, _) =

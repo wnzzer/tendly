@@ -518,6 +518,7 @@ impl Store {
             &tx,
             include_str!("../../../migrations/0054_remote_dispatch_resume.sql"),
         )?;
+        migrate_ticket_release(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(Self {
@@ -575,6 +576,29 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// 0055, decided by the table's own definition, as the session roles are: an
+/// earlier build can still open the database, and knows the deliverable too.
+fn migrate_ticket_release(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let tickets: String = tx.query_row(
+        "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name='tickets'",
+        [],
+        |row| row.get(0),
+    )?;
+    if tickets.contains("'release'") {
+        return Ok(());
+    }
+    let schema: i64 = tx.pragma_query_value(None, "schema_version", |row| row.get(0))?;
+    tx.pragma_update(None, "writable_schema", "ON")?;
+    let edited = tx.execute_batch(include_str!("../../../migrations/0055_ticket_release.sql"));
+    tx.pragma_update(None, "writable_schema", "OFF")?;
+    edited?;
+    // Every connection, this one included, reads the definition again.
+    tx.pragma_update(None, "schema_version", schema + 1)?;
+    // A definition SQLite cannot read fails here, before anything is kept.
+    tx.prepare("SELECT deliverable FROM tickets")?;
+    Ok(())
 }
 
 /// 0041: left alone when the column is already there, as 0040 is.

@@ -84,6 +84,20 @@ impl ApiError {
             message: "Operation failed; see server logs".into(),
         }
     }
+    /// A failed store operation. A rule of the schema that refused a write is
+    /// named: SQLite's text has only table, column and rule, never a value.
+    fn store(error: tendly_persistence::DbError) -> Self {
+        let refused = error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation);
+        let reason = error.to_string();
+        let failed = Self::internal(error);
+        if !refused {
+            return failed;
+        }
+        Self {
+            message: format!("The database refused this change: {reason}"),
+            ..failed
+        }
+    }
 }
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -108,7 +122,7 @@ pub(super) async fn db<T: Send + 'static>(
     tokio::task::spawn_blocking(move || operation(&store))
         .await
         .map_err(ApiError::internal)?
-        .map_err(ApiError::internal)
+        .map_err(ApiError::store)
 }
 // Keep rusqlite out of HTTP details while permitting typed persistence closures.
 mod rusqlite_result {
