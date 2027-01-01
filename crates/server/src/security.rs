@@ -480,6 +480,10 @@ pub async fn guard(State(state): State<AppState>, request: Request, next: Next) 
             );
         }
     }
+    // Whether it answers at all is what the page of a paired machine asks from
+    // the browser (machine-agents.ts), which may be told that much and, without
+    // CORS, never what the answer says.
+    let health = path == "/api/health";
     let mut response = next.run(request).await;
     response
         .headers_mut()
@@ -489,10 +493,14 @@ pub async fn guard(State(state): State<AppState>, request: Request, next: Next) 
         .insert("referrer-policy", "no-referrer".parse().unwrap());
     // A preview link's own answer says `cross-origin`: its page is opaque.
     if !preview {
-        response.headers_mut().insert(
-            "cross-origin-resource-policy",
-            "same-origin".parse().unwrap(),
-        );
+        let policy = if health {
+            "cross-origin"
+        } else {
+            "same-origin"
+        };
+        response
+            .headers_mut()
+            .insert("cross-origin-resource-policy", policy.parse().unwrap());
     }
     response
 }

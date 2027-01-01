@@ -116,6 +116,8 @@ export interface RemoteSession {
   branch: string | null;
   activity: string;
   temporary?: boolean;
+  /** `brain`: a super agent. Null for any other, and absent from an older version, which does not say. */
+  role?: "brain" | null;
 }
 export interface RemoteSessions {
   name: string;
@@ -142,11 +144,15 @@ export const regrantPeer = (id: string, grant: Grant) =>
   request<Peer>(`/peers/${encodeURIComponent(id)}`, json("PUT", { grant }));
 export const removePeer = (id: string) => request<void>(`/peers/${encodeURIComponent(id)}`, json("DELETE"));
 export const peerSessions = (id: string) => request<RemoteSessions>(`/peers/${encodeURIComponent(id)}/sessions`);
-/** `overTailnet`: at its Tailscale address, and not at the one this machine reaches it at. A ticket of its own each time. */
-export const openPeer = (id: string, sessionId?: string, overTailnet = false) =>
+/** `overTailnet`: at its Tailscale address, and not at the one this machine reaches it at. A ticket of its own each time. `superAgent`: the session is one. */
+export const openPeer = (id: string, sessionId?: string, overTailnet = false, superAgent = false) =>
   request<{ url: string }>(
     `/peers/${encodeURIComponent(id)}/open`,
-    json("POST", { ...(sessionId && { session_id: sessionId }), ...(overTailnet && { over_tailnet: true }) }),
+    json("POST", {
+      ...(sessionId && { session_id: sessionId }),
+      ...(superAgent && { super_agent: true }),
+      ...(overTailnet && { over_tailnet: true }),
+    }),
   );
 /** Its own window, at this session, signed in by a ticket good once. Opened first so no popup blocker takes it. */
 export async function openPeerWindow(id: string, sessionId?: string) {

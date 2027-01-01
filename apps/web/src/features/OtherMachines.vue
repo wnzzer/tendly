@@ -24,6 +24,8 @@ import { useI18n } from "../i18n";
 const props = defineProps<{ query: string }>();
 const emit = defineEmits<{
   settings: [];
+  /** Every machine as it answered just now, for the super agents there. */
+  listed: [machines: MachineSessions[]];
   openSession: [machine: { id: string; name: string }, session: MachineRow];
   /** The form for a new session there, with what that machine has for it. */
   newSession: [machine: { id: string; name: string }, workspace: Workspace, profiles: EndpointProfile[]];
@@ -68,6 +70,7 @@ async function load() {
   loading.value = true;
   try {
     machines.value = (await allPeerSessions()).machines;
+    if (!disposed) emit("listed", machines.value);
     error.value = "";
   } catch (cause) {
     error.value = errorMessage(cause);
@@ -102,6 +105,8 @@ onBeforeUnmount(() => {
   clearTimeout(timer);
   document.removeEventListener("visibilitychange", onVisible);
 });
+
+defineExpose({ load });
 
 const shown = computed(() =>
   machines.value

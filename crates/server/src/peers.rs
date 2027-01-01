@@ -60,7 +60,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
-use tendly_domain::{Session, SessionId};
+use tendly_domain::{AgentRole, Session, SessionId};
 use uuid::Uuid;
 
 /// The version of the conversation between two machines. A machine refuses a
@@ -2159,6 +2159,9 @@ async fn all_sessions(State(state): State<AppState>) -> Json<Value> {
 struct OpenInput {
     #[serde(default)]
     session_id: Option<SessionId>,
+    /// That session is a super agent: the window opens on it, ledger and all.
+    #[serde(default)]
+    super_agent: bool,
     /// At its Tailscale address, as the person chose: this machine cannot tell
     /// whether their browser gets to the LAN one.
     #[serde(default)]
@@ -2240,10 +2243,12 @@ async fn open(
         )));
     }
     let base = tailnet.filter(|_| elsewhere).unwrap_or(route.base);
-    let page = input
-        .session_id
-        .map(|session| format!("session/{session}"))
-        .unwrap_or_default();
+    // Made here of an id alone, so that it leads nowhere but into that window.
+    let page = match input.session_id {
+        Some(session) if input.super_agent => format!("session/{session}?orchestrator=1"),
+        Some(session) => format!("session/{session}"),
+        None => String::new(),
+    };
     Ok(Json(
         json!({ "url": format!("{base}{page}#tendly-ticket={ticket}") }),
     ))
@@ -2528,6 +2533,10 @@ async fn sessions(State(state): State<AppState>, headers: HeaderMap) -> Result<J
     peer_route::consider_header(&state, &peer, &headers);
     let workspaces = db(&state, |store| store.list_workspaces()).await?;
     let sessions = db(&state, |store| store.list_sessions(None)).await?;
+    let brains = db(&state, |store| {
+        store.sessions_with_role(AgentRole::Brain, false)
+    })
+    .await?;
     let mut answer = json!({
         "name": own_name(&state),
         "grant": peer.grant,
@@ -2535,9 +2544,14 @@ async fn sessions(State(state): State<AppState>, headers: HeaderMap) -> Result<J
         "sessions": sessions
             .iter()
             .filter(|session| session.archived_at.is_none())
-            .take(200)
-            .map(|session| {
+            .enumerate()
+            // A super agent is often older than what its tickets started.
+            .filter(|(index, session)| *index < 200 || brains.contains(&session.id))
+            .map(|(_, session)| {
                 let mut view = crate::agent::session_view(session);
+                // On every session: one without it is of a version that
+                // does not say which are super agents.
+                view["role"] = json!(brains.contains(&session.id).then_some("brain"));
                 view["activity"] = json!(state.chats.get(session.id).map_or("stopped", |chat| chat.activity()));
                 view
             })

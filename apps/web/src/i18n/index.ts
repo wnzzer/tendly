@@ -3791,6 +3791,10 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Check again and pair": "重新检查并配对",
   Idle: "空闲",
   "Other machines": "其他机器",
+  "To open it, set this machine to Full control in {machine}'s Settings → Machines.":
+    "想打开它，请在 {machine} 的「设置 → 机器」里给本机「完全控制」。",
+  "This browser cannot reach {machine}.": "这个浏览器连不到 {machine}。",
+  "Open anyway": "仍然打开",
   "Open in its window": "在它的窗口中打开",
   "Open here": "在这里打开",
   "This session cannot be reached": "无法连接到这个会话",

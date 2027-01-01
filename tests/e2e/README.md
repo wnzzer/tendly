@@ -123,6 +123,11 @@ elsewhere for the last case of the first. `remote-ticket.e2e.mjs` checks how
 such tickets look; its lost pairing, unconfirmed message, long absence and failed
 fetch are put into the server's answer. All save pictures to `TENDLY_E2E_SHOTS`.
 
+`machine-agents.e2e.mjs` lists the super agents of paired machines in the
+sidebar and opens one in its own machine's window, desktop and phone: signed in
+once, a machine that is away, one that does not allow it, a browser that does not
+get there, and an older version (`TENDLY_E2E_OLD_SERVER`, else one made to look it).
+
 `borrowed-link.e2e.mjs` uses a machine that only calls, over the connection it
 keeps: what can be done there, six conversations at once, the line cut or
 silent, either side started again, a ticket, and a grant made smaller.

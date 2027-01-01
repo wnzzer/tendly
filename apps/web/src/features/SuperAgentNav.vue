@@ -5,7 +5,8 @@
  * agent when there is more than one. Requirements and their progress are not
  * listed here: the super agent's ticket drawer shows them, once. Showing its
  * sessions in their workspaces and starting another super agent are rarely
- * needed, so they wait behind the row's "⋯".
+ * needed, so they wait behind the row's "⋯". The super agents of the paired
+ * machines follow, each opening in its own machine's window.
  */
 import { computed, inject, ref, watch } from "vue";
 import Icon from "./Icon.vue";
@@ -15,11 +16,27 @@ import { archivedBrainIds, brainWaiting, knownBrains, refreshBrains, superAgentS
 import { useI18n } from "../i18n";
 import RowMore from "./RowMore.vue";
 import type { MaybeEntry } from "./row-menu";
+import Spinner from "./Spinner.vue";
+import { ApiError, errorMessage } from "./api";
+import {
+  learnAgents,
+  machineAgents,
+  openMachineAgent,
+  OutOfBrowserReach,
+  readKnownAgents,
+  saveKnownAgents,
+  type MachineAgent,
+} from "./machine-agents";
+import { machineProblem } from "./machine-problem";
+import { REMOTE_STATE_LABELS, type MachineSessions } from "./peers";
+import { showToast } from "./toasts";
 import { appSessionActions, sessionMenu } from "./session-menu";
 
 const props = defineProps<{
   /** Rows to hold room for while the super agents are still being read. */
   reserve?: number;
+  /** The paired machines and their sessions; absent until they have answered. */
+  machines?: MachineSessions[];
 }>();
 const emit = defineEmits<{
   /** How many super agents have a row. */
@@ -29,6 +46,8 @@ const emit = defineEmits<{
   /** The sessions the workspace lists should leave out: the super agent's, unless shown. */
   hidden: [ids: string[]];
   archived: [id: string];
+  /** A machine shown as away was asked for: it may be back. */
+  lookAgain: [];
 }>();
 const { t } = useI18n();
 const actions = inject(SESSION_ACTIONS);
@@ -80,10 +99,68 @@ watch(
   () => emit("hidden", showSessions.value ? knownBrains.value.map(brain => brain.session.id) : owned.value),
   { immediate: true },
 );
-const nameOf = (brain: (typeof brains.value)[number]) => {
-  const title = sessionOf(brain).title;
-  return title && title !== "Super agent" ? title : t("Super agent");
-};
+const named = (title: string) => (title && title !== "Super agent" ? title : t("Super agent"));
+const nameOf = (brain: (typeof brains.value)[number]) => named(sessionOf(brain).title);
+
+const storage = () => (typeof localStorage === "undefined" ? undefined : localStorage);
+const known = ref(readKnownAgents(storage()));
+watch(
+  () => props.machines,
+  machines => {
+    if (!machines) return;
+    known.value = learnAgents(machines, known.value);
+    saveKnownAgents(known.value, storage());
+  },
+);
+const elsewhere = computed(() => machineAgents(props.machines, known.value));
+const agentName = (agent: MachineAgent) =>
+  agent.session ? named(agent.session.title) : agent.older ? t("Open its window") : agent.machine.name;
+const agentSays = (agent: MachineAgent) =>
+  [
+    agentName(agent),
+    agentName(agent) !== agent.machine.name && agent.machine.name,
+    agent.online === false ? t("Offline") : agent.state && t(REMOTE_STATE_LABELS[agent.state]),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+/** The one on its way to its window. */
+const opening = ref<string>();
+async function openElsewhere(agent: MachineAgent, anyway = false) {
+  if (opening.value) return;
+  const machine = agent.machine.name;
+  const refused = () =>
+    showToast(t("To open it, set this machine to Full control in {machine}'s Settings → Machines.", { machine }), {
+      tone: "info",
+    });
+  if (agent.online === false) {
+    showToast(t("{machine} is out of reach. It connects again by itself once it is back.", { machine }), {
+      tone: "info",
+    });
+    return emit("lookAgain");
+  }
+  if (agent.allowed === false) return refused();
+  opening.value = agent.key;
+  try {
+    await openMachineAgent(agent, anyway);
+  } catch (cause) {
+    const said = errorMessage(cause);
+    if (cause instanceof ApiError && cause.status === 403) refused();
+    else if (cause instanceof OutOfBrowserReach)
+      showToast(t("This browser cannot reach {machine}.", { machine }), {
+        tone: "warn",
+        action: { label: t("Open anyway"), run: () => void openElsewhere(agent, true) },
+      });
+    else if (/which a browser cannot use/.test(said))
+      showToast(t("This browser cannot reach {machine}.", { machine }), { tone: "warn" });
+    else {
+      const { text, original } = machineProblem(said, t);
+      showToast(original || text, { tone: "warn" });
+    }
+    emit("lookAgain");
+  } finally {
+    opening.value = undefined;
+  }
+}
 const groupItems = (): MaybeEntry[] => [
   !!owned.value.length && {
     id: "show",
@@ -157,6 +234,25 @@ const brainItems = (brain: (typeof brains.value)[number]) =>
       </div>
     </div>
     <div v-for="index in reserved" :key="`reserved-${index}`" class="sa-reserved"><Skeleton :count="1" /></div>
+    <div v-for="agent in elsewhere" :key="agent.key" class="sa-row">
+      <button
+        :class="['sa-h', 'sa-brain', 'sa-elsewhere', { away: agent.online === false }]"
+        :data-machine="agent.machine.name"
+        :title="agentSays(agent)"
+        :aria-label="agentSays(agent)"
+        :aria-busy="opening === agent.key || undefined"
+        :aria-disabled="agent.online === false || agent.allowed === false || undefined"
+        @click="openElsewhere(agent)"
+      >
+        <Icon name="monitor" :size="14" />
+        <span class="sa-brain-name">{{ agentName(agent) }}</span>
+        <span v-if="agentName(agent) !== agent.machine.name" class="sa-machine">{{ agent.machine.name }}</span>
+        <Spinner v-if="opening === agent.key" :size="12" />
+        <span v-else-if="agent.online === false" class="sa-away">{{ t("Offline") }}</span>
+        <span v-else-if="agent.state === 'waiting'" class="sa-count wait"><i /></span>
+        <i v-else-if="agent.state === 'working'" class="sa-running" />
+      </button>
+    </div>
   </nav>
 </template>
 
@@ -265,8 +361,8 @@ const brainItems = (brain: (typeof brains.value)[number]) =>
 .sa-row[data-menu-open] .sa-h {
   background: var(--fill);
 }
-.sa-row:hover .sa-h > :is(.sa-count, .sa-running),
-.sa-row:focus-within .sa-h > :is(.sa-count, .sa-running),
+.sa-row:hover .sa-h:not(.sa-elsewhere) > :is(.sa-count, .sa-running),
+.sa-row:focus-within .sa-h:not(.sa-elsewhere) > :is(.sa-count, .sa-running),
 .sa-row[data-menu-open] .sa-h > :is(.sa-count, .sa-running) {
   visibility: hidden;
 }
@@ -302,6 +398,34 @@ const brainItems = (brain: (typeof brains.value)[number]) =>
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+/* One of another machine: that machine's mark where the others have none. */
+.sa-elsewhere {
+  padding-left: 9px;
+}
+.sa-elsewhere > svg {
+  flex: none;
+  color: var(--faint);
+}
+.sa-elsewhere.away > .sa-brain-name {
+  color: var(--muted);
+}
+.sa-machine,
+.sa-away {
+  font-size: var(--text-xs);
+  font-weight: 500;
+  color: var(--muted);
+}
+.sa-machine {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 50%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.sa-away {
+  flex: none;
 }
 @media (hover: none) {
   .sa-more {

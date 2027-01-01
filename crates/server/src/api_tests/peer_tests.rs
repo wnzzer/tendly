@@ -203,6 +203,140 @@ async fn a_machine_pairs_by_invite_and_reaches_only_what_it_was_granted() {
     assert_eq!(with_key("/api/peer/hello").await.unwrap().status(), 401);
 }
 
+/// The super agents there are marked in what it lists, and one opens in its
+/// own window, signed in once; nothing but an id says where in it.
+#[tokio::test]
+async fn a_super_agent_there_is_marked_and_opens_in_its_own_window() {
+    let (there, address) = serve(Some("there-token")).await;
+    let store = &there.state.store;
+    let workspace = store
+        .create_workspace("shared", there.path.join("repo").to_str().unwrap())
+        .unwrap();
+    let make = |title: &str| {
+        store
+            .create_session(workspace.id, ProviderKind::ClaudeCode, title)
+            .unwrap()
+            .id
+    };
+    let (brain, retired) = (make("Planner"), make("Retired"));
+    for id in [brain, retired] {
+        store
+            .set_session_role(id, Some(tendly_domain::AgentRole::Brain))
+            .unwrap();
+    }
+    store.set_session_archived(retired, true).unwrap();
+    let worker = make("worker");
+    store
+        .set_session_role(worker, Some(tendly_domain::AgentRole::Worker))
+        .unwrap();
+    // Enough newer ones to push the super agent off the end of the list.
+    for index in 0..205 {
+        make(&format!("later {index}"));
+    }
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (id, _) = paired(&here, &there, address, peers::Grant::View).await;
+
+    let (_, all) = call(here.app(), "GET", "/api/peers/sessions", Value::Null).await;
+    let sessions = all["machines"][0]["sessions"].as_array().unwrap();
+    let marked: Vec<_> = sessions.iter().filter(|s| s["role"] == "brain").collect();
+    assert_eq!(marked.len(), 1, "{marked:?}");
+    assert_eq!(marked[0]["id"], json!(brain));
+    assert_eq!(marked[0]["activity"], "stopped");
+    assert!(
+        sessions
+            .iter()
+            .all(|session| session.as_object().unwrap().contains_key("role")),
+        "its absence says that the other machine is older"
+    );
+
+    let path = format!("/api/peers/{id}/open");
+    let asked = json!({ "session_id": brain, "super_agent": true });
+    let open = |body: Value| call(here.app(), "POST", &path, body);
+    // Seeing its sessions, or starting some there, is not enough.
+    let regrant = format!("/api/peers/{}", only(&there).id);
+    let allow =
+        |grant: &'static str| call_on(&there, address, "PUT", &regrant, json!({ "grant": grant }));
+    for grant in ["view", "spawn"] {
+        assert_eq!(allow(grant).await.0, StatusCode::OK);
+        let (status, refused) = open(asked.clone()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert!(refused.get("url").is_none());
+    }
+    assert_eq!(allow("control").await.0, StatusCode::OK);
+
+    // Where to go is an id or nothing: no path, no address.
+    for session in [
+        json!("https://evil.example/"),
+        json!("//evil.example"),
+        json!("../settings/machines"),
+        json!(format!("{brain}/../../x")),
+        json!(format!("{brain}?next=//evil.example")),
+        json!({ "path": "/" }),
+    ] {
+        let (status, answer) = open(json!({ "session_id": session, "super_agent": true })).await;
+        assert!(status.is_client_error(), "{session}: {status}");
+        assert!(answer.get("url").is_none(), "{session}: {answer}");
+    }
+    for field in ["url", "path", "next"] {
+        let mut body = asked.clone();
+        body[field] = json!("//evil.example");
+        let (status, _) = open(body).await;
+        assert!(status.is_client_error(), "{field}");
+    }
+
+    let (status, opened) = open(asked).await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let (page, ticket) = opened["url"]
+        .as_str()
+        .unwrap()
+        .split_once("#tendly-ticket=")
+        .unwrap();
+    assert_eq!(
+        page,
+        format!("http://{address}/session/{brain}?orchestrator=1")
+    );
+    let sign_in = || {
+        reqwest::Client::new()
+            .post(format!("http://{address}/api/auth"))
+            .header("x-tendly-client", "web")
+            .json(&json!({ "ticket": ticket }))
+            .send()
+    };
+    assert_eq!(sign_in().await.unwrap().status(), 200);
+    assert_eq!(sign_in().await.unwrap().status(), 401, "once only");
+
+    // Without one, as for an older version: its first page.
+    let (_, home) = open(json!({ "super_agent": true })).await;
+    let url = home["url"].as_str().unwrap();
+    assert!(
+        url.starts_with(&format!("http://{address}/#tendly-ticket=")),
+        "{url}"
+    );
+}
+
+/// A browser finds out whether a machine is within its reach by asking for its
+/// health, which it may load from another machine's page, and nothing else.
+#[tokio::test]
+async fn only_its_health_may_be_loaded_by_another_machines_page() {
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    for (path, policy) in [
+        ("/api/health", "cross-origin"),
+        ("/api/auth", "same-origin"),
+        ("/api/sessions", "same-origin"),
+        ("/", "same-origin"),
+    ] {
+        let request = Request::builder()
+            .uri(path)
+            .header("host", "127.0.0.1:8787")
+            .body(Body::empty())
+            .unwrap();
+        let answer = here.app().oneshot(request).await.unwrap();
+        let headers = answer.headers();
+        assert_eq!(headers["cross-origin-resource-policy"], policy, "{path}");
+        assert!(!headers.contains_key("access-control-allow-origin"));
+    }
+}
+
 /// A machine paired with a served one: what this one calls it, and the key it
 /// presents there.
 pub(super) async fn paired(

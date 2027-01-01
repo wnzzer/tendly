@@ -570,9 +570,9 @@ PUT    /api/peers/{id}                 { grant } what that machine may do here
 DELETE /api/peers/{id}                 unpair, on both sides
 GET    /api/peers/{id}/sessions        its workspaces and sessions
 GET    /api/peers/{id}/endpoints       its endpoints, for a ticket sent there: {endpoints:[{id,name,provider,model,usable,reason,catalog_error}],problem}
-GET    /api/peers/sessions             every paired machine's sessions at once, each with online and problem (the sidebar)
+GET    /api/peers/sessions             every paired machine's sessions at once, each with online and problem (the sidebar); a session's role is "brain" for a super agent, else null, and absent from an older version
 ANY    /api/machines/:id/*             a call or socket for a session of a paired machine, passed on with this machine's key; needs full control there
-POST   /api/peers/{id}/open            { session_id?, over_tailnet? } a link to its window, signed in once
+POST   /api/peers/{id}/open            { session_id?, super_agent?, over_tailnet? } a link to its window, signed in once; with super_agent it opens on that session as a super agent
 POST   /api/peers/back                 { address } whether the machine there could reach this one back, before pairing
 GET    /api/peers/discover             machines on the tailnet, whether they run Tendly and whether they are this account's (mine)
 ```

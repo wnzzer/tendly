@@ -28,6 +28,7 @@ import SidebarSessionRow from "./SidebarSessionRow.vue";
 import RowMore from "./RowMore.vue";
 import type { MaybeEntry } from "./row-menu";
 import OtherMachines from "./OtherMachines.vue";
+import type { MachineSessions } from "./peers";
 import Skeleton from "./Skeleton.vue";
 import { readSidebarHead, saveSidebarHead } from "./sidebar-head";
 
@@ -161,6 +162,9 @@ const listed = computed(() => props.workspaces.length > 0 || !props.loading);
 const settled = ref(false);
 const lastHead = readSidebarHead(storage());
 const agentRows = ref(0);
+/** The paired machines as last listed below: their super agents have a row above. */
+const machines = ref<MachineSessions[]>();
+const otherMachines = ref<InstanceType<typeof OtherMachines>>();
 /** A super agent list that never answers must not keep the workspaces away. */
 const HEAD_WAIT = 5000;
 let headTimer: ReturnType<typeof setTimeout> | undefined;
@@ -333,6 +337,8 @@ defineExpose({ revealSession });
   <div ref="sidebarElement" class="workspace-sidebar">
     <SuperAgentNav
       :reserve="settled ? 0 : lastHead?.agents"
+      :machines="machines"
+      @look-again="otherMachines?.load()"
       @rows="count => (agentRows = count)"
       @open="(brain, requirement) => emit('openOrchestrator', brain, requirement)"
       @hidden="ids => (superAgentHidden = new Set(ids))"
@@ -556,7 +562,9 @@ defineExpose({ revealSession });
         </button>
       </div>
       <OtherMachines
+        ref="otherMachines"
         :query="query"
+        @listed="list => (machines = list)"
         @settings="emit('machines')"
         @open-session="(machine, session) => emit('openRemoteSession', machine, session)"
         @new-session="(machine, workspace, profiles) => emit('newRemoteSession', machine, workspace, profiles)"
