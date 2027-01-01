@@ -149,5 +149,3 @@ See [Development](docs/development.md) for the full check list. [Issues](https:/
 ## License
 
 Tendly is licensed under [MIT](LICENSE); see [third-party notices](docs/third-party-notices.md). Claude Code, Codex and Antigravity are products of Anthropic, OpenAI and Google; Tendly is an independent project, not affiliated with or endorsed by any of them. Thanks to the [LINUX DO](https://linux.do/) community.
-
-[![Star History Chart](https://star-history.dera.page/svg?repos=wnzzer/tendly&type=Date)](https://star-history.dera.page/#wnzzer/tendly&Date)

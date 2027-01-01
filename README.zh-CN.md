@@ -149,5 +149,3 @@ pnpm run check && cargo test --workspace
 ## 许可证
 
 Tendly 以 [MIT](LICENSE) 许可发布，第三方内容见[第三方声明](docs/third-party-notices.md)。Claude Code、Codex 和 Antigravity 分别是 Anthropic、OpenAI 和 Google 的产品；Tendly 是独立项目，与这些公司没有隶属或背书关系。感谢 [LINUX DO](https://linux.do/) 社区。
-
-[![Star History Chart](https://star-history.dera.page/svg?repos=wnzzer/tendly&type=Date)](https://star-history.dera.page/#wnzzer/tendly&Date)
