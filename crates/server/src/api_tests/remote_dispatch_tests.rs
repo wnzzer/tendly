@@ -2582,3 +2582,26 @@ async fn remote_dispatch_checks_a_report_it_has_while_the_machine_is_away() {
 
 #[path = "remote_recovery_tests.rs"]
 mod remote_recovery_tests;
+
+#[tokio::test]
+async fn remote_dispatch_refuses_a_legacy_windows_workspace_before_sending_code() {
+    let mut rig = Rig::faulty().await;
+    let old = json!({"workspace":{"id":Uuid::new_v4(),"path":r"C:\work\repo"}, "has_commit":true});
+    rig.fault("POST /prepare", Fault::Refused(200, old));
+    let input = rig.remote("A", "code", json!({}));
+    rig.approve(vec![input]).await;
+    let view = rig
+        .until("A", "is blocked", |view| view["blocked"].is_string())
+        .await;
+    assert_eq!(view["blocked"], crate::remote_runs::WINDOWS_PROBLEM);
+    assert_eq!(rig.asked("/start"), 0);
+    assert!(
+        rig.here
+            .state
+            .store
+            .remote_dispatch_of_ticket(rig.ids["A"])
+            .unwrap()
+            .is_none()
+    );
+    rig.end().await;
+}

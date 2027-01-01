@@ -38,6 +38,7 @@ impl Fixture {
         fs::create_dir(&root).unwrap();
         let root = dunce::canonicalize(root).unwrap();
         let state = AppState {
+            platform: std::env::consts::OS,
             store: Arc::new(Store::open(":memory:").unwrap()),
             runtime: RuntimeManager::new(),
             state_dir: root.clone(),

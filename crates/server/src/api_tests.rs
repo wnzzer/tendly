@@ -93,6 +93,7 @@ impl Fixture {
             );
         }
         let state = AppState {
+            platform: "linux",
             store: Arc::new(Store::open(":memory:").unwrap()),
             runtime: RuntimeManager::new(),
             state_dir: path.join("state"),

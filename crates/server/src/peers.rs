@@ -37,6 +37,8 @@
 //! `/api/agent/` only. Calls that arrive from another machine never reach a
 //! third: a forwarded call cannot be forwarded again, and a session another
 //! machine started cannot start sessions anywhere.
+mod identity;
+
 use crate::{
     ApiError, AppState, Result,
     agent::{Caller, text},
@@ -186,6 +188,10 @@ struct Ticket {
 /// not before, nor loses what it started.
 #[derive(Default, Serialize, Deserialize)]
 struct Links {
+    /// Verified public keys stay with their pairing ids after removal. Only
+    /// unsent tickets can follow one to a new pairing.
+    #[serde(default)]
+    identities: std::collections::HashMap<Uuid, String>,
     /// Sessions here that a paired machine started: they cannot start more.
     #[serde(default)]
     children: Vec<(SessionId, Uuid)>,
@@ -203,6 +209,7 @@ struct Inner {
     path: PathBuf,
     links_path: PathBuf,
     links: Mutex<Links>,
+    identity: std::sync::OnceLock<Option<ring::signature::Ed25519KeyPair>>,
     peers: Mutex<Vec<Peer>>,
     /// The file is there and could not be read: which machines are paired is
     /// not known, which is not the same as none.
@@ -966,7 +973,10 @@ async fn send(
     limit: Duration,
 ) -> std::result::Result<Value, Failure> {
     let url = format!("{}{}", base.trim_end_matches('/'), path);
-    let request = CLIENT.request(method, url).timeout(limit);
+    let mut request = CLIENT.request(method, url).timeout(limit);
+    if path == "/api/peer/pair" {
+        request = request.header(identity::CAPABILITY, "1");
+    }
     answered(base, None, request, body).await
 }
 
@@ -1157,6 +1167,9 @@ async fn tried_call(
             ask(None).await?
         };
     if let Some(peer) = state.peers.get(peer.id) {
+        if path == "/api/peer/hello" {
+            state.peers.check_identity(&peer, &answer);
+        }
         peer_route::consider_answer(state, &peer, &route, &answer);
     }
     Ok((answer, route))
@@ -1272,6 +1285,13 @@ async fn walked<'a, T>(
             .request(method.clone(), url)
             .timeout(time.each)
             .bearer_auth(&route.secret);
+        if path == "/api/peer/hello"
+            && let Some(proof) = state.peers.proof(peer)
+        {
+            request = request
+                .header(identity::CAPABILITY, "1")
+                .header(identity::HEADER, proof);
+        }
         // Read again: the handshake just made may have said where it is.
         let told = state
             .peers
@@ -1463,6 +1483,9 @@ fn view(peer: &Peer) -> Value {
 fn tickets_problem(hello: &Value) -> Option<String> {
     if hello["peer_api"].as_u64() != Some(PEER_API) {
         return Some("It runs a different version of Tendly. Update both.".into());
+    }
+    if hello["platform"] == "windows" {
+        return Some(crate::remote_runs::WINDOWS_PROBLEM.into());
     }
     if hello["ticket_runs"].as_u64().is_none_or(|runs| runs < 1) {
         return Some(format!(
@@ -1963,6 +1986,7 @@ async fn add(State(state): State<AppState>, Json(input): Json<AddInput>) -> Resu
         .peers
         .change(move |peers| peers.push(saved))
         .map_err(ApiError::internal)?;
+    state.peers.check_identity(&peer, &answer);
     tracing::info!(peer = %peer.name, "paired with another machine");
     // The first call has it prove itself at this address, from now on, and
     // tells it this machine's own LAN address, which `pair` has no field for:
@@ -2407,6 +2431,18 @@ async fn pair(
         old: Some(!headers.contains_key(peer_route::CHANNEL_HEADER)),
         both_ways: Some(true),
     };
+    let mut answer = json!({
+        "name": own_name(&state),
+        "token": key,
+        "grant": grant,
+        "peer_api": PEER_API,
+        "version": env!("CARGO_PKG_VERSION"),
+        // It takes channels: see `peer_route`.
+        "channel": 1,
+    });
+    if headers.get(identity::CAPABILITY).is_some_and(|v| v == "1") {
+        state.peers.introduce_identity(&peer, &mut answer);
+    }
     // A machine pairing again replaces the pairing it had: the other side
     // has forgotten it.
     state
@@ -2424,15 +2460,7 @@ async fn pair(
         json!({}),
         None,
     );
-    Ok(Json(json!({
-        "name": own_name(&state),
-        "token": key,
-        "grant": grant,
-        "peer_api": PEER_API,
-        "version": env!("CARGO_PKG_VERSION"),
-        // It takes channels: see `peer_route`.
-        "channel": 1,
-    })))
+    Ok(Json(answer))
 }
 
 async fn hello(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>> {
@@ -2444,8 +2472,18 @@ async fn hello(State(state): State<AppState>, headers: HeaderMap) -> Result<Json
         "peer_api": PEER_API,
         "grant": peer.grant,
         // Absent from versions that cannot run a ticket for another machine.
-        "ticket_runs": crate::remote_runs::VERSION,
+        "platform": state.platform,
+        "ticket_runs": if state.platform == "windows" { 0 } else { crate::remote_runs::VERSION },
     });
+    if headers.get(identity::CAPABILITY).is_some_and(|v| v == "1") {
+        if let Some(proof) = headers
+            .get(identity::HEADER)
+            .and_then(|value| value.to_str().ok())
+        {
+            state.peers.remember_identity(&peer, proof);
+        }
+        state.peers.introduce_identity(&peer, &mut answer);
+    }
     peer_route::introduce(&state, &peer, &mut answer);
     Ok(Json(answer))
 }
@@ -3016,6 +3054,33 @@ mod tests {
             old: None,
             both_ways: None,
         }
+    }
+
+    #[test]
+    fn a_signed_identity_is_bound_to_both_keys_of_one_pairing() {
+        let path = std::env::temp_dir().join(format!("tendly-identity-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        let signer = Peers::new(&path);
+        let receiver = Peers::default();
+        let mut there = peer("Here", None);
+        there.token = Some(secret("tdp_"));
+        let mut here = peer("There", None);
+        here.token = Some(secret("tdp_"));
+        here.inbound = digest(there.token.as_ref().unwrap());
+        there.inbound = digest(here.token.as_ref().unwrap());
+        let proof = signer.proof(&there).unwrap();
+        let old = here.id;
+        receiver.remember_identity(&here, &proof);
+        assert!(receiver.links().identities.contains_key(&old));
+        here.id = Uuid::new_v4();
+        here.inbound = digest(&secret("tdp_"));
+        receiver.remember_identity(&here, &proof);
+        assert!(!receiver.links().identities.contains_key(&here.id));
+        here.inbound = digest(there.token.as_ref().unwrap());
+        here.token = Some(secret("tdp_"));
+        receiver.remember_identity(&here, &proof);
+        assert!(!receiver.links().identities.contains_key(&here.id));
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

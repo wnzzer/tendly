@@ -78,6 +78,7 @@ export const standInMachine = (mark: { machine_name?: string | null }, t: Transl
   mark.machine_name || t("a machine no longer paired");
 
 export type RemoteKind =
+  | "blocked"
   | "lost"
   | "closed"
   | "refused"
@@ -101,6 +102,7 @@ export type RemoteKind =
 
 /** Which of the things that may be true at once is the one to say: the server's own order. */
 export function remoteKind(remote: TicketRemote): RemoteKind {
+  if (remote.status === "blocked") return "blocked";
   if (remote.status === "lost") return "lost";
   if (remote.state === "closed") return "closed";
   if (!remote.reachable) return remote.refused ? "refused" : "away";
@@ -191,6 +193,10 @@ export function remoteText(ticket: Remote, t: Translate, now = Date.now()): stri
   if (!remote) return "";
   const machine = machineName(ticket, t);
   switch (remoteKind(remote)) {
+    case "blocked": {
+      const reason = remote.problem ? (machineHeld(remote.problem, t) ?? t(remote.problem)) : "";
+      return [t("Dispatch to {machine} is blocked.", { machine }), reason].filter(Boolean).join(" ");
+    }
     case "lost":
       return t("Lost touch with {machine}. What the worker did stays there; nothing was started here.", { machine });
     case "closed":

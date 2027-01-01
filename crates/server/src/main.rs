@@ -412,6 +412,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
     };
     let roots = host_roots::HostRoots::load(&state_dir, browse_roots, workspace_roots);
     let state = AppState {
+        platform: env::consts::OS,
         store,
         runtime,
         #[cfg(test)]

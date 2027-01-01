@@ -145,23 +145,84 @@ fn settle(
         }
         Placed::Held(why) => {
             gate(ticket.id, None);
-            if scheduler::hold_back(ticket.id, why.clone()) {
-                scheduler::notify_brain(
-                    state,
-                    requirement.brain_session_id,
-                    Ref::uuid(RefKind::Ticket, ticket.id),
-                    format!(
-                        "\n- {} {} (ticket {}) cannot be sent to its machine: {why}",
-                        ticket.key, ticket.title, ticket.id
-                    ),
-                );
-            }
+            hold_machine(state, requirement, ticket, why);
         }
         Placed::Failed { why, base } => {
             scheduler::release(ticket.id);
             scheduler::start_failed(state, requirement, ticket, &why, base);
         }
     }
+}
+
+pub(crate) fn hold_machine(
+    state: &AppState,
+    requirement: &Requirement,
+    ticket: &Ticket,
+    why: String,
+) {
+    if scheduler::hold_back(ticket.id, why.clone()) {
+        scheduler::notify_brain(
+            state,
+            requirement.brain_session_id,
+            Ref::uuid(RefKind::Ticket, ticket.id),
+            format!(
+                "\n- {} {} (ticket {}) cannot be sent to its machine: {why}",
+                ticket.key, ticket.title, ticket.id
+            ),
+        );
+    }
+}
+
+/// A queued ticket can still have an outstanding start. Recover that run
+/// under its original pairing. Only a ticket with no such worker may move.
+/// Leave any unused placement on the old pairing for normal cleanup: even
+/// an uploaded bundle belongs to the old caller on the receiving machine.
+pub(crate) async fn repair_pairing(state: &AppState, ticket: &Ticket, old: Uuid) -> Result<bool> {
+    if adopted(state, ticket).await? {
+        return Ok(true);
+    }
+    let Some(machine) = state.peers.replacement(old) else {
+        return Ok(false);
+    };
+    // Serialised with take, start and a person's edits. If the ticket was
+    // taken while we looked, never put it back in the queue.
+    let _change = CHANGES.lock().await;
+    let mut next = ticket.clone();
+    let moved = db(state, move |store| {
+        if store.ticket(next.id)?.as_ref() != Some(&next)
+            || next.stage != TicketStage::Queued
+            || next.machine != Some(old)
+            || store
+                .remote_dispatches_of_ticket(next.id)?
+                .iter()
+                .any(|row| {
+                    !recover::superseded(row, &next)
+                        && (matches!(
+                            row.state,
+                            RemoteDispatchState::Starting | RemoteDispatchState::Running
+                        ) || recover::may_have_run(row))
+                })
+        {
+            return Ok(false);
+        }
+        next.machine = Some(machine);
+        next.updated_at = Utc::now();
+        store.update_ticket(&next)?;
+        Ok(true)
+    })
+    .await?;
+    if moved {
+        tracing::info!(ticket = %ticket.id, %old, %machine, "queued ticket followed the same machine to its new pairing");
+        machine_changed(ticket.id);
+    }
+    Ok(moved)
+}
+
+/// A hold or retry delay for the old destination does not apply to the new one.
+pub(crate) fn machine_changed(id: TicketId) {
+    GATES.lock().expect("gates").remove(&id);
+    scheduler::started(id);
+    scheduler::wake();
 }
 
 /// Where the work starts, and the name the ticket gives that.
@@ -281,6 +342,19 @@ async fn earlier(
         .then_some((row, session)))
 }
 
+/// Older servers advertise ticket support on every OS. Their prepare
+/// answer includes the absolute path of the workspace they chose. A Linux
+/// path in WSL (including /mnt/c/...) has neither a drive nor a UNC root.
+fn native_windows(found: &Value) -> bool {
+    if let Some(platform) = found["platform"].as_str() {
+        return platform == "windows";
+    }
+    found["workspace"]["path"].as_str().is_some_and(|path| {
+        path.starts_with(r"\\") ||
+        matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+    })
+}
+
 async fn send(
     state: &AppState,
     requirement: &Requirement,
@@ -355,6 +429,9 @@ async fn send(
         Err(Trouble::Refused(refused)) => return Ok(refused_start(&name, &refused).0),
         Err(trouble) => return Ok(unanswered(&name, trouble)),
     };
+    if native_windows(&found) {
+        return Ok(Placed::Held(crate::remote_runs::WINDOWS_PROBLEM.into()));
+    }
     let have: Vec<String> = serde_json::from_value(found["have"].clone()).unwrap_or_default();
     let has_commit = found["has_commit"] == true;
     // Not by its name: only shared history shows that it is this repository.
@@ -742,6 +819,7 @@ fn refused_start(name: &str, refused: &Refused) -> (Placed, bool) {
             },
             false,
         ),
+        "unsupported_platform" => (Placed::Held(refused.message.clone()), false),
         "no_repository" | "unsupported_code" | "too_large" => (Placed::Held(text), false),
         code => (
             Placed::Failed {

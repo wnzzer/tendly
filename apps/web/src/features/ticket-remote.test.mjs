@@ -79,6 +79,7 @@ const all = {
   cancelled: { status: "cancelled" },
   finished: { status: "finished" },
   failed: { status: "finished", failure: { message: "quota" } },
+  blocked: { state: "placing", status: "blocked", reachable: false },
   placing: { state: "placing", status: "placing" },
   starting: { state: "starting", status: "starting" },
   closing: { state: "closing", status: "finished" },

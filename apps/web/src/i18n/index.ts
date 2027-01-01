@@ -3537,6 +3537,13 @@ export const zhCN: Readonly<Record<string, string>> = {
   "The result is not fetched from {machine} yet": "还没从 {machine} 取回结果",
   "Not sure {machine} got the last message. It is not sent again by itself.":
     "不确定对方（{machine}）是否收到上一条消息，不会自动重发。",
+  "Dispatch to {machine} is blocked.": "派往 {machine} 的工单受阻。",
+  "The original machine is no longer paired. Tendly cannot verify a replacement. Check tendly_machines and update the ticket's machine and endpoint_id.":
+    "原配对已解除，无法确认哪条新配对属于同一台机器。请用 tendly_machines 核对后更新工单的 machine 和 endpoint_id。",
+  "The list of paired machines could not be read. Restore it to dispatch this ticket.":
+    "无法读取配对列表。请恢复列表后再派出工单。",
+  "Native Windows Tendly cannot run remote tickets. Use Tendly on Linux (including WSL) or macOS.":
+    "原生 Windows 版 Tendly 暂不支持执行远端工单。请使用 Linux（含 WSL）或 macOS 版。",
   "Waiting to start on {machine}": "等待在 {machine} 上启动",
   "Starting on {machine}": "正在 {machine} 上启动",
   "Waiting for {machine} to clean up": "等待 {machine} 清理",

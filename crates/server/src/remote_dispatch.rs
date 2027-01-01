@@ -25,7 +25,7 @@ mod follow;
 mod place;
 mod recover;
 
-pub(crate) use place::{open_gates, place};
+pub(crate) use place::{hold_machine, machine_changed, open_gates, place, repair_pairing};
 #[cfg(test)]
 pub(crate) use recover::superseded;
 pub(crate) use recover::{
@@ -829,7 +829,13 @@ pub(crate) async fn view(state: &AppState, ticket: &Ticket) -> Result<Option<Val
         })
         .collect();
     let others = row.other_workspaces.as_array().map_or(0, Vec::len);
-    let status = if row.lost {
+    let blocked = (ticket.stage == TicketStage::Queued
+        && row.state == RemoteDispatchState::Placing)
+        .then(|| scheduler::ticket_blocked(state, ticket))
+        .flatten();
+    let status = if blocked.is_some() {
+        "blocked"
+    } else if row.lost {
         "lost"
     } else {
         row.status.as_deref().unwrap_or(row.state.as_str())
@@ -840,10 +846,10 @@ pub(crate) async fn view(state: &AppState, ticket: &Ticket) -> Result<Option<Val
         "machine_name": state.peers.name_of(row.machine_id).unwrap_or_else(|| row.machine_name.clone()),
         "state": row.state,
         "status": status,
-        "message": said(&row, &messages),
-        "activity": activity(&row),
-        "reachable": !row.lost && row.problem.is_none(),
-        "problem": row.problem,
+        "message": blocked.clone().unwrap_or_else(|| said(&row, &messages)),
+        "activity": if blocked.is_some() { "stopped" } else { activity(&row) },
+        "reachable": blocked.is_none() && !row.lost && row.problem.is_none(),
+        "problem": blocked.as_ref().or(row.problem.as_ref()),
         "refused": recover::refused(&row),
         "long_away": recover::long_away(&row),
         "can_continue": recover::bound(&row, ticket) && recover::can_go_on(&row, &messages),

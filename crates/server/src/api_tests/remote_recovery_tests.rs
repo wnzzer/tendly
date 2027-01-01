@@ -2291,3 +2291,150 @@ async fn remote_recovery_sends_a_message_whose_copy_was_lost_too_once_more() {
     assert_eq!(rig.sent_messages(run).len(), 3);
     rig.end().await;
 }
+
+/// A real placement (including its local branch), but the start was refused.
+async fn waiting_for_pairing() -> Rig {
+    let mut rig = Rig::faulty().await;
+    let busy = json!({ "code": "busy", "error": "All slots are taken", "reason": "slots" });
+    rig.fault("POST /start", Fault::Refused(409, busy));
+    let input = rig.remote("A", "code", json!({}));
+    rig.approve(vec![input]).await;
+    rig.until("A", "waits", |view| {
+        view["stage"] == "queued"
+            && view["remote"]["status"] == "placing"
+            && view["waiting_for"]["kind"] == "machine_slots"
+    })
+    .await;
+    rig.heal();
+    rig.unpair().await;
+    rig
+}
+
+async fn pair_again(rig: &Rig) -> Uuid {
+    let (id, _) = paired(&rig.here, &rig.there, rig.address, peers::Grant::Spawn).await;
+    let id = id.parse().unwrap();
+    // The synthetic server used to refuse starts speaks plain HTTP.
+    rig.here.state.peers.amend(id, |peer| peer.old = Some(true));
+    id
+}
+
+#[tokio::test]
+async fn remote_recovery_follows_a_proven_new_pairing_after_removal_and_restart() {
+    let mut rig = waiting_for_pairing().await;
+    let first = rig.row("A");
+    rig.steps().await;
+    let held = rig.view("A").await;
+    assert_eq!(held["remote"]["status"], "blocked", "{held}");
+    assert_eq!(held["remote"]["reachable"], false);
+    assert_eq!(held["blocked"], held["remote"]["message"]);
+    assert!(held["waiting_for"].is_null());
+    assert_eq!(rig.runs(), 0);
+    for query in [
+        json!({"action":"get","ticket_id":rig.ids["A"]}),
+        json!({"action":"list"}),
+    ] {
+        let answer = tool_text(&agent_call(&rig.here, &rig.token, "tendly_ticket", query).await);
+        let ticket = if answer["tickets"].is_array() {
+            &answer["tickets"][0]
+        } else {
+            &answer["requirements"][0]["tickets"][0]
+        };
+        assert_eq!(ticket["remote"]["status"], "blocked", "{answer}");
+        assert_eq!(ticket["blocked"], held["blocked"]);
+    }
+    // Both peers reload from disk. Even the name can have changed.
+    rig.here.state.peers = peers::Peers::new(&rig.here.state.state_dir);
+    stop(rig.server).await;
+    rig.there.state.peers = peers::Peers::new(&rig.there.state.state_dir);
+    rig.server = faulty(
+        &rig.there,
+        rig.address,
+        rig.faults.clone(),
+        rig.asked.clone(),
+    )
+    .await;
+    let next = pair_again(&rig).await;
+    rig.here
+        .state
+        .peers
+        .amend(next, |peer| peer.name = "Renamed".into());
+    assert_ne!(next, rig.machine);
+    let run = rig.running("A").await;
+    assert_ne!(run, first.run_id);
+    assert_eq!(rig.ticket("A").machine, Some(next));
+    assert_eq!(rig.row("A").machine_id, next);
+    assert_eq!(rig.row("A").machine_name, "Renamed");
+    assert_eq!(rig.runs(), 1);
+    assert!(rig.view("A").await["blocked"].is_null());
+    rig.end().await;
+}
+
+#[tokio::test]
+async fn remote_recovery_never_follows_a_name_and_allows_an_explicit_update() {
+    let rig = waiting_for_pairing().await;
+    let (other, address, server) = proving().await;
+    let (id, _) = paired(&rig.here, &other, address, peers::Grant::Spawn).await;
+    let name = rig.row("A").machine_name;
+    rig.here
+        .state
+        .peers
+        .amend(id.parse().unwrap(), |peer| peer.name = name);
+    rig.steps().await;
+    let view = rig.view("A").await;
+    assert_eq!(view["machine"], json!(rig.machine));
+    assert_eq!(view["remote"]["status"], "blocked");
+    assert!(
+        view["blocked"]
+            .as_str()
+            .unwrap()
+            .contains("update the ticket's machine")
+    );
+    assert!(other.state.store.list_sessions(None).unwrap().is_empty());
+    // Explicitly pick a supported endpoint here.
+    let changes = json!({"machine":"", "endpoint_id":rig.here.endpoint("codex")});
+    let update = json!({"action":"update","ticket_id":rig.ids["A"],"changes":changes});
+    let updated = agent_call(&rig.here, &rig.token, "tendly_ticket", update).await;
+    assert_eq!(updated["isError"], false, "{updated}");
+    rig.until("A", "runs here", |view| {
+        view["stage"] == "running" && view["remote"].is_null()
+    })
+    .await;
+    assert!(rig.ticket("A").machine.is_none());
+    rig.here.state.chats.shutdown().await;
+    stop(server).await;
+    stop(rig.server).await;
+}
+
+#[tokio::test]
+async fn remote_recovery_never_replays_a_start_on_a_new_pairing() {
+    for lost_reply in [false, true] {
+        let mut rig = Rig::faulty().await;
+        let input = rig.remote("A", "code", json!({"task": STAYS}));
+        if lost_reply {
+            rig.fault("POST /start", Fault::AnswerLost);
+        }
+        rig.approve(vec![input]).await;
+        if lost_reply {
+            rig.until("A", "may have started", |view| {
+                view["remote"]["problem"].is_string()
+            })
+            .await;
+            assert_eq!(rig.row("A").state, RemoteDispatchState::Starting);
+        } else {
+            rig.running("A").await;
+        }
+        let first = rig.row("A");
+        rig.unpair().await;
+        rig.heal();
+        let next = pair_again(&rig).await;
+        assert_eq!(rig.here.state.peers.replacement(rig.machine), Some(next));
+        let starts = rig.asked("/start");
+        rig.steps().await;
+        assert_eq!(rig.row("A").run_id, first.run_id);
+        assert_eq!(rig.ticket("A").machine, Some(rig.machine));
+        assert_eq!(rig.asked("/start"), starts);
+        assert_eq!(rig.runs(), 1);
+        assert_eq!(rig.view("A").await["remote"]["status"], "lost");
+        rig.end().await;
+    }
+}

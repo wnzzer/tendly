@@ -60,6 +60,16 @@ use uuid::Uuid;
 /// What `/api/peer/hello` says as `ticket_runs`. A machine that says nothing
 /// has none of this.
 pub(crate) const VERSION: u64 = 1;
+pub(crate) const WINDOWS_PROBLEM: &str = "Native Windows Tendly cannot run remote tickets. Use Tendly on Linux (including WSL) or macOS.";
+
+/// Older senders and tickets planned while offline may not have checked hello.
+fn supported(state: &AppState) -> Result<()> {
+    if state.platform == "windows" {
+        return Err(Refusal::conflict("unsupported_platform", WINDOWS_PROBLEM));
+    }
+    Ok(())
+}
+
 /// What one machine may have running here at once: its unfinished runs and the
 /// sessions it started with `tendly_spawn`, together.
 pub(crate) const RUNNING_PER_PEER: usize = 4;
@@ -575,6 +585,7 @@ async fn prepare(
     input: std::result::Result<Json<PrepareInput>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let peer = asking(&state, &headers)?;
+    supported(&state)?;
     let input = body(input)?;
     let provider = provider_of(&input.provider)?;
     let named = short_text(input.workspace, "workspace")?;
@@ -598,6 +609,7 @@ async fn prepare(
     let wanted = endpoint["id"].as_str().and_then(|id| id.parse().ok());
     let places = new_places(&state, peer.id, wanted).await?;
     Ok(Json(json!({
+        "platform": state.platform,
         "workspace": {
             "id": best.workspace.id, "name": best.workspace.name, "path": best.workspace.root_path,
         },
@@ -689,6 +701,7 @@ async fn upload(
 ) -> Result<Json<Value>> {
     static UPLOADING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(UPLOADS);
     let peer = asking(&state, &headers)?;
+    supported(&state)?;
     let id = run_id(id)?;
     let Query(query) = query.map_err(|error| Refusal::invalid(error.body_text()))?;
     let commit = ticket_bundle::checked_oid(&query.commit)
@@ -859,6 +872,7 @@ async fn begin(
         }
         not_over(&known)?;
     }
+    supported(state)?;
     let repo = crate::root(state, input.workspace_id).await?;
     let here = ticket_bundle::common_commits(&repo, std::slice::from_ref(&input.commit)).await?;
     if here.is_empty() {

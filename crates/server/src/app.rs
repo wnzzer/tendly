@@ -5,6 +5,8 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct AppState {
+    /// The OS of this server binary. A Linux server in WSL runs as Linux.
+    pub(super) platform: &'static str,
     pub(super) store: Arc<Store>,
     pub(super) runtime: RuntimeManager,
     pub(super) state_dir: PathBuf,

@@ -1011,3 +1011,47 @@ async fn ticket_machine_code_needs_a_worktree_of_its_own() {
     assert_eq!(both["isError"], false, "{both}");
     stop(other.server).await;
 }
+
+#[tokio::test]
+async fn ticket_machine_refuses_native_windows_before_dispatch_but_accepts_linux_on_that_host() {
+    let f = here();
+    let (_, token) = brain_with_token(&f).await;
+    let (mut other, address, server) = proving().await;
+    stop(server).await;
+    other.state.platform = "windows";
+    let (_, server) = super::peer_tests::serve_at(&other, address.port()).await;
+    let (id, key) = paired(&f, &other, address, peers::Grant::Spawn).await;
+    let mut input = ticket(&f, "A", &[], "conclusion");
+    input["machine"] = json!(id);
+    input["endpoint_id"] = json!(other.endpoint("codex"));
+    let (machine, listed) = seen(&f, &token).await;
+    assert_eq!(machine["can_run_tickets"], false);
+    assert_eq!(listed["ticket_runs"], 0);
+    assert_eq!(
+        machine["tickets_problem"],
+        crate::remote_runs::WINDOWS_PROBLEM
+    );
+    refused(&plan(&f, &token, json!([input])).await, "Native Windows");
+    // An older sender that skipped hello still cannot place a ticket.
+    let refused: Value = reqwest::Client::new()
+        .post(format!("http://{address}/api/peer/runs/prepare"))
+        .header("x-tendly-client", "peer")
+        .bearer_auth(key)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(refused["code"], "unsupported_platform", "{refused}");
+    stop(server).await;
+    other.state.platform = "linux";
+    let (_, server) = super::peer_tests::serve_at(&other, address.port()).await;
+    rename(&f, id.parse().unwrap(), "Windows desktop");
+    let (machine, _) = seen(&f, &token).await;
+    assert_eq!(machine["can_run_tickets"], true, "{machine}");
+    let planned = plan(&f, &token, json!([input])).await;
+    assert_eq!(planned["isError"], false, "{planned}");
+    stop(server).await;
+}

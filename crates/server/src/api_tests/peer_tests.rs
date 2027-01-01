@@ -2864,3 +2864,74 @@ async fn what_a_machine_has_open_goes_on_while_it_may_and_is_forgotten_once_clos
     assert!(shell.runs(&mut again, "AGAIN").await);
     stop(shell.server).await;
 }
+
+#[tokio::test]
+async fn pairing_identity_is_optional_in_both_directions_with_version_one() {
+    // An old caller sends no capability, and receives an ordinary pairing.
+    let (there, address, server) = proving().await;
+    let code = there.state.peers.invite(peers::Grant::Spawn);
+    let body = json!({"code": code, "name": "Old", "url": null, "token": "k".repeat(40), "grant": "view", "peer_api": 1});
+    let client = reqwest::Client::new();
+    let reply: Value = client
+        .post(format!("http://{address}/api/peer/pair"))
+        .header("x-tendly-client", "peer")
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["peer_api"], 1);
+    assert!(reply.get("identity").is_none());
+    let hello: Value = client
+        .get(format!("http://{address}/api/peer/hello"))
+        .bearer_auth(reply["token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hello["grant"], "spawn");
+    assert!(hello.get("identity").is_none());
+    stop(server).await;
+
+    // An old recipient rejects unknown fields. It returns no identity proof.
+    let app = axum::Router::new().route("/api/peer/pair", axum::routing::post(
+        |headers: axum::http::HeaderMap, axum::Json(pair): axum::Json<Value>| async move {
+            assert_eq!(headers["x-tendly-identity-version"], "1");
+            assert_eq!(pair["peer_api"], 1);
+            assert!(pair.as_object().unwrap().keys().all(|key|
+                matches!(key.as_str(), "name" | "url" | "token" | "grant" | "code" | "peer_api")));
+            axum::Json(json!({"peer_api":1, "name":"Old", "token":"o".repeat(40), "grant":"spawn"}))
+        }))
+        .route("/api/peer/hello", axum::routing::get(|| async {
+            axum::Json(json!({"peer_api":1, "name":"Old", "grant":"spawn", "ticket_runs":1}))
+        }));
+    let listener = listen("127.0.0.1:0".parse().unwrap()).await;
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let here = Fixture::new("127.0.0.1:8787".parse().unwrap(), None);
+    let (status, _) = call(
+        here.app(),
+        "POST",
+        "/api/peers",
+        json!({"address":address.to_string(),"code":"test","grant":"view"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let old = only(&here).id;
+    assert_eq!(listed(&here).await["online"], true);
+    here.state.peers.forget_all();
+    let (status, _) = call(
+        here.app(),
+        "POST",
+        "/api/peers",
+        json!({"address":address.to_string(),"code":"test","grant":"view"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(here.state.peers.replacement(old), None);
+    stop(server).await;
+}

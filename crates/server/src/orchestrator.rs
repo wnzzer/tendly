@@ -1363,7 +1363,7 @@ fn ticket_view(
                 .stall
                 .as_ref()
                 .is_some_and(|stall| stall.pending_failover))
-        .then(|| crate::scheduler::blocked(ticket.id))
+        .then(|| crate::scheduler::ticket_blocked(state, &ticket))
         .flatten()
     );
     // Queued only for a resource (a free slot, quota to come back), or in
@@ -1871,6 +1871,9 @@ fn ticket_summary(
     if let Some(machine) = ticket.machine {
         row["machine"] = json!(machine);
         row["machine_name"] = json!(state.peers.name_of(machine));
+        if ticket.stage == TicketStage::Queued {
+            row["blocked"] = json!(crate::scheduler::ticket_blocked(state, ticket));
+        }
     }
     if ticket.integration {
         row["integration"] = json!(true);
@@ -2964,6 +2967,9 @@ async fn update(
         acyclic(&all)?;
     }
     let saved = save_ticket(state, ticket).await?;
+    if saved.machine != before.machine {
+        crate::remote_dispatch::machine_changed(saved.id);
+    }
     if saved.integration && (integration_changed || deps_changed) {
         sync_deferred_constituents(state, &saved).await?;
     }
@@ -6634,7 +6640,7 @@ async fn list_brains(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
                                     .is_some_and(|id| crate::agent::live(&state, id)));
                         let start_error = crate::scheduler::start_error(ticket.id).or_else(|| {
                             (ticket.stage == TicketStage::Queued)
-                                .then(|| crate::scheduler::blocked(ticket.id))
+                                .then(|| crate::scheduler::ticket_blocked(&state, ticket))
                                 .flatten()
                         });
                         if matches!(

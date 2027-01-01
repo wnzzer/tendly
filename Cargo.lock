@@ -2623,6 +2623,7 @@ dependencies = [
  "notify",
  "qrcode",
  "reqwest",
+ "ring",
  "rquickjs",
  "rusqlite",
  "rust-embed",

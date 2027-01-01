@@ -554,17 +554,24 @@ pub(crate) async fn pass_with_delivery_clock(
     }
 }
 
-/// Why a ticket for another machine cannot be sent there as it is. It is never
-/// run here instead. The rules of planning are looked at again: the ticket may
-/// be older than they are, or its tier may have risen.
-fn machine_hold(state: &AppState, ticket: &Ticket, machine: uuid::Uuid) -> Option<String> {
-    if state.peers.name_of(machine).is_none() {
+/// Derive this from the pairing list even before the first scheduler pass
+/// after a restart, or while dispatch is paused.
+fn pairing_problem(state: &AppState, ticket: &Ticket) -> Option<String> {
+    let machine = ticket.machine?;
+    if ticket.stage != TicketStage::Queued || state.peers.get(machine).is_some() {
+        return None;
+    }
+    if state.peers.unread() {
         return Some(
-            "The machine this ticket names is no longer paired with this one. Change the ticket's machine."
-                .to_owned(),
+            "The list of paired machines could not be read. Restore it to dispatch this ticket."
+                .into(),
         );
     }
-    crate::orchestrator::machine_refusal(ticket)
+    Some("The original machine is no longer paired. Tendly cannot verify a replacement. Check tendly_machines and update the ticket's machine and endpoint_id.".into())
+}
+
+pub(crate) fn ticket_blocked(state: &AppState, ticket: &Ticket) -> Option<String> {
+    pairing_problem(state, ticket).or_else(|| blocked(ticket.id))
 }
 
 /// Hold a ticket back until someone acts. True when that is news.
@@ -611,7 +618,14 @@ async fn start_ready(state: &AppState) -> Result<(), ApiError> {
                 return Ok(());
             }
             if let Some(machine) = ticket.machine {
-                if let Some(why) = machine_hold(state, ticket, machine) {
+                if let Some(why) = pairing_problem(state, ticket) {
+                    if !crate::remote_dispatch::repair_pairing(state, ticket, machine).await? {
+                        failed(|all| all.remove(&ticket.id));
+                        crate::remote_dispatch::hold_machine(state, &requirement, ticket, why);
+                    }
+                    continue;
+                }
+                if let Some(why) = crate::orchestrator::machine_refusal(ticket) {
                     failed(|all| all.remove(&ticket.id));
                     hold(ticket.id, None, why);
                     continue;
