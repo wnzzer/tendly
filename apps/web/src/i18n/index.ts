@@ -1928,10 +1928,10 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Authentication headers are managed by the balance configuration": "认证请求头由余额配置管理，脚本不能设置",
   "Codex speed": "Codex 速度",
   "Speed unavailable": "速度状态未知",
-  "Fast failed": "Fast 请求失败",
-  "Fast unavailable": "Fast 不可用",
+  "Fast mode": "Fast 模式",
+  "Fast on": "Fast 已开启",
+  "Fast off": "Fast 已关闭",
   "Next turn · Fast": "下一轮 · Fast",
-  "Next turn · Standard": "下一轮 · Standard",
   "Fast unavailable for this client or model.": "当前客户端或模型未提供 Fast。",
   "Codex does not know this model, so Fast would not be sent.": "Codex 不认识这个模型，Fast 不会发出。",
   "This endpoint's model list could not be read, so Fast would not be sent.":

@@ -49,14 +49,15 @@ test('switch a super agent to Claude Code and back to Codex in the same chat', a
   const speed = path + '/conversation/speed';
   await api(speed, { fast: true, configuration_revision: 0 }, 'PUT');
   await pick(claude);
-  await chat.locator('.chat-speed').waitFor({ state: 'detached' });
+  const fast = chat.locator('.chat-effort').getByRole('switch', { name: 'Fast 模式', includeHidden: true });
+  await fast.waitFor({ state: 'detached' });
   assert.equal((await api(speed)).supported, false);
   await completed(2);
   await say('Continue on Claude', 1);
   await completed(3);
   await pick(codex);
   await completed(4);
-  await chat.locator('.chat-speed').waitFor();
+  await fast.waitFor({ state: 'attached' });
   assert.equal((await api(speed)).fast, false);
   await say('Back on Codex', 2);
   await completed(5);

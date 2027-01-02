@@ -33,8 +33,15 @@ async function setup(t, env = {}) {
   const board = id => pageFor({ type: 'pane', id: 'orchestrator', kind: 'orchestrator', title: 'Super agent', metadata: { brain_session_id: id } });
   return { api, workspace, codex, profile, say, speed, log, pageFor, board, browser, gateway };
 }
+/** In a ticket, a choice of two. */
 const choice = (control, fast) => control.getByRole('button', { name: fast ? 'Fast' : 'Standard', exact: true });
 const selected = (control, fast) => until(async () => (await choice(control, fast).getAttribute('aria-pressed')) === 'true');
+/** In a chat, a switch in the panel it shares with the thinking depth. */
+const fastSwitch = control => control.getByRole('switch', { name: 'Fast 模式' });
+const shows = (control, fast) => until(async () => await fastSwitch(control).count() === 1 && await fastSwitch(control).isChecked() === fast && await fastSwitch(control).getAttribute('aria-busy') === 'false');
+const flip = async (control, fast) => { await shows(control, !fast); await control.locator('.chat-fast-row').click(); await shows(control, fast); assert.equal(await control.getAttribute('open'), '', 'the panel stays open'); };
+/** Nothing to switch: the model, or the client, is without Fast. */
+const without = control => until(async () => await fastSwitch(control).count() === 0);
 const shot = async (page, name) => {
   if (process.env.TENDLY_SPEED_SHOTS) await page.screenshot({ path: join(process.env.TENDLY_SPEED_SHOTS, name + '.png') });
 };
@@ -47,11 +54,11 @@ test('Codex brain snapshots speed per turn, handles refusal and resets on endpoi
   await say(id, 'hold');
   await until(async () => (await speed(id)).sent_fast === false);
   const page = await board(id);
-  const control = page.locator('.orch-chat .chat-speed');
+  const control = page.locator('.orch-chat .chat-effort');
   await control.locator('summary').click();
-  await selected(control, false);
-  await choice(control, true).click();
-  await selected(control, true);
+  await shows(control, false);
+  await flip(control, true);
+  await shows(control, true);
   await control.getByText(/切换将在下一轮生效/).waitFor();
   await shot(page, 'brain-desktop');
   assert.equal((await speed(id)).sent_fast, false);
@@ -65,32 +72,85 @@ test('Codex brain snapshots speed per turn, handles refusal and resets on endpoi
   await page.reload();
   await page.setViewportSize({width:390,height:844});
   await control.locator('summary').click();
-  await selected(control, true);
-  await page.locator('.chat-speed .chip-menu-panel').evaluate(el => Promise.all(el.getAnimations().map(a=>a.finished)));
+  await shows(control, true);
+  await page.locator('.chat-effort .chip-menu-panel').evaluate(el => Promise.all(el.getAnimations().map(a=>a.finished)));
   await shot(page, 'brain-phone');
-  const bounds = await control.locator('.speed-options').boundingBox();
+  const bounds = await control.locator('.chat-fast-row').boundingBox();
   assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 390);
   await say(id, 'slowfail');
   await until(async () => (await speed(id)).failed);
   await control.getByText(/Fast 请求失败/).last().waitFor();
   await page.locator('.orch-chat .chat-failure').getByText('Codex Fast 请求失败，请检查权限或切回 Standard 后重试。').waitFor();
-  await choice(control, false).click();
-  await selected(control, false);
+  await flip(control, false);
+  await shows(control, false);
   await say(id, 'standard-turn');
   await until(async () => !(await speed(id)).busy);
   const frames = (await log()).filter(f => f.method === 'turn/start');
   assert.deepEqual(frames.map(f => f.params.serviceTierForTurn), ['default','priority','priority','priority','default']);
   await api(path + '/conversation/model', { model: 'gpt-plain' });
   await until(async () => (await speed(id)).supported === false);
-  await control.getByText(/未提供 Fast/).waitFor();
-  assert.ok(await choice(control, true).isDisabled());
+  // A depth can still be asked of this endpoint; there is no Fast to switch.
+  await without(control);
   await api(path + '/conversation/model', { model: 'gpt-fixture' });
   await until(async () => (await speed(id)).supported);
-  await choice(control, true).click();
-  await selected(control,true);
+  await flip(control, true);
+  await shows(control, true);
   const spare = await profile('codex','Spare');
   await api(path + '/configuration', { endpoint_profile_id: spare.id, confirmed: true }, 'PATCH');
   assert.equal((await speed(id)).fast, false);
+  assert.deepEqual(browser.errors, []);
+});
+
+test('one button has the depth and Fast, worked by keyboard, and a running turn locks only the depth', async t => {
+  const { api, workspace, codex, say, speed, pageFor, browser } = await setup(t);
+  const chat = await api('/workspaces/' + workspace.id + '/sessions', { provider: 'codex', interaction_mode: 'structured', title: 'One', endpoint_profile_id: codex.id, effort: 'low' });
+  await say(chat.id, 'hello');
+  await until(async () => (await speed(chat.id)).sent_fast === false && !(await speed(chat.id)).busy);
+  const page = await pageFor(paneFor('one', chat));
+  const control = page.locator('.chat-effort[data-locked="false"]'), button = control.locator('summary'), depth = control.getByRole('slider', { name: '思考深度' });
+  const said = name => until(async () => name.test(await button.getAttribute('aria-label')), 8000, String(name));
+  const focused = at => until(() => at.evaluate(node => node === document.activeElement), 3000, 'the focus');
+  await said(/^思考深度 · low · Fast 已关闭$/);
+  assert.equal(await page.locator('.chat-chip-strip [data-icon=bolt]:visible').count(), 0);
+  await button.focus();
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Tab');
+  await focused(depth);
+  await page.keyboard.press('Tab');
+  await focused(fastSwitch(control));
+  await page.keyboard.press('Space');
+  await shows(control, true);
+  await focused(fastSwitch(control));
+  assert.equal(await depth.inputValue(), '1', 'the depth is as it was');
+  await said(/^思考深度 · low · Fast 已开启$/);
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('ArrowRight');
+  await said(/^思考深度 · high · Fast 已开启$/);
+  assert.equal((await speed(chat.id)).fast, true, 'and Fast as it was');
+  await page.keyboard.press('Escape');
+  await focused(button);
+  assert.equal(await control.getAttribute('open'), null);
+  await button.locator('.chat-fast-mark').waitFor();
+  await say(chat.id, 'hold');
+  await until(async () => (await speed(chat.id)).busy);
+  await button.click();
+  await until(() => depth.isDisabled());
+  const place = () => fastSwitch(control).evaluate(node => Math.round(node.getBoundingClientRect().y));
+  await control.getByText(/本轮已请求 Fast。 切换将在下一轮生效。/).waitFor();
+  const before = await place();
+  await flip(control, false);
+  assert.equal(await place(), before, 'the switch stays under the pointer');
+  assert.equal((await speed(chat.id)).sent_fast, true);
+  await api(`/sessions/${chat.id}/conversation/interrupt`, {});
+  // Narrow, the button is its marks, and the bolt is still one of them.
+  await until(async () => !(await speed(chat.id)).busy);
+  await flip(control, true);
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 320, height: 640 });
+  await button.locator('.chat-fast-mark').waitFor();
+  // Its own size: pressed, or coming in, it is drawn smaller for a moment.
+  const size = await button.evaluate(node => [node.offsetWidth, node.offsetHeight]);
+  assert.ok(size[0] >= 40 && size[1] >= 38, String(size));
   assert.deepEqual(browser.errors, []);
 });
 
@@ -145,9 +205,9 @@ test('ticket plan, editor and worker share a choice, isolated from other tickets
   assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 390);
   await phone.close();
   const worker = await pageFor(paneFor('worker',await api('/sessions/' + a.session_id)));
-  const control = worker.locator('.chat-speed');
+  const control = worker.locator('.chat-effort');
   await control.locator('summary').click();
-  await selected(control,true);
+  await shows(control, true);
   await say(a.session_id, 'hold');
   await until(async () => (await speed(a.session_id)).busy);
   await choice(editor,false).click();
@@ -155,20 +215,20 @@ test('ticket plan, editor and worker share a choice, isolated from other tickets
   await api('/sessions/' + a.session_id + '/conversation/interrupt',{});
   await until(async () => !(await speed(a.session_id)).busy);
 
-  await selected(control,false);
-  await choice(control,true).click();
+  await shows(control, false);
+  await flip(control, true);
   await selected(editor,true);
   assert.equal((await tickets())[0].codex_fast,true);
   const chat = await api('/workspaces/' + workspace.id + '/sessions',{ provider:'codex', interaction_mode:'structured', title:'Isolated', endpoint_profile_id:codex.id });
   await say(chat.id,'another session');
   await until(async () => (await speed(chat.id)).sent_fast === false);
   const ordinary = await pageFor(paneFor('ordinary',chat));
-  const separate = ordinary.locator('.chat-speed');
+  const separate = ordinary.locator('.chat-effort');
   await separate.locator('summary').click();
-  await selected(separate,false);
-  await choice(separate,true).click();
-  await selected(separate,true);
-  await choice(control,false).click();
+  await shows(separate, false);
+  await flip(separate, true);
+  await shows(separate, true);
+  await flip(control, false);
   await selected(editor,false);
   assert.equal((await speed(chat.id)).fast,true);
   assert.equal((await speed(b.session_id)).fast,false);
@@ -241,21 +301,21 @@ test('an API endpoint silent on Fast leaves it to the person, and one that rules
   const profile = await ownEndpoint(t, api);
   const chat = await api('/workspaces/' + workspace.id + '/sessions', { provider: 'codex', interaction_mode: 'structured', title: 'Own', endpoint_profile_id: profile.id });
   const page = await pageFor(paneFor('own', chat));
-  const control = page.locator('.chat-speed');
+  const control = page.locator('.chat-effort');
   const unstated = control.getByText('这个接口没有说明是否支持 Fast，由接口决定是否生效。');
   // Not running yet: Standard, with Fast there to choose.
   await control.locator('summary').click();
-  await selected(control, false);
+  await shows(control, false);
   await unstated.waitFor();
-  await choice(control, true).click();
-  await selected(control, true);
+  await flip(control, true);
+  await shows(control, true);
   await say(chat.id, 'fast-turn');
   await until(async () => (await speed(chat.id)).sent_fast && !(await speed(chat.id)).busy);
   // Running: the same answer, and the same words.
   assert.equal((await speed(chat.id)).unstated, true);
   await unstated.waitFor();
-  await choice(control, false).click();
-  await selected(control, false);
+  await flip(control, false);
+  await shows(control, false);
   await say(chat.id, 'standard-turn');
   await until(async () => (await speed(chat.id)).sent_fast === false && !(await speed(chat.id)).busy);
   const tiers = async () => (await log()).filter(f => f.method === 'turn/start').map(f => f.params.serviceTierForTurn);
@@ -263,24 +323,22 @@ test('an API endpoint silent on Fast leaves it to the person, and one that rules
   // Before a first message too: Codex's own list tells, and nothing can be chosen.
   const unknown = await api('/workspaces/' + workspace.id + '/sessions', { provider: 'codex', interaction_mode: 'structured', title: 'Unknown', endpoint_profile_id: profile.id, model: 'private-model' });
   const other = await pageFor(paneFor('unknown', unknown));
-  const stopped = other.locator('.chat-speed');
-  await stopped.locator('summary').click();
-  await stopped.getByText(/Codex 不认识这个模型，Fast 不会发出。/).waitFor();
-  assert.ok(await choice(stopped, true).isDisabled());
-  await selected(stopped, false);
+  const stopped = other.locator('.chat-effort');
+  await other.locator('.chat-model').waitFor();
+  await until(async () => (await speed(unknown.id)).supported === false);
+  await without(stopped);
   assert.equal((await speed(unknown.id)).unknown_model, true);
   await shot(other, 'unknown-model');
   await other.close();
   // Codex would drop the tier of a model it does not know: said, not shown as on.
-  const model = async (id, text) => {
+  const model = async id => {
     await api('/sessions/' + chat.id + '/conversation/model', { model: id });
     await until(async () => (await speed(chat.id)).supported === false);
-    await control.getByText(text).waitFor();
-    assert.ok(await choice(control, true).isDisabled());
+    await without(control);
     assert.equal(await unstated.count(), 0);
   };
-  await model('private-model', /Codex 不认识这个模型/);
-  await model('gpt-plain', /未提供 Fast/);
+  await model('private-model');
+  await model('gpt-plain');
   assert.deepEqual(await page.locator('.chat-failure').allInnerTexts(), []);
   assert.deepEqual(browser.errors, []);
 });
@@ -417,9 +475,9 @@ test('a list read again counts for a running chat, whose control tells this turn
   await relist({});
   assert.equal(await run.turn(chat.id, 'silent again'), 'priority');
   const page = await pageFor(paneFor('own', chat));
-  const control = page.locator('.chat-speed');
+  const control = page.locator('.chat-effort');
   await control.locator('summary').click();
-  await selected(control, true);
+  await shows(control, true);
   await say(chat.id, 'hold');
   await until(async () => (await speed(chat.id)).sent_fast && (await speed(chat.id)).busy);
   await relist({ service_tiers: [] });
@@ -427,7 +485,8 @@ test('a list read again counts for a running chat, whose control tells this turn
   await control.locator('summary').click();
   await control.getByText('本轮已请求 Fast。').waitFor();
   await control.getByText(/未提供 Fast。 下一轮使用 Standard。/).waitFor();
-  assert.match(await control.locator('summary').innerText(), /下一轮 · Standard/);
+  await without(control);
+  assert.equal(await control.locator('summary .chat-fast-mark').count(), 0, 'not shown as on');
   await shot(page, 'refreshed-busy');
   await api(`/sessions/${chat.id}/conversation/interrupt`, {});
   await until(async () => !(await speed(chat.id)).busy);
@@ -472,7 +531,7 @@ test('what a client found out of a model stays known once it stops, until someth
   const stopped = await speed(chat.id);
   assert.deepEqual([stopped.fast, stopped.supported, stopped.unknown_model, stopped.unsent], [true, false, true, 'unknown_model']);
   const page = await pageFor(paneFor('own', chat));
-  const control = page.locator('.chat-speed');
+  const control = page.locator('.chat-effort');
   await control.locator('summary').click();
   await control.getByText(/Codex 不认识这个模型，Fast 不会发出。/).waitFor();
   assert.doesNotMatch(await control.innerText(), /下一轮 · Fast/);
@@ -521,7 +580,7 @@ test('an old list that is answered last changes neither what the control says no
   };
   await relist({ serviceTiers: [] });
   const page = await pageFor(paneFor('own', chat));
-  const control = page.locator('.chat-speed');
+  const control = page.locator('.chat-effort');
   await control.locator('summary').click();
   await control.getByText(/未提供 Fast。 下一轮使用 Standard。/).waitFor();
   endpoint.held.shift()();
@@ -533,11 +592,11 @@ test('an old list that is answered last changes neither what the control says no
   for (const stop of [false, true]) {
     if (stop) await api(`/sessions/${chat.id}/stop`, {});
     await relist({});
-    await selected(control, true);
+    await shows(control, true);
     await relist({ serviceTiers: [] });
     await control.getByText(/未提供 Fast。 下一轮使用 Standard。/).waitFor();
     await relist({});
-    await selected(control, true);
+    await shows(control, true);
     assert.equal(await run.turn(chat.id, 'silent again'), 'priority');
   }
   assert.deepEqual(browser.errors, []);

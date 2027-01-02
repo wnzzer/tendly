@@ -54,7 +54,7 @@ test("other content is looked at afresh", () => {
 });
 
 test("the client and the model are the last names to go", () => {
-  for (const step of ["usage", "effort", "speed", "permission", "context"])
+  for (const step of ["usage", "effort", "permission", "context"])
     assert.ok(FIT_STEPS.indexOf(step) < FIT_STEPS.indexOf("names"), step);
   assert.ok(FIT_STEPS.indexOf("names") < FIT_STEPS.indexOf("endpoint"));
   assert.equal(FIT_STEPS.at(-1), "model");

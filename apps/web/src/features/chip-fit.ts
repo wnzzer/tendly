@@ -10,8 +10,7 @@ import { onBeforeUnmount, onMounted, type Ref } from "vue";
 export const FIT_STEPS = [
   "long", // a long ticket title or branch is shortened
   "usage", // the context's figures: its ring and share stay
-  "effort", // from here on, one control at a time becomes its mark
-  "speed",
+  "effort", // from here on, one control at a time becomes its mark (this one keeps the bolt of a Fast that is on)
   "permission",
   "caret", // the arrows, and some of the room between controls
   "context", // where a message goes, or the branch

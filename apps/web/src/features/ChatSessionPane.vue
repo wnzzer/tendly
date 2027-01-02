@@ -73,7 +73,6 @@ import Icon from "./Icon.vue";
 import RowMenu from "./RowMenu.vue";
 import { keepsSystemMenu, openAt, type MaybeEntry } from "./row-menu";
 import ChipMenu from "./ChipMenu.vue";
-import CodexSpeed from "./CodexSpeed.vue";
 import ChatEffortChip from "./ChatEffortChip.vue";
 import ChatPermissionChip from "./ChatPermissionChip.vue";
 import ChatEndpointChoices from "./ChatEndpointChoices.vue";
@@ -1861,12 +1860,14 @@ const chipsHeld = computed(
     mounted.value && !isPreview.value && !chipsWaited.value && (loading.value || !(repoAsked.value || orchestrator)),
 );
 /**
- * How wide the model, the speed and the depth are is known once the client is up
+ * How wide the model and the depth with its Fast are is known once the client is up
  * and the endpoint has said its models; whether there is an approval, too. Until
  * then a mark stands where they will be, so that none is drawn and then pushed
  * aside. Drawn once, they stay: a client started later does not take them away.
  */
-const speedChip = ref<InstanceType<typeof CodexSpeed>>();
+const effortChip = ref<InstanceType<typeof ChatEffortChip>>();
+/** The session to ask for its Fast, shown with the depth: only Codex has one. */
+const speedOf = computed(() => (props.session.provider === "codex" && !isPreview.value ? props.session.id : undefined));
 const chipsDrawn = ref(false);
 const chipsPending = computed(
   () =>
@@ -1874,8 +1875,7 @@ const chipsPending = computed(
     !isPreview.value &&
     !chipsDrawn.value &&
     (booting.value ||
-      (!chipsWaited.value &&
-        (loading.value || !catalogRead.value || (props.session.provider === "codex" && !speedChip.value?.known)))),
+      (!chipsWaited.value && (loading.value || !catalogRead.value || (!!speedOf.value && !effortChip.value?.known)))),
 );
 watch(
   () => mounted.value && !chipsHeld.value && !chipsPending.value,
@@ -5074,14 +5074,9 @@ function keydown(event: KeyboardEvent) {
                   modelMenu?.close();
                   emit('profiles');
                 " /></ChatModelChip
-            ><CodexSpeed
-              v-if="session.provider === 'codex' && !isPreview"
-              ref="speedChip"
-              :key="session.id + '/' + session.configuration_revision"
-              :session-id="session.id"
-              :refresh="speedRefresh"
-            /><ChatEffortChip
-              v-if="effortChoices.length"
+            ><ChatEffortChip
+              v-if="effortChoices.length || speedOf"
+              ref="effortChip"
               :choices="effortChoices"
               :live="liveEffort"
               :inherited="endpointEffort"
@@ -5089,6 +5084,9 @@ function keydown(event: KeyboardEvent) {
               :manual="manualEffort"
               :configurable="canConfigure"
               :adjustable="canPickModel"
+              :speed-of="speedOf"
+              :revision="session.configuration_revision"
+              :speed-refresh="speedRefresh"
               @pick="pickEffort"
             /><ChatPermissionChip
               v-if="permissionChoices.length"
@@ -7816,7 +7814,7 @@ function keydown(event: KeyboardEvent) {
    what the marks of it take, with a long name. Where the others would have to
    give way to that (`data-fit`, from "caret" on), all of the row waits, as how
    far they are shortened is not known either. */
-.chat-chip-strip.pending > :is(.chat-model, .chat-speed, .chat-effort, .chat-permission) {
+.chat-chip-strip.pending > :is(.chat-model, .chat-effort, .chat-permission) {
   display: none;
 }
 .chat-chip-strip.pending::after {
@@ -7872,7 +7870,6 @@ function keydown(event: KeyboardEvent) {
 .chat-composer-controls[data-fit~="ring"] .chat-endpoint :deep(.balance-badge),
 .chat-composer-controls[data-fit~="caret"] .chat-chip-strip :deep(.chip-menu-caret),
 .chat-composer-controls[data-fit~="effort"] .chat-effort :deep(:is(.chip-menu-label, .chip-menu-caret)),
-.chat-composer-controls[data-fit~="speed"] .chat-speed :deep(:is(.chip-menu-label, .chip-menu-caret)),
 .chat-composer-controls[data-fit~="permission"] .chat-permission :deep(:is(.chip-menu-label, .chip-menu-caret)),
 .chat-composer-controls[data-fit~="context"] :is(.brain-target, .chat-branch) :deep(.chip-menu-label),
 .chat-composer-controls[data-fit~="endpoint"] .chat-endpoint :deep(.chip-menu-label),
